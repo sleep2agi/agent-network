@@ -1509,6 +1509,9 @@ describe("#6507 P1: Pre-Start Failure & not_started Receipt Compatibility with U
       onQueueReceipt: recordReceipt("P1-timeout"),
     });
     const timeoutOut = await pTimeout;
+    expect(timeoutOut.replyText).toStartWith("接收节点排队超时，本次未执行");
+    expect(timeoutOut.replyText).toContain("自动重排");
+    expect(timeoutOut.replyText).toEndWith("在队列中等待 1 秒仍未开始");
 
     // 2) Early close() case (long 30m budget, closed after ~10ms!)
     const pEarlyClose = studio.dispatch({

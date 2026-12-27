@@ -18,7 +18,7 @@
 // CommHub `send_task` — the runtime just returns the final text.
 
 import { QueueAdmissionError } from "./queue-policy";
-import { watchCodexQueue, type QueueReceiptSink } from "./queue-receipt";
+import { formatQueueTimeoutLabel, queueExpiredReply, watchCodexQueue, type QueueReceiptSink } from "./queue-receipt";
 import { spawn, type ChildProcess } from "child_process";
 import { resolveOwnedCodexPolicy, type OwnedCodexFlags } from "./owned-policy";
 import { terminateOwnedCodexChild, trackOwnedCodexChild, trackDarwinCodexListener } from "./shutdown";
@@ -550,6 +550,7 @@ export interface CodexAppServerThinkResult {
   replyText: string;
   failed: boolean;
   queued: boolean;
+  queueExpired?: true;
   interrupted?: boolean;
   partialReplyText?: string;
   /**
@@ -575,6 +576,7 @@ export function codexAppServerReplyOrThrow(outcome: CodexAppServerThinkResult): 
   }
   if (outcome.failed) {
     const error = new Error(outcome.replyText.replace(/^codex-app-server 错误:\s*/, ""));
+    if (outcome.queueExpired) Object.assign(error, { userReplyText: outcome.replyText });
     if (outcome.interrupted) Object.assign(error, { name: "AbortError", partialReplyText: outcome.partialReplyText });
     throw error;
   }
@@ -627,9 +629,7 @@ export function resolveCodexQueueTimeoutMs(
   return resolveTimeoutEnvMs("ANET_QUEUE_TIMEOUT_MS", raw, defaultMs, warnedQueueTimeoutValues, warn);
 }
 
-export function formatQueueTimeoutLabel(ms: number): string {
-  return ms >= 60_000 ? `${Math.ceil(ms / 60_000)} 分钟` : `${Math.ceil(ms / 1000)} 秒`;
-}
+export { formatQueueTimeoutLabel } from "./queue-receipt";
 
 /**
  * Run one Agent Network task through the bridge. Submits the task (which
@@ -702,7 +702,6 @@ export function codexAppServerThink(
       opts.interactiveDashboardTask === true,
       { taskExpiresAtMs, now: queuedAt },
     );
-  const queueTimeoutLabel = formatQueueTimeoutLabel(queueTimeoutMs);
   const allowActiveTurnGrace = !explicitQueueTimeout;
   const activeTurnGraceWindowMs = opts.activeTurnGraceWindowMs ?? DEFAULT_CODEX_QUEUE_ACTIVE_TURN_WINDOW_MS;
   const activeTurnGraceCheckIntervalMs = opts.activeTurnGraceCheckIntervalMs ?? DEFAULT_CODEX_QUEUE_ACTIVE_GRACE_CHECK_MS;
@@ -949,14 +948,30 @@ export function codexAppServerThink(
       };
       timer = setTimeout(checkResponseIdle, timeoutMs);
     };
-    const finishQueueTimeout = () => {
-      const label = activeTurnGraceDeferred
-        ? formatQueueTimeoutLabel(Math.max(queueTimeoutMs, Date.now() - queuedAt))
-        : queueTimeoutLabel;
+    // Capture before cancellation removes the evidence. An RPC that requeued
+    // the row could already have reached the server. Never offer a retry there.
+    const queueSnapshot = () => ({
+      depth: bridge.queueDepth?.() ?? null,
+      waitingAhead: bridge.unsubmittedQueueIndex?.(opts.taskId) ?? null,
+      submittedAt: bridge.activeTurnSubmittedAt?.() ?? null,
+    });
+    const finishQueueTimeout = ({ depth, waitingAhead, submittedAt }: ReturnType<typeof queueSnapshot>) => {
+      const now = Date.now();
+      const waitedMs = Math.max(0, now - queuedAt);
+      const wait = activeTurnGraceDeferred ? Math.max(queueTimeoutMs, waitedMs) : queueTimeoutMs;
+      const unsubmitted = waitingAhead !== null && !submittedReported;
+      if (unsubmitted) queueWatch?.removed();
+      log(`[codex-app-server] queue_expired ${JSON.stringify({
+        taskId: opts.taskId, budgetMs: queueTimeoutMs, waitedMs, depth, waitingAhead, unsubmitted,
+        activeTurnAgeMs: submittedAt === null ? null : Math.max(0, now - submittedAt),
+      })}`);
       finish({
-        replyText: `codex-app-server 错误: 任务 ${opts.taskId} 在队列中等待 ${label}仍未开始`,
+        replyText: unsubmitted
+          ? queueExpiredReply(opts.taskId, wait)
+          : `任务 ${opts.taskId} 在队列中等待 ${formatQueueTimeoutLabel(wait)}后已移出队列。提交状态尚未确认，请先核对节点进度，避免重复执行。`,
         failed: true,
         queued: true,
+        queueExpired: true,
       });
     };
     const onRequeued = (ev: { taskId: string }) => {
@@ -964,10 +979,9 @@ export function codexAppServerThink(
       // The deadline may fire while this row is between FIFO shift and a
       // failed turn/start or turn/steer RPC. If that RPC requeues it, remove
       // it immediately instead of leaving a ghost row behind a model timer.
-      const confirmedWaiting = queueWatch && bridge.unsubmittedQueueIndex(opts.taskId) !== null;
+      const snapshot = queueSnapshot();
       if (bridge.cancelQueuedTask(opts.taskId)) {
-        if (confirmedWaiting) queueWatch?.removed();
-        finishQueueTimeout();
+        finishQueueTimeout(snapshot);
       }
     };
     const onSubmitted = (ev: { taskId: string; turnId?: string; steered?: boolean; ownedFollowUp?: boolean }) => {
@@ -1103,7 +1117,7 @@ export function codexAppServerThink(
       // task_started event), switch to the normal response timer so the task
       // remains finite without falsely cancelling a running turn.
       queueDeadlineElapsed = true;
-      const confirmedWaiting = queueWatch && bridge.unsubmittedQueueIndex(opts.taskId) !== null;
+      const snapshot = queueSnapshot();
       if (!bridge.cancelQueuedTask(opts.taskId)) {
         // This is also the finite bound for a turn/start RPC that never
         // resolves and therefore cannot emit task_started: it has left FIFO,
@@ -1113,8 +1127,7 @@ export function codexAppServerThink(
         armResponseIdleTimer();
         return;
       }
-      if (confirmedWaiting) queueWatch?.removed();
-      finishQueueTimeout();
+      finishQueueTimeout(snapshot);
     };
 
     const armQueueTimer = () => {

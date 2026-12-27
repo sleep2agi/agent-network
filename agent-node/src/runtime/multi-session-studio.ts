@@ -57,6 +57,7 @@ import {
 import { progressTarget, readProgress } from "./codex-app-server/progress-query";
 import {
   postQueueReceipt,
+  queueExpiredReply,
   watchCodexQueue,
   type QueueReceipt,
 } from "./codex-app-server/queue-receipt";
@@ -204,8 +205,7 @@ export function formatStudioNotStartedFailureText(
   if (reason === "sender_limit") {
     return `codex-app-server 错误: 任务 ${taskId} 未进入队列（同一发送人已有两条等待请求），仍未开始`;
   }
-  const mins = Math.max(1, Math.round(budgetMs / 60_000));
-  return `codex-app-server 错误: 任务 ${taskId} 在队列中等待 ${mins} 分钟仍未开始`;
+  return queueExpiredReply(taskId, budgetMs);
 }
 
 function clampInt(raw: unknown, min: number, max: number, fallback: number): number {

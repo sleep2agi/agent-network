@@ -12,6 +12,10 @@ With parallel tasks enabled on a compatible Codex node, choose Auto when sending
 
 With a compatible Hub and supervised node, admins can change the limit to 2–8 concurrent tasks, including the primary session, without restarting the node. Raising the limit makes room for queued work. Lowering it lets active tasks finish. Parallel work remains off by default. Turn it on or off when the node is idle.
 
+## Unreleased · Codex queue timeouts {#codex-queue-timeout}
+
+Queue timeout messages distinguish work that never started from a submission awaiting confirmation. Check the task status before retrying. See [Agent Node](/en/guide/agent-node).
+
 ## Unreleased · Antigravity replies after idle periods {#agy-cold-replay}
 
 Fixed an issue where Antigravity nodes could replay earlier replies and attachments after an idle period. Live text and final replies now filter out replayed messages so old files no longer use up the attachment limit. If the node receives only history, it retries once in a fresh session and warns that earlier context may be missing.
