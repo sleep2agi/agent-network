@@ -84,7 +84,12 @@ test("production legacy adapter refuses a persisted V2 action before runtime imp
   const gate=cli.slice(cli.indexOf("  // This compatibility slice",begin),end);
   expect(begin).toBeGreaterThan(0); expect(end).toBeGreaterThan(begin); expect(gate.length).toBeGreaterThan(0);
   const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
-  const compiled=new Bun.Transpiler({loader:"ts"}).transformSync("async function fixtureAdmission(){\n"+gate+"\nreturn 'allowed';\n}");
+  // Compile the same cleanup as the CLI. Only the final queue write is injected.
+  const clearStart=cli.indexOf("function clearRecordedReply(");
+  const clearEnd=cli.indexOf("async function drainPendingReplies(",clearStart);
+  expect(clearStart).toBeGreaterThan(0);expect(clearEnd).toBeGreaterThan(clearStart);
+  const cleanup=cli.slice(clearStart,clearEnd);
+  const compiled=new Bun.Transpiler({loader:"ts"}).transformSync(cleanup+"async function fixtureAdmission(){\n"+gate+"\nreturn 'allowed';\n}");
   const invoke=new AsyncFunction("taskId","turnReceiptLedger","codexFollowUpHubState","clearPendingReply","processWithOwnedFollowUpReplyOnly","evidence",compiled+"; return fixtureAdmission();");
   const delegated:any[]=[];
   const execute=(id:string,ledger:any,state?:any,clear?:any)=>invoke(id,ledger,state,clear,(entry:any)=>{delegated.push(entry);throw Error("test reply controller defers an unproved answer");},null);
@@ -96,7 +101,7 @@ test("production legacy adapter refuses a persisted V2 action before runtime imp
   expect(delegated.map(x=>x.taskId)).toEqual(["follow","follow"]);
   const cleared:any[]=[];
   const skipped=await execute("follow",ledger,async()=>"terminal",(...args:any[])=>cleared.push(args)).catch((error:any)=>error);
-  expect(skipped.code).toBe("codex_task_skipped");expect(cleared).toEqual([["admin","follow"]]);expect(ledger.load()).toEqual([]);
+  expect(skipped.code).toBe("codex_task_skipped");expect(cleared).toEqual([["admin","follow"],["admin","follow",undefined,"follow-inbox"]]);expect(ledger.load()).toEqual([]);
 });
 
 test("malformed V2 cannot downcast to V1 or authorize owner text recovery", () => {

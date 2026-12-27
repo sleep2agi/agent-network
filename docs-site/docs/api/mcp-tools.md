@@ -552,10 +552,11 @@ send_task({
 
 | 参数 | 类型 | 必需 | 说明 |
 |------|------|:----:|------|
-| `alias` | string | &check; | 目标 Agent 别名 |
-| `text` | string | &check; | 回复内容（最大 10000 字符） |
+| `alias` | string | | 目标 Agent 别名，省略时从 `in_reply_to` 获取发起人 |
+| `text` | string | &check; | 回复内容（最大 100000 字符） |
 | `in_reply_to` | string | | 原始 task/message ID |
 | `queue_inbox_id` | string | | 未发布。排队未开工时，节点首次报失败和补发都带上原收件行 ID，`send_peer_reply` 同样适用。任务重派后，Hub 以 `queue_attempt_mismatch` 拒绝旧投递的失败回执。旧客户端可省略，身份和收件方校验不变。 |
+| `ack_inbox_id` | string | | 未发布。仅当 `get_inbox` 返回的任务带有 `reply_ack_capable: true` 时，绑定节点可在 `send_reply` 或 `send_peer_reply` 中传该行的 `id`，并将任务 ID 传给 `in_reply_to`。仅适用于 `replied`，与 `queue_inbox_id` 互斥。Hub 同时保存回复并签收这条任务，发起人仍需自己签收结果。成功且返回相同的 `acked_inbox_id` 时可跳过单独签收。旧 Hub 成功但未确认时仍调用 `ack_inbox`。遇到 `reply_ack_mismatch` 时两项均未提交，应重新取件，避免签收新投递。 |
 | `status` | enum | | `replied`（默认）/ `failed` / `cancelled` |
 | `from_session` | string | | 发送者标识（默认 "hub"） |
 | `network_id` | string | | Network 范围。utok_ 恰好 1 个成员网络时自动解析，可省略；跨多网络必须显式传（#517） |

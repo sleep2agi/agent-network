@@ -25,6 +25,7 @@ export interface InboxObservation {
   id: string;
   type?: string;
   task_id?: string | null;
+  reply_ack_capable?: boolean;
   meta?: Record<string, unknown> | null;
   meta_json?: string | null;
 }
@@ -51,7 +52,7 @@ interface CursorState {
   surfaced_outbound_terminal_ids: string[];
   outbound_deliveries: Array<{ task_id: string; idempotency_key: string; state: "pending" | "delivering" | "delivered"; lease_until?: number }>;
   outbound_terminal_watermark: number;
-  inbound_lifecycle: Array<{ task_id: string; state: "delivered" | "submitted" | "consumed" | "completed" }>;
+  inbound_lifecycle: Array<{ task_id: string; consumed_inbox_id?: string; state: "delivered" | "submitted" | "consumed" | "completed" }>;
   last_success_at: string | null;
 }
 
@@ -74,7 +75,7 @@ export interface CompensationPoller {
   trigger(trigger: PollTrigger): void;
   recordConsumed(message: InboxObservation): void;
   recordUnstarted(message: InboxObservation): void;
-  recordLifecycle(taskId: string, state: "delivered" | "submitted" | "consumed" | "completed"): void;
+  recordLifecycle(taskId: string, state: "delivered" | "submitted" | "consumed" | "completed", inboxId?: string): void;
   wasConsumed(message: InboxObservation): boolean;
   idle(): Promise<void>;
   stop(): void;
@@ -283,8 +284,14 @@ export function createCommHubPollCompensator(options: {
     const snapshot = store.snapshot();
     const taskId = logicalTaskId(message);
     const requestId = clientRequestId(message);
-    return snapshot.unstarted_inbox_ids.includes(message.id)
-      || snapshot.consumed_task_ids.includes(taskId)
+    if (snapshot.unstarted_inbox_ids.includes(message.id)) return true;
+    // For a different transport ID the Hub offers this capability only for
+    // the current queue attempt. Never trust a retry marker in message.meta.
+    if (message.type === "task" && message.reply_ack_capable === true && message.id !== taskId) {
+      const prior = snapshot.inbound_lifecycle.find(item => item.task_id === taskId)?.consumed_inbox_id;
+      if (typeof prior === "string" && prior && prior !== message.id) return false;
+    }
+    return snapshot.consumed_task_ids.includes(taskId)
       || (!!requestId && snapshot.consumed_client_request_ids.includes(requestId));
   };
 
@@ -298,24 +305,35 @@ export function createCommHubPollCompensator(options: {
       state.consumed_task_ids.push(taskId);
       if (requestId) state.consumed_client_request_ids.push(requestId);
       const row = state.inbound_lifecycle.find((item) => item.task_id === taskId);
-      if (row) row.state = "completed";
-      else state.inbound_lifecycle.push({ task_id: taskId, state: "completed" });
+      const inboxId = message.type === "task" && message.reply_ack_capable === true ? message.id : undefined;
+      if (row) {
+        row.state = "completed";
+        if (inboxId) row.consumed_inbox_id = inboxId;
+      } else {
+        state.inbound_lifecycle.push({ task_id: taskId, state: "completed", consumed_inbox_id: inboxId });
+      }
     });
   };
 
   const lifecycleRank = { delivered: 0, submitted: 1, consumed: 2, completed: 3 } as const;
-  const recordLifecycle = (taskId: string, lifecycle: keyof typeof lifecycleRank): void => {
+  const recordLifecycle = (taskId: string, lifecycle: keyof typeof lifecycleRank, inboxId?: string): void => {
     if (!taskId) return;
     store.update((state) => {
       const row = state.inbound_lifecycle.find((item) => item.task_id === taskId);
-      if (!row) state.inbound_lifecycle.push({ task_id: taskId, state: lifecycle });
+      const current = row ?? { task_id: taskId, state: lifecycle };
+      if (!row) state.inbound_lifecycle.push(current);
       else if (lifecycleRank[lifecycle] > lifecycleRank[row.state]) row.state = lifecycle;
-      if (lifecycleRank[lifecycle] >= lifecycleRank.consumed) state.consumed_task_ids.push(taskId);
+      if (lifecycleRank[lifecycle] >= lifecycleRank.consumed) {
+        state.consumed_task_ids.push(taskId);
+        if (inboxId) current.consumed_inbox_id = inboxId;
+      }
     });
   };
 
+  // pollOnce can switch mode while the drain awaits the Hub.
+  const canPoll = () => !stopped && currentMode !== "realtime-only";
   const arm = (delayMs: number): void => {
-    if (stopped || currentMode === "realtime-only") return;
+    if (!canPoll()) return;
     if (timer !== null) clearTimer(timer);
     timer = setTimer(() => {
       timer = null;
@@ -409,7 +427,7 @@ export function createCommHubPollCompensator(options: {
   };
 
   const trigger = (reason: PollTrigger): void => {
-    if (stopped || currentMode === "realtime-only") return;
+    if (!canPoll()) return;
     if (running) {
       dirty = true;
       return;
@@ -420,7 +438,7 @@ export function createCommHubPollCompensator(options: {
         dirty = false;
         await pollOnce(nextReason);
         nextReason = "idle";
-      } while (dirty && !stopped && currentMode !== "realtime-only");
+      } while (dirty && canPoll());
     })().finally(() => { running = null; });
   };
 
