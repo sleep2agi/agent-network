@@ -243,7 +243,7 @@ describe("Track 1 PR2 HTTP integration: loopback guards, tunnel relay forwarding
     const goodCors = await reqJson("", "GET", "/api/hub/capabilities", undefined, { Origin: online.public_url });
     expect(goodCors.headers.get("access-control-allow-origin")).toBe(online.public_url);
     const badCors = await reqJson("", "GET", "/api/hub/capabilities", undefined, { Origin: "https://other999.h.anet.sh" });
-    expect(badCors.headers.get("access-control-allow-origin")).toBe("");
+    expect(badCors.headers.get("access-control-allow-origin") || "").toBe("");
 
     // Multiplexed HTTP forward via mock relay succeeds for public API
     const fwdOk = await sendViaRelay(1, "GET", "/api/hub/capabilities");
@@ -315,6 +315,6 @@ describe("Track 1 PR2 HTTP integration: loopback guards, tunnel relay forwarding
     expect(dis.status).toBe(200);
     expect(dis.data).toMatchObject({ enabled: false, state: "off", public_url: null });
     const afterOffCors = await reqJson("", "GET", "/api/hub/capabilities", undefined, { Origin: online.public_url });
-    expect(afterOffCors.headers.get("access-control-allow-origin")).toBe("");
+    expect(afterOffCors.headers.get("access-control-allow-origin") || "").toBe("");
   });
 });
