@@ -154,6 +154,11 @@ const shots = computed(() => [
     alt: tr('Dashboard 军团示例：财务、客服和研发等部门围绕中心排列，外圈显示成员和 Agent。',
       'Dashboard Legion example: Finance, Support and Engineering branch out to members and agents.'),
     width: 2464, height: 1738 },
+  { id: 'voice', label: tr('实时通话', 'Live Voice'),
+    entry: tr('客户端 → 对话 → 语音通话', 'App → Chat → Voice call'),
+    title: tr('打断播报，核对字幕后再派单', 'Interrupt a reply and review before sending'),
+    text: tr('想先核对指令？通话前打开「发送前手动确认」。',
+      'To review each instruction, turn on “Confirm before sending” before starting the call.') },
   { id: 'chat', label: tr('对话', 'Chat'), title: tr('在对话里分派任务', 'Assign tasks in a conversation'),
     text: tr('发一句需求，附上报错截图。Agent 可以把任务交给另一台机器上的队友，带着结果回到对话里。', 'Share a bug report and a screenshot. Your agent can ask a teammate on another machine for help and bring the result back to the conversation.') },
   { id: 'tasks', label: tr('任务看板', 'Tasks'), title: tr('查看所有任务的进度', 'Track every task at a glance'),
@@ -176,6 +181,26 @@ const mounted = ref(false)
 onMounted(() => { mounted.value = true })
 const mode = computed(() => mounted.value && isDark.value ? 'dark' : 'light')
 const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
+// App@4b5f4bc1, full-screen call with the desktop-call test fixture.
+// Capture the playback control and the expanded caption before sending.
+const voiceSteps = computed(() => [
+  {
+    id: 'interrupt',
+    title: tr('播报中点「插话」', 'Tap “Talk” during a reply'),
+    text: tr('构建助手正在报告证书过期。点「插话」打断播报，说出下一步。',
+      'Build Agent reports an expired certificate. Tap “Talk” to interrupt and give your next instruction.'),
+    alt: tr('构建助手正在播报「构建失败，签名证书过期」，底部的「插话」按钮可用。',
+      'Build Agent is speaking: “Build failed: the certificate expired.” The Talk button is available.'),
+  },
+  {
+    id: 'caption',
+    title: tr('展开字幕，核对后发送', 'Expand the caption and check the task'),
+    text: tr('点开字幕，确认接收方是构建助手、指令是「先检查签名证书，再重新构建」。关闭字幕后点「发送指令」。',
+      'Check the recipient, Build Agent, and the instruction, “Check the certificate, then rebuild.” Close the caption and tap “Send task”.'),
+    alt: tr('通话对象为构建助手，展开的通话字幕显示「先检查签名证书，再重新构建」，指令尚未发送。',
+      'The open call caption reads “Check the certificate, then rebuild.” The task for Build Agent is awaiting confirmation.'),
+  },
+].map(item => ({ ...item, src: `/network/voice-${item.id}-${en.value ? 'en' : 'zh'}-${mode.value}.webp` })))
 </script>
 
 <template>
@@ -237,7 +262,23 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
         </div>
       </div>
       <p aria-live="polite">{{ shot.text }}</p>
-      <a :href="shotUrl" class="screen" :class="shot.id" target="_blank" rel="noopener">
+      <div v-if="shot.id==='voice'" class="voice">
+        <p class="voice-note">{{ tr('可选『只识别本人声音』，端侧声纹帮助减少旁人插话误触发。',
+          'Optional "Primary speaker only" on-device voiceprint helps reduce accidental triggers from nearby voices.') }}</p>
+        <div class="voice-steps">
+          <figure v-for="(item, i) in voiceSteps" :key="item.id">
+            <figcaption>
+              <h3><span>{{ i + 1 }}</span>{{ item.title }}</h3>
+              <p>{{ item.text }}</p>
+            </figcaption>
+            <a :href="item.src" class="screen" target="_blank" rel="noopener">
+              <img :src="item.src" :alt="item.alt" width="756" height="1306" loading="lazy"/>
+              <span class="zoom">{{ tr('在新窗口放大原图', 'Enlarge in a new tab') }} ↗</span>
+            </a>
+          </figure>
+        </div>
+      </div>
+      <a v-else :href="shotUrl" class="screen" :class="shot.id" target="_blank" rel="noopener">
         <span v-if="shot.id==='studio'" class="details-strip">
           <img v-for="detail in studioDetails" :key="detail.id" loading="lazy"
             :src="`/network/studio-${detail.id}-${mode}.webp`" :alt="detail.alt"
@@ -573,6 +614,19 @@ h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26
 .screen .zoom { display:flex; align-items:center; justify-content:center; min-height:44px; font-size:14px; color:var(--blue); }
 .screen:hover .zoom { text-decoration:underline; }
 .details-strip { display:none; }
+.voice-note { border-inline-start:3px solid var(--blue); padding:8px 14px; background:var(--soft); line-height:1.65; }
+.voice-steps { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:28px; margin-top:24px; }
+.voice figure { display:flex; flex-direction:column; gap:16px; margin:0; min-width:0; }
+.voice figcaption { flex:1; }
+.voice h3 { display:flex; align-items:baseline; gap:10px; font-size:20px; line-height:1.4; font-weight:620; }
+.voice h3 span { color:var(--blue); }
+.voice figcaption p { margin-top:8px; color:var(--muted); line-height:1.65; }
+.voice .screen { width:100%; }
+.voice .screen img { max-width:378px; margin:auto; }
+@media (max-width:760px) {
+  .voice-steps { grid-template-columns:minmax(0,1fr); }
+  .voice figure { width:min(100%,400px); margin:auto; }
+}
 .screen img { display:block; border:1px solid var(--hair); border-radius:6px; width:100%; height:auto; }
 details { margin-top:18px; }
 summary { color:var(--blue); font-weight:550; cursor:pointer; padding-block:12px; }
@@ -639,7 +693,9 @@ summary { color:var(--blue); font-weight:550; cursor:pointer; padding-block:12px
   .capabilities .go { grid-area:1 / 3; align-self:center; }
   .capabilities h2 { grid-column:2; margin:0; font-size:17px; }
   .capabilities p { grid-column:2 / 4; font-size:14px; }
-  .tabs { display:grid; width:100%; grid-template-columns:repeat(3,1fr); gap:0 4px; }
+  .tabs { display:grid; width:100%; grid-template-columns:repeat(12,minmax(0,1fr)); gap:0 4px; }
+  .tabs button { grid-column:span 3; }
+  .tabs button:nth-child(-n+3) { grid-column:span 4; }
   .tabs button,.host-modes button { font-size:14px; }
   .host-links { font-size:14px; gap:10px 16px; }
   .screen img { border-radius:4px; }
