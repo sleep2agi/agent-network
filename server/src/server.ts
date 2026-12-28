@@ -43,7 +43,7 @@ import { userManageScope, canUserManageNode, USER_GRANT_CAPABILITIES, USER_GRANT
 import { isInboxTightening, isPermissionModeTightening } from "./permission-tightening.js";
 import { permissionManagementAudit, permissionManagementDenial } from "./node-permission-management.js";
 import { auditDepartment, createDepartment, deleteDepartment, listDepartments, setAgentDepartment, setMemberDepartment, updateDepartment } from "./departments.js";
-import { getOrgGoal, listOrgGoals, putOrgGoal } from "./org-goals.js";
+import { getOrgGoal, listOrgGoals, orgGoalHistory, putOrgGoal } from "./org-goals.js";
 import { getMemberGoal, listMemberGoals, putMemberGoal } from "./member-goals.js";
 import { activeBinding, createdDaemon } from "./node-daemon-bindings.js";
 import { countInFlightTasks } from "./node-in-flight-tasks.js";
@@ -3868,7 +3868,7 @@ return Bun.serve({
     // 读：本网人类成员、本网 ntok_ 节点、Hub 管理员；写：仅人类（root 限 owner/admin 或 Hub 管理员，
     // 部门限 owner/admin/Hub 管理员或 RFC-040 该部门负责人 head.managed；ntok_ 一律 403 user_token_required）。
     // 全响应带 Cache-Control: no-store。 ──
-    const orgGoalsMatch = url.pathname.match(/^\/api\/networks\/([^/]+)\/org-goals(?:\/([^/]+))?$/);
+    const orgGoalsMatch = url.pathname.match(/^\/api\/networks\/([^/]+)\/org-goals(?:\/([^/]+)(\/history)?)?$/);
     if (orgGoalsMatch) {
       const noStoreJson = (body: unknown, status = 200) =>
         withCors(req, Response.json(body, { status, headers: { "Cache-Control": "no-store" } }));
@@ -3893,13 +3893,16 @@ return Bun.serve({
         canEditRoot: canManage,
         canEditDept: (deptId: string) => canManage || head.managed.has(deptId),
       };
-      const scopeId = orgGoalsMatch[2] ? decodeURIComponent(orgGoalsMatch[2]) : null;
+      let scopeId: string | null;
+      try { scopeId = orgGoalsMatch[2] ? decodeURIComponent(orgGoalsMatch[2]) : null; }
+      catch { return noStoreJson({ ok: false, error: "department_not_found" }, 404); }
       if (!scopeId) {
         if (req.method !== "GET") return noStoreJson({ ok: false, error: "method_not_allowed" }, 405);
         return noStoreJson(listOrgGoals(netId, perms));
       }
+      if (orgGoalsMatch[3] && req.method !== "GET") return noStoreJson({ ok: false, error: "method_not_allowed" }, 405);
       if (req.method === "GET") {
-        const res = getOrgGoal(netId, scopeId, perms);
+        const res = orgGoalsMatch[3] ? orgGoalHistory(netId, scopeId, url.searchParams) : getOrgGoal(netId, scopeId, perms);
         if (!res.ok) return noStoreJson({ ok: false, error: res.error }, res.status);
         return noStoreJson(res);
       }
@@ -3915,9 +3918,10 @@ return Bun.serve({
         } catch {
           return noStoreJson({ ok: false, error: "invalid JSON" }, 400);
         }
-        const res = putOrgGoal(netId, scopeId, resolved.user.user_id, body, perms);
+        let changed = false;
+        const res = putOrgGoal(netId, scopeId, resolved.user.user_id, body, perms, () => { changed = true; });
         if (!res.ok) return noStoreJson({ ok: false, error: res.error }, res.status);
-        auditDepartment(
+        if (changed) auditDepartment(
           resolved.user,
           "org_goal_updated",
           netId,
