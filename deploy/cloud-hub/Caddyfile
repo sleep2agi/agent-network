@@ -47,10 +47,10 @@
 }
 
 # 3. Wildcard Local-Hub Subdomains (*.h.anet.sh) — DNS-01 automatic HTTPS
+# Dockerfile.caddy bundles both `vercel` (default for anet.sh) and `cloudflare` plugins.
 *.{$RELAY_BASE_DOMAIN:h.anet.sh} {
-	# Swap DNS provider plugin freely (e.g. cloudflare / alidns / route53) with zero app changes.
 	tls {
-		dns cloudflare {env.DNS_API_TOKEN}
+		dns {$DNS_PROVIDER:vercel} {env.DNS_API_TOKEN}
 	}
 
 	header {

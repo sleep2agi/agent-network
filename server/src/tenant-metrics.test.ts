@@ -201,38 +201,75 @@ describe("deploy/cloud-hub/ zero-lock-in deployment suite verification", () => {
     envExample: readFileSync(resolve(deployDir, ".env.example"), "utf8"),
     backupSh: readFileSync(resolve(deployDir, "backup-pg.sh"), "utf8"),
     readme: readFileSync(resolve(deployDir, "README.md"), "utf8"),
+    dockerfileHub: readFileSync(resolve(deployDir, "Dockerfile.hub"), "utf8"),
+    dockerfileRelay: readFileSync(resolve(deployDir, "Dockerfile.relay"), "utf8"),
+    dockerfileCaddy: readFileSync(resolve(deployDir, "Dockerfile.caddy"), "utf8"),
   });
 
-  test("docker-compose.yml, Caddyfile, .env.example, backup-pg.sh, and README.md cover all required invariants", () => {
+  test("docker-compose.yml, Dockerfiles, Caddyfile, .env.example, backup-pg.sh, and README.md cover all required invariants", () => {
     // Slim server-only unit container (test798) does not COPY /workspace/deploy; full checkout runs all assertions.
     if (!existsSync(deployDir)) return;
     const files = loadDeployFiles();
-    // docker-compose.yml: PG 16 + commhub-server + relay-server + caddy, pinned tags, zero cloud lock-in
+    const uploadsSrc = readFileSync(resolve(import.meta.dir, "uploads.ts"), "utf8");
+
+    // 1. Upload directory env var must match server/src/uploads.ts (plural COMMHUB_UPLOADS_DIR, never singular)
+    expect(uploadsSrc).toContain("COMMHUB_UPLOADS_DIR");
+    expect(files.compose).toContain("COMMHUB_UPLOADS_DIR: \"/data/uploads\"");
+    expect(files.envExample).toContain("COMMHUB_UPLOADS_DIR=/data/uploads");
+    expect(files.dockerfileHub).toContain("COMMHUB_UPLOADS_DIR=/data/uploads");
+    expect(files.compose).not.toContain("COMMHUB_UPLOAD_DIR:");
+    expect(files.envExample).not.toContain("COMMHUB_UPLOAD_DIR=");
+
+    // 2. docker-compose.yml: PG 16 + buildable hub/relay/caddy, PG experimental & trusted proxy IPs, zero lock-in
     expect(files.compose).toContain("postgres:16-alpine");
     expect(files.compose).toContain("commhub-server:");
+    expect(files.compose).toContain("dockerfile: deploy/cloud-hub/Dockerfile.hub");
     expect(files.compose).toContain("relay-server:");
+    expect(files.compose).toContain("dockerfile: deploy/cloud-hub/Dockerfile.relay");
     expect(files.compose).toContain("caddy:");
+    expect(files.compose).toContain("dockerfile: Dockerfile.caddy");
     expect(files.compose).toContain("COMMHUB_CLOUD_MODE");
     expect(files.compose).toContain("COMMHUB_TENANT_QUOTAS_ENABLED");
+    expect(files.compose).toContain("COMMHUB_PG_EXPERIMENTAL: \"${COMMHUB_PG_EXPERIMENTAL:-1}\"");
+    expect(files.compose).toContain("COMMHUB_TRUSTED_PROXY_IPS");
     expect(files.compose).toContain("https://platform.anet.sh");
     expect(files.compose).not.toContain(":latest");
     expect(files.compose).not.toContain("rds.amazonaws.com");
     expect(files.compose).not.toMatch(/5432:5432/);
 
-    // Caddyfile: cloud.anet.sh + relay.anet.sh + *.h.anet.sh DNS-01 + SSE flush_interval -1
+    // 3. All 3 Dockerfiles use exact pinned base tags and required build steps
+    expect(files.dockerfileHub).toContain("FROM oven/bun:1.3.14");
+    expect(files.dockerfileHub).toContain("bun install --production");
+    expect(files.dockerfileRelay).toContain("FROM oven/bun:1.3.14");
+    expect(files.dockerfileRelay).toContain("bun install --production");
+    expect(files.dockerfileRelay).toContain("server/src/tunnel-protocol.ts");
+    expect(files.dockerfileRelay).toContain("server/src/tunnel-slug.ts");
+    expect(files.dockerfileCaddy).toContain("FROM caddy:2.8.4-builder");
+    expect(files.dockerfileCaddy).toContain("FROM caddy:2.8.4-alpine");
+    expect(files.dockerfileCaddy).toContain("github.com/caddy-dns/vercel");
+    expect(files.dockerfileCaddy).toContain("github.com/caddy-dns/cloudflare");
+    for (const df of [files.dockerfileHub, files.dockerfileRelay, files.dockerfileCaddy]) {
+      expect(df).not.toContain(":latest");
+    }
+
+    // 4. Caddyfile: cloud.anet.sh + relay.anet.sh + *.h.anet.sh DNS-01 (default vercel, supports cloudflare) + SSE flush_interval -1
     expect(files.caddy).toContain("cloud.anet.sh");
     expect(files.caddy).toContain("relay.anet.sh");
     expect(files.caddy).toContain("*.{$RELAY_BASE_DOMAIN:h.anet.sh}");
+    expect(files.caddy).toContain("dns {$DNS_PROVIDER:vercel} {env.DNS_API_TOKEN}");
     expect(files.caddy).toContain("flush_interval -1");
-    expect(files.caddy).toContain("DNS_API_TOKEN");
     expect(files.caddy).toContain("/_tunnel/connect");
 
-    // .env.example: placeholders only
+    // 5. .env.example: placeholders + PG experimental + trusted proxy + DNS_PROVIDER + password URL-encoding guidance
     expect(files.envExample).toContain("COMMHUB_CLOUD_MODE=1");
     expect(files.envExample).toContain("COMMHUB_TENANT_QUOTAS_ENABLED=1");
+    expect(files.envExample).toContain("COMMHUB_PG_EXPERIMENTAL=1");
+    expect(files.envExample).toContain("COMMHUB_TRUSTED_PROXY_IPS=");
+    expect(files.envExample).toContain("DNS_PROVIDER=vercel");
+    expect(files.envExample).toContain("URL-encode");
     expect(files.envExample).toContain("CHANGE_ME_");
 
-    // backup-pg.sh: syntax valid, hardened umask/pipefail, pg_dump, gzip -t, sha256sum, retention
+    // 6. backup-pg.sh: syntax valid, hardened umask/pipefail, pg_dump, gzip -t, sha256sum, retention
     expect(files.backupSh).toContain("set -euo pipefail");
     expect(files.backupSh).toContain("umask 077");
     expect(files.backupSh).toContain("pg_dump");
@@ -243,20 +280,39 @@ describe("deploy/cloud-hub/ zero-lock-in deployment suite verification", () => {
     const bashCheck = spawnSync("bash", ["-n", resolve(deployDir, "backup-pg.sh")], { encoding: "utf8" });
     expect(bashCheck.status).toBe(0);
 
-    // README.md: 5-minute Singapore -> Hong Kong cutover runbook
+    // 7. README.md: --build bootstrap, URL-encoding note, and 5-minute Singapore -> Hong Kong cutover runbook
+    expect(files.readme).toContain("docker compose up -d --build");
+    expect(files.readme).toContain("URL-encode");
     expect(files.readme).toContain("TTL=60s");
     expect(files.readme).toContain("pg_dump");
     expect(files.readme).toContain("pg_restore");
     expect(files.readme).toContain("Hong Kong");
+
+    // 8. Optional docker compose config validation when docker CLI is available on the host
+    const hasDocker = spawnSync("docker", ["compose", "version"], { encoding: "utf8" });
+    if (hasDocker.status === 0) {
+      const cfg = spawnSync("docker", ["compose", "config", "-q"], {
+        cwd: deployDir,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          POSTGRES_PASSWORD: "placeholderhexpassword0123456789",
+          TENANT_METRICS_ANON_SALT: "0123456789abcdef0123456789abcdef",
+          RELAY_SIGNING_SECRET: "fedcba9876543210fedcba9876543210",
+          ACME_EMAIL: "ops@example.com",
+        },
+      });
+      expect(cfg.status, cfg.stderr).toBe(0);
+    }
   });
 
   test("deploy/cloud-hub/ contains zero real public IPs, live tokens, or hardcoded secrets", () => {
     if (!existsSync(deployDir)) return;
     const files = loadDeployFiles();
     const allText = Object.values(files).join("\n");
-    // No non-loopback / non-bind IPv4 literals
+    // Allow only loopback, bind-all, and RFC 1918 bridge CIDR bases used in COMMHUB_TRUSTED_PROXY_IPS
     const ipv4s = allText.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) ?? [];
-    const allowedIps = new Set(["127.0.0.1", "0.0.0.0"]);
+    const allowedIps = new Set(["127.0.0.1", "0.0.0.0", "10.0.0.0", "172.16.0.0"]);
     for (const ip of ipv4s) {
       expect(allowedIps.has(ip), `unexpected IPv4 literal in deploy/cloud-hub/: ${ip}`).toBe(true);
     }

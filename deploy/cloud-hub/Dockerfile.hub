@@ -1,0 +1,19 @@
+# Managed Cloud Hub (commhub-server) — pinned Bun 1.3.14 with production dependencies installed.
+FROM oven/bun:1.3.14
+
+WORKDIR /app/server
+COPY server/package.json server/tsconfig.json ./
+RUN bun install --production
+
+COPY server/src ./src
+COPY server/bin ./bin
+
+RUN mkdir -p /data/uploads
+
+ENV NODE_ENV=production \
+    COMMHUB_SERVER=1 \
+    PORT=3000 \
+    COMMHUB_UPLOADS_DIR=/data/uploads
+
+EXPOSE 3000
+CMD ["bun", "run", "src/index.ts"]

@@ -11,10 +11,16 @@ Standard Docker Compose deployment for `cloud.anet.sh` (managed multi-tenant Hub
 ```bash
 cd deploy/cloud-hub
 cp .env.example .env
-# Edit .env with strong random values (openssl rand -hex 32) — never commit .env
+# Edit .env with strong random values (e.g. `openssl rand -hex 24`) — never commit .env.
+# Note: use an alphanumeric/hex POSTGRES_PASSWORD, or URL-encode special characters (`@`, `:`, `%`, `/`, `#`) in DATABASE_URL.
+# Keep COMMHUB_PG_EXPERIMENTAL=1 (required by PostgreSQL transactional features / Plan)
+# and COMMHUB_TRUSTED_PROXY_IPS aligned with the internal Caddy bridge CIDR.
+# Set DNS_PROVIDER=vercel (default for anet.sh) or cloudflare with your DNS_API_TOKEN.
 chmod 600 .env
-docker compose up -d
+docker compose up -d --build
 ```
+
+All three application images (`Dockerfile.hub`, `Dockerfile.relay`, and `Dockerfile.caddy` with both `vercel` and `cloudflare` DNS-01 plugins) are built reproducibly from pinned base tags (`oven/bun:1.3.14`, `caddy:2.8.4-builder`, `caddy:2.8.4-alpine`).
 
 Verify health locally on the host:
 
@@ -52,9 +58,9 @@ Because state lives solely in PostgreSQL 16 + uploads volume and TLS is managed 
 
 ### T-24h: Prepare DNS & Warm Target Host
 1. Lower DNS A-record TTL to **`TTL=60s`** for `cloud.anet.sh`, `relay.anet.sh`, and `*.h.anet.sh`.
-2. Provision the target Hong Kong Linux Docker host, clone the pinned commit, copy `.env` (`chmod 600`), and pre-pull images:
+2. Provision the target Hong Kong Linux Docker host, clone the pinned commit, copy `.env` (`chmod 600`), and pre-build images:
    ```bash
-   docker compose pull
+   docker compose build
    docker compose up -d postgres
    ```
 3. Pre-sync historical uploads (`rsync -az` from `<SOURCE_SG_IP>` to `<TARGET_HK_IP>`).
@@ -74,7 +80,7 @@ Because state lives solely in PostgreSQL 16 + uploads volume and TLS is managed 
    sha256sum -c /var/backups/anet-cloud-hub/commhub-<STAMP>.sql.gz.sha256
    gunzip -c /var/backups/anet-cloud-hub/commhub-<STAMP>.sql.gz \
      | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U commhub -d commhub
-   docker compose up -d
+   docker compose up -d --build
    ```
 4. Smoke-check `GET /api/hub/capabilities` and `GET /_relay/health` on Hong Kong before switching DNS.
 
