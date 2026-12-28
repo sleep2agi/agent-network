@@ -1,6 +1,8 @@
 // #6944 (parent #6926 / #6925, Track 1 PR4) — Slug allocation & lifecycle governance:
 // Free 8-char ephemeral slugs (7d inactivity reclaim), Pro 4-30 char fixed slugs
-// (30d anti-squatting cooling period), pluggable store interface, and atomic rotate-slug.
+// (30d anti-squatting cooling period), pluggable memory/JSON-file store, and atomic rotate-slug.
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import {
   EPHEMERAL_SLUG_RE,
   generateEphemeralSlug,
@@ -44,6 +46,48 @@ export function createMemoryRegistryStore(): RelayRegistryStore {
   };
 }
 
+function isValidSlugRecord(raw: unknown): raw is SlugRecord {
+  if (!raw || typeof raw !== "object") return false;
+  const r = raw as Record<string, unknown>;
+  return typeof r.slug === "string" && r.slug.length > 0
+    && typeof r.tunnelId === "string"
+    && (r.kind === "ephemeral" || r.kind === "fixed")
+    && (r.tier === "free" || r.tier === "pro")
+    && typeof r.lastActiveAt === "number" && Number.isFinite(r.lastActiveAt)
+    && (r.coolingUntil === null || (typeof r.coolingUntil === "number" && Number.isFinite(r.coolingUntil)))
+    && (r.releasedFromTunnelId === null || typeof r.releasedFromTunnelId === "string");
+}
+
+export function createJsonFileRegistryStore(filePath: string): RelayRegistryStore {
+  const mem = createMemoryRegistryStore();
+  if (existsSync(filePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { records?: unknown[] };
+      if (Array.isArray(parsed?.records)) {
+        for (const rec of parsed.records) {
+          if (isValidSlugRecord(rec)) mem.set(rec);
+        }
+      }
+    } catch {
+      // Corrupt/empty registry file starts clean rather than crashing relay boot.
+    }
+  }
+  let tmpSeq = 0;
+  function flush(): void {
+    mkdirSync(dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.${process.pid}.${++tmpSeq}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ v: 1, records: Array.from(mem.values()) }), { encoding: "utf8", mode: 0o600 });
+    renameSync(tmp, filePath);
+  }
+  return {
+    get: (slug) => mem.get(slug),
+    set(rec) { mem.set(rec); flush(); },
+    delete(slug) { if (mem.get(slug) === undefined) return; mem.delete(slug); flush(); },
+    getByTunnel: (tunnelId) => mem.getByTunnel(tunnelId),
+    values: () => mem.values(),
+  };
+}
+
 export interface RelayRegistryOptions { store?: RelayRegistryStore; ephemeralTtlMs?: number; proCoolingMs?: number; enforceProForFixedSlug?: boolean; }
 export type SlugAllocateResult =
   | { ok: true; slug: string; kind: RelaySlugKind; tier: RelayTier }
@@ -53,7 +97,7 @@ export function createRelayRegistry(opts: RelayRegistryOptions = {}) {
   const store = opts.store ?? createMemoryRegistryStore();
   const ephemeralTtlMs = opts.ephemeralTtlMs ?? EPHEMERAL_INACTIVE_TTL_MS;
   const proCoolingMs = opts.proCoolingMs ?? PRO_COOLING_PERIOD_MS;
-  const enforceProForFixed = opts.enforceProForFixedSlug ?? false;
+  const enforceProForFixed = opts.enforceProForFixedSlug ?? true;
 
   function sweep(now = Date.now(), isActiveSlug?: (slug: string) => boolean): number {
     let removed = 0;
@@ -87,7 +131,7 @@ export function createRelayRegistry(opts: RelayRegistryOptions = {}) {
     const now = input.now ?? Date.now();
     const tier: RelayTier = input.tier === "pro" ? "pro" : "free";
     sweep(now, input.isActiveSlug);
-    const current = store.getByTunnel(input.tunnelId);
+    let current = store.getByTunnel(input.tunnelId);
 
     if (input.requestedSlug !== undefined) {
       const checkKind = tier === "pro" ? "fixed" : "any";
@@ -100,23 +144,32 @@ export function createRelayRegistry(opts: RelayRegistryOptions = {}) {
           if (existing.releasedFromTunnelId !== input.tunnelId) {
             return { ok: false, error: "slug_in_cooling_period", cooling_until: new Date(existing.coolingUntil).toISOString() };
           }
+          if (existing.kind === "fixed" && tier !== "pro" && enforceProForFixed) {
+            return { ok: false, error: "fixed_slug_requires_pro" };
+          }
         } else if (existing.tunnelId !== input.tunnelId) {
           return { ok: false, error: "slug_in_use" };
         }
       }
-      const isReclaimingOwn = existing?.tunnelId === input.tunnelId || existing?.releasedFromTunnelId === input.tunnelId;
-      if (tier === "free" && enforceProForFixed && !EPHEMERAL_SLUG_RE.test(slug) && !isReclaimingOwn) {
+      const isFixedTarget = !EPHEMERAL_SLUG_RE.test(slug) || existing?.kind === "fixed";
+      if (tier === "free" && enforceProForFixed && isFixedTarget) {
+        if (current && current.kind === "fixed") releaseRecord(current, now);
         return { ok: false, error: "fixed_slug_requires_pro" };
       }
       if (current && current.slug !== slug) releaseRecord(current, now);
-      const kind: RelaySlugKind = tier === "pro" ? "fixed" : "ephemeral";
+      const kind: RelaySlugKind = tier === "pro" || existing?.kind === "fixed" ? "fixed" : "ephemeral";
       store.set({ slug, tunnelId: input.tunnelId, kind, tier, lastActiveAt: now, coolingUntil: null, releasedFromTunnelId: null });
       return { ok: true, slug, kind, tier };
     }
 
     if (current && current.coolingUntil === null) {
-      store.set({ ...current, tier, lastActiveAt: now });
-      return { ok: true, slug: current.slug, kind: current.kind, tier };
+      if (current.kind === "fixed" && tier === "free" && enforceProForFixed) {
+        releaseRecord(current, now);
+        current = undefined;
+      } else {
+        store.set({ ...current, tier, lastActiveAt: now });
+        return { ok: true, slug: current.slug, kind: current.kind, tier };
+      }
     }
     for (let i = 0; i < 16; i++) {
       const candidate = generateEphemeralSlug();
@@ -144,10 +197,15 @@ export function createRelayRegistry(opts: RelayRegistryOptions = {}) {
     };
   }
 
-  function rotateSlug(tunnelId: string, tier: RelayTier = "free", now = Date.now()): SlugAllocateResult {
+  function rotateSlug(
+    tunnelId: string,
+    tier: RelayTier = "free",
+    now = Date.now(),
+    isActiveSlug?: (slug: string) => boolean,
+  ): SlugAllocateResult {
     const current = store.getByTunnel(tunnelId);
     if (current) releaseRecord(current, now);
-    return allocate({ tunnelId, tier, now });
+    return allocate({ tunnelId, tier, now, isActiveSlug });
   }
 
   return {

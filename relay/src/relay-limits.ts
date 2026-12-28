@@ -67,6 +67,91 @@ export function createBandwidthBudget(maxBytesPerSec: number) {
   };
 }
 
+export function normalizePeerIp(ip: string | null | undefined): string {
+  const raw = (ip ?? "").trim();
+  if (!raw) return "";
+  const unbracketed = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  const lower = unbracketed.toLowerCase();
+  return lower.startsWith("::ffff:") ? lower.slice(7) : lower;
+}
+
+function parseIpv4ToUint32(ip: string): number | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let out = 0;
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    out = out * 256 + n;
+  }
+  return out >>> 0;
+}
+
+export interface TrustedProxyMatcher { isTrusted(ip: string): boolean; }
+
+export function createTrustedProxyMatcher(entries?: readonly string[] | string): TrustedProxyMatcher {
+  const rawList = typeof entries === "string"
+    ? entries.split(",")
+    : Array.isArray(entries)
+      ? entries
+      : [];
+  const exact = new Set<string>();
+  const ipv4Cidrs: Array<{ network: number; mask: number }> = [];
+  for (const raw of rawList) {
+    const item = raw.trim();
+    if (!item) continue;
+    const slash = item.indexOf("/");
+    if (slash > 0) {
+      const addr = normalizePeerIp(item.slice(0, slash));
+      const prefix = Number(item.slice(slash + 1));
+      const v4 = parseIpv4ToUint32(addr);
+      if (v4 !== null && Number.isInteger(prefix) && prefix >= 0 && prefix <= 32) {
+        const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+        ipv4Cidrs.push({ network: (v4 & mask) >>> 0, mask });
+      }
+      continue;
+    }
+    const norm = normalizePeerIp(item);
+    if (norm) exact.add(norm);
+  }
+  return {
+    isTrusted(ip: string): boolean {
+      const norm = normalizePeerIp(ip);
+      if (!norm) return false;
+      if (exact.has(norm)) return true;
+      if (ipv4Cidrs.length > 0) {
+        const v4 = parseIpv4ToUint32(norm);
+        if (v4 !== null) {
+          for (const c of ipv4Cidrs) {
+            if (((v4 & c.mask) >>> 0) === c.network) return true;
+          }
+        }
+      }
+      return false;
+    },
+  };
+}
+
+export function resolveRelayClientIp(
+  req: Request,
+  peerAddress: string | null | undefined,
+  trustedProxies: TrustedProxyMatcher,
+): string {
+  const peer = normalizePeerIp(peerAddress);
+  if (!peer || !trustedProxies.isTrusted(peer)) return peer || "unknown";
+  const fwd = req.headers.get("x-forwarded-for");
+  if (fwd) {
+    const hops = fwd.split(",").map((s) => normalizePeerIp(s)).filter(Boolean);
+    for (let i = hops.length - 1; i >= 0; i--) {
+      if (!trustedProxies.isTrusted(hops[i]!)) return hops[i]!;
+    }
+    if (hops.length > 0) return hops[0]!;
+  }
+  const realIp = normalizePeerIp(req.headers.get("x-real-ip"));
+  return realIp || peer;
+}
+
 export function safeRelayErrorCorsHeaders(
   req: Request,
   baseDomain: string,
@@ -82,7 +167,7 @@ export function safeRelayErrorCorsHeaders(
   const base = baseDomain.toLowerCase();
 
   let allowed = false;
-  if (parsed.protocol === "https:") {
+  if (parsed.protocol === "https:" && parsed.port === "") {
     if (host === "anet.sh") {
       allowed = true;
     } else if (host.endsWith(`.${base}`)) {

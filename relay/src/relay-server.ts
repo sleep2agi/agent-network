@@ -7,8 +7,8 @@ import {
   isBlockedTunnelPath, parseTunnelHello, type TunnelHelloMetadata,
 } from "../../server/src/tunnel-protocol.js";
 import { TUNNEL_BASE_DOMAIN, buildTunnelPublicUrl, validateTunnelSlug } from "../../server/src/tunnel-slug.js";
-import { DEFAULT_MAX_TOTAL_TUNNELS, createRelayRateLimiter, getRelayTierLimits, safeRelayErrorCorsHeaders, type RelayRateLimiter, type RelayTierLimits } from "./relay-limits.js";
-import { createRelayRegistry, type RelayRegistry, type RelayTier } from "./relay-registry.js";
+import { DEFAULT_MAX_TOTAL_TUNNELS, createRelayRateLimiter, createTrustedProxyMatcher, getRelayTierLimits, resolveRelayClientIp, safeRelayErrorCorsHeaders, type RelayRateLimiter, type RelayTierLimits } from "./relay-limits.js";
+import { createJsonFileRegistryStore, createRelayRegistry, type RelayRegistry, type RelayTier } from "./relay-registry.js";
 import { TunnelStreamMux } from "./stream-mux.js";
 
 const CTL_RE = /[\x00-\x1f\x7f]/;
@@ -25,12 +25,14 @@ export interface RelayServerOptions {
   heartbeatIntervalMs?: number; heartbeatTimeoutMs?: number; handshakeTimeoutMs?: number;
   sseWindowBytes?: number; headerTimeoutMs?: number; maxRequestBodyBytes?: number;
   wsAckTimeoutMs?: number; maxWsPreAckQueue?: number; maxTotalTunnels?: number;
-  registry?: RelayRegistry; rateLimiter?: RelayRateLimiter; enforceProForFixedSlug?: boolean;
+  registry?: RelayRegistry; registryPath?: string; sweepIntervalMs?: number;
+  rateLimiter?: RelayRateLimiter; enforceProForFixedSlug?: boolean; trustedProxyIps?: readonly string[] | string;
   tierLimitsOverride?: Partial<Record<RelayTier, Partial<Omit<RelayTierLimits, "tier">>>>;
   logger?: RelayLogger;
 }
 export interface RelayServerHandle {
   server: ReturnType<typeof Bun.serve>; port: number; url: string; registry: RelayRegistry;
+  releaseTunnel: (tunnelId: string, now?: number) => { releasedSlug: string | null; coolingUntil: string | null };
   stats: () => { active_tunnels: number; active_streams: number }; stop: () => void;
 }
 type WsData =
@@ -95,7 +97,16 @@ export function startRelayServer(opts: RelayServerOptions = {}): RelayServerHand
   const hbInterval = opts.heartbeatIntervalMs ?? TUNNEL_HEARTBEAT_INTERVAL_MS, hbTimeout = opts.heartbeatTimeoutMs ?? TUNNEL_HEARTBEAT_TIMEOUT_MS;
   const hsTimeout = opts.handshakeTimeoutMs ?? 5_000, sseWindowBytes = opts.sseWindowBytes ?? TUNNEL_SSE_WINDOW_BYTES;
   const maxTotalTunnels = Math.max(1, opts.maxTotalTunnels ?? DEFAULT_MAX_TOTAL_TUNNELS);
-  const registry = opts.registry ?? createRelayRegistry({ enforceProForFixedSlug: opts.enforceProForFixedSlug });
+  const enforceProForFixedSlug = opts.enforceProForFixedSlug ?? (process.env.RELAY_ENFORCE_PRO_FIXED_SLUG !== "0");
+  const registryPath = opts.registryPath ?? process.env.RELAY_REGISTRY_PATH?.trim() ?? "";
+  const registry = opts.registry ?? createRelayRegistry({
+    ...(registryPath ? { store: createJsonFileRegistryStore(registryPath) } : {}),
+    enforceProForFixedSlug,
+  });
+  const trustedProxyRaw = opts.trustedProxyIps !== undefined
+    ? opts.trustedProxyIps
+    : (process.env.RELAY_TRUSTED_PROXY_IPS ?? process.env.COMMHUB_TRUSTED_PROXY_IPS ?? "");
+  const trustedProxies = createTrustedProxyMatcher(trustedProxyRaw);
   const rateLimiter = opts.rateLimiter ?? createRelayRateLimiter();
   const log: RelayLogger = opts.logger ?? (() => {});
   const bySlug = new Map<string, TunnelStreamMux>(), byId = new Map<string, TunnelStreamMux>(), maxEpoch = new Map<string, number>();
@@ -103,8 +114,19 @@ export function startRelayServer(opts: RelayServerOptions = {}): RelayServerHand
   const jsonRes = (status: number, body: Record<string, unknown>, req?: Request, slug?: string, extra?: Record<string, string>) =>
     new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...(req ? safeRelayErrorCorsHeaders(req, baseDomain, slug) : {}), ...(extra ?? {}) } });
   const detach = (s: TunnelStreamMux) => { if (bySlug.get(s.slug) === s) bySlug.delete(s.slug); if (byId.get(s.tunnelId) === s) byId.delete(s.tunnelId); registry.touch(s.slug); };
+  const releaseTunnel = (tunnelId: string, now = Date.now()) => {
+    const prev = byId.get(tunnelId);
+    if (prev) { detach(prev); prev.destroy("slug_released", true); }
+    const res = registry.downgradeOrRelease(tunnelId, now);
+    if (res.releasedSlug) log("tunnel_slug_released", { slug: res.releasedSlug, cooling: Boolean(res.coolingUntil) });
+    return res;
+  };
   const stats = () => { let active_streams = 0; for (const s of bySlug.values()) active_streams += s.activeStreamCount; return { active_tunnels: bySlug.size, active_streams }; };
-  const rejectHello = (ws: { send(d: Uint8Array): unknown; close(c?: number, r?: string): void }, error: string) => { ws.send(encodeJsonFrame(0, TunnelFrameType.HELLO_ACK, { ok: false, error })); ws.close(1008, error); };
+  const rejectHello = (ws: { send(d: Uint8Array): unknown; close(c?: number, r?: string): void }, error: string, extra?: Record<string, unknown>) => { ws.send(encodeJsonFrame(0, TunnelFrameType.HELLO_ACK, { ok: false, error, ...(extra ?? {}) })); ws.close(1008, error); };
+  const recordEpoch = (tunnelId: string, epoch: number) => {
+    if (!maxEpoch.has(tunnelId) && maxEpoch.size >= 50_000) { const oldest = maxEpoch.keys().next().value; if (oldest !== undefined) maxEpoch.delete(oldest); }
+    maxEpoch.set(tunnelId, epoch);
+  };
 
   const hbTimer = setInterval(() => {
     const now = Date.now();
@@ -114,6 +136,12 @@ export function startRelayServer(opts: RelayServerOptions = {}): RelayServerHand
     }
   }, Math.max(10, Math.min(hbInterval, Math.floor(hbTimeout / 4), 1000)));
   hbTimer.unref?.();
+
+  const sweepTimer = setInterval(() => {
+    const removed = registry.sweep(Date.now(), (s) => bySlug.has(s));
+    if (removed > 0) log("registry_swept", { removed });
+  }, Math.max(50, opts.sweepIntervalMs ?? 10 * 60 * 1000));
+  sweepTimer.unref?.();
 
   const server = Bun.serve<WsData>({
     port: opts.port ?? Number(process.env.RELAY_PORT ?? 8787), hostname: opts.hostname ?? process.env.RELAY_HOST ?? "0.0.0.0",
@@ -134,7 +162,7 @@ export function startRelayServer(opts: RelayServerOptions = {}): RelayServerHand
       const session = bySlug.get(slugCheck.slug);
       if (!session || session.isClosed) return jsonRes(503, { ok: false, error: "tunnel_offline" }, req, slugCheck.slug);
       const limits = limitsFor(session.tier);
-      const clientIp = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || srv.requestIP?.(req)?.address || "unknown";
+      const clientIp = resolveRelayClientIp(req, srv.requestIP?.(req)?.address, trustedProxies);
       const rl = rateLimiter.check(slugCheck.slug, clientIp, limits.maxRequestsPerMinPerIp);
       if (!rl.ok) return jsonRes(429, { ok: false, error: rl.error, retry_after_ms: rl.retry_after_ms }, req, slugCheck.slug, { "retry-after": String(Math.ceil(rl.retry_after_ms / 1000)) });
       const rawCl = req.headers.get("content-length");
@@ -191,9 +219,23 @@ export function startRelayServer(opts: RelayServerOptions = {}): RelayServerHand
           if (claims.tier === "pro") tier = "pro";
         }
         if (hello.conn_epoch <= (maxEpoch.get(hello.tunnel_id) ?? 0)) { rejectHello(ws, "stale_conn_epoch"); return; }
+        if (raw?.release_slug === true) {
+          recordEpoch(hello.tunnel_id, hello.conn_epoch);
+          const rel = releaseTunnel(hello.tunnel_id);
+          ws.send(encodeJsonFrame(0, TunnelFrameType.HELLO_ACK, { ok: true, released_slug: rel.releasedSlug, cooling_until: rel.coolingUntil, conn_epoch: hello.conn_epoch }));
+          ws.close(1000, "slug_released");
+          return;
+        }
         if (!byId.has(hello.tunnel_id) && byId.size >= maxTotalTunnels) { rejectHello(ws, "tunnel_capacity_exceeded"); return; }
-        const alloc = registry.allocate({ tunnelId: hello.tunnel_id, tier, requestedSlug: hello.requested_slug, isActiveSlug: (s) => bySlug.has(s) });
-        if (!alloc.ok) { rejectHello(ws, alloc.error); return; }
+        const alloc = raw?.rotate_slug === true
+          ? registry.rotateSlug(hello.tunnel_id, tier, Date.now(), (s) => bySlug.has(s))
+          : registry.allocate({ tunnelId: hello.tunnel_id, tier, requestedSlug: hello.requested_slug, isActiveSlug: (s) => bySlug.has(s) });
+        if (!alloc.ok) {
+          const prevActive = byId.get(hello.tunnel_id);
+          if (prevActive && registry.getRecord(prevActive.slug)?.coolingUntil !== null) { detach(prevActive); prevActive.destroy("downgraded", true); }
+          rejectHello(ws, alloc.error, alloc.cooling_until ? { cooling_until: alloc.cooling_until } : undefined);
+          return;
+        }
         const slug = alloc.slug;
         const slugOwner = bySlug.get(slug);
         if (slugOwner && slugOwner.tunnelId !== hello.tunnel_id) { rejectHello(ws, "slug_in_use"); return; }
@@ -205,8 +247,7 @@ export function startRelayServer(opts: RelayServerOptions = {}): RelayServerHand
           sseWindowBytes, headerTimeoutMs: opts.headerTimeoutMs,
           onGoaway: () => detach(session), onProtocolError: (error) => { detach(session); log("tunnel_protocol_error", { slug, error }); },
         });
-        if (!maxEpoch.has(hello.tunnel_id) && maxEpoch.size >= 50_000) { const oldest = maxEpoch.keys().next().value; if (oldest !== undefined) maxEpoch.delete(oldest); }
-        maxEpoch.set(hello.tunnel_id, hello.conn_epoch);
+        recordEpoch(hello.tunnel_id, hello.conn_epoch);
         if (prev && prev.slug !== slug && bySlug.get(prev.slug) === prev) bySlug.delete(prev.slug);
         bySlug.set(slug, session); byId.set(hello.tunnel_id, session); d.session = session;
         if (prev) prev.destroy("superseded", true);
@@ -223,7 +264,7 @@ export function startRelayServer(opts: RelayServerOptions = {}): RelayServerHand
       },
     },
   });
-  const stop = () => { clearInterval(hbTimer); for (const s of Array.from(bySlug.values())) { detach(s); s.destroy("relay_shutdown", true); } server.stop(true); };
-  return { server, port: server.port ?? 0, url: `http://127.0.0.1:${server.port ?? 0}`, registry, stats, stop };
+  const stop = () => { clearInterval(hbTimer); clearInterval(sweepTimer); for (const s of Array.from(bySlug.values())) { detach(s); s.destroy("relay_shutdown", true); } server.stop(true); };
+  return { server, port: server.port ?? 0, url: `http://127.0.0.1:${server.port ?? 0}`, registry, releaseTunnel, stats, stop };
 }
 if (import.meta.main) { const h = startRelayServer(); console.log(`[anet-relay] listening on ${h.url}`); }
