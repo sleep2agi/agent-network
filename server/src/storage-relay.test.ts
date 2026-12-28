@@ -1058,6 +1058,42 @@ describe("Hub /api/storage/* & ModelScope/OSS/S3 direct relay HTTP E2E", () => {
     }
   });
 
+  test("#6970 non-relay 13 MiB ceiling blocks chunked public routes and nested /api/uploads/relay/foo/bar", async () => {
+    // 1. Transfer-Encoding: chunked (no Content-Length) > 13 MiB to public POST /api/auth/login -> 413 payload_too_large
+    const chunkSize = 1024 * 1024;
+    let chunksSent = 0;
+    const oversizedChunkedLogin = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        if (chunksSent >= 16) {
+          ctrl.close();
+          return;
+        }
+        chunksSent += 1;
+        ctrl.enqueue(new Uint8Array(chunkSize).fill(0x61));
+      },
+    });
+    const loginRes = await fetch(`${hubBase}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: oversizedChunkedLogin,
+    });
+    expect(loginRes.status).toBe(413);
+    expect((await loginRes.json() as any).error).toBe("payload_too_large");
+
+    // 2. Nested path PUT /api/uploads/relay/foo/bar > 13 MiB does NOT bypass the 13 MiB ceiling -> 413 payload_too_large
+    const nestedOver = Buffer.alloc(13 * 1024 * 1024 + 4096, 0x42);
+    const nestedRes = await fetch(`${hubBase}/api/uploads/relay/foo/bar`, {
+      method: "PUT",
+      body: nestedOver,
+    });
+    expect(nestedRes.status).toBe(413);
+    expect((await nestedRes.json() as any).error).toBe("payload_too_large");
+
+    // 3. Hub remains immediately responsive after both early 413 rejections
+    const healthAfter = await fetch(`${hubBase}/health`);
+    expect(healthAfter.status).toBe(200);
+  });
+
   test("DM scope isolation enforced on /api/files/:id/direct", async () => {
     const dmBytes = Buffer.from("private-dm-photo-bytes");
     const sha = createHash("sha256").update(dmBytes).digest("hex");

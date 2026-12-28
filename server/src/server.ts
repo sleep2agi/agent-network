@@ -2652,6 +2652,16 @@ activeTunnelOriginGetter = () => tunnelClient.getActiveOrigin();
 const sessionSourceTransport = createSessionSourceTransport({ enabled: process.env.COMMHUB_SOURCE_FORK_PREVIEW === "1",
   directoryEnabled: process.env.COMMHUB_SOURCE_DIRECTORY_PREVIEW === "1", projectEnabled: process.env.COMMHUB_PROJECT_NEW_SESSION_PREVIEW === "1" });
 const MAX_RELAY_REQUEST_BODY_BYTES = MAX_REMOTE_UPLOAD_BYTES + 20 * 1024 * 1024;
+// #6970 — Exact single-source-of-truth matcher for streaming upload relay PUTs (same pattern as FILE_ID_REGEX).
+// Any other path (including nested /api/uploads/relay/foo/bar) MUST stay under the 13 MiB non-relay ceiling.
+const UPLOAD_RELAY_PUT_PATH_RE = /^\/api\/uploads\/relay\/([A-Za-z0-9_-]{8,64})$/;
+class PayloadTooLargeError extends Error {
+  readonly status = 413;
+  constructor() {
+    super("payload_too_large");
+    this.name = "PayloadTooLargeError";
+  }
+}
 const uploadRelayTickets = createUploadRelayTicketStore();
 const served = Bun.serve({
   port: opts?.port ?? PORT,
@@ -2659,41 +2669,90 @@ const served = Bun.serve({
   idleTimeout: 255, // max value: keep SSE & large relay upload connections alive (seconds)
   // #6970 — Allow PUT /api/uploads/relay/:file_id to stream up to MAX_REMOTE_UPLOAD_BYTES (500 MiB)
   // directly to upstream storage without buffering on disk; all other routes enforce the original
-  // MAX_REQUEST_CONTENT_LENGTH (13 MiB) ceiling right at the top of fetch().
+  // MAX_REQUEST_CONTENT_LENGTH (13 MiB) ceiling via both Content-Length fast-reject and a streaming
+  // byte-capped Request body wrapper right at the top of fetch().
   maxRequestBodySize: MAX_RELAY_REQUEST_BODY_BYTES,
   // #695 —— fetch 处理器抛出时不要让 Bun 回默认的非 JSON 500;带上异常 message,
   //   /mcp 客户端按 JSON-RPC 读 error.message,REST 客户端按 { ok:false, message } 读。
   error: (err) => buildServeErrorResponse(err),
 
-  async fetch(req, server) {
+  async fetch(rawReq, rawServer) {
     // 2026-11-11 安全排查 —— COMMHUB_ALLOWED_PEER_IPS：Hub 端口只接这些对端（外加本机回环）。
     // 生产 :9200 直接暴露在公网，但真正的来路只有本机（frp、本机节点）和 https 反代那台机器；
     // 没有云安全组权限时，在 Hub 里把其它来源挡在门外。不设 = 不限制（旧行为）。
-    if (!peerAllowed(server?.requestIP?.(req)?.address ?? null)) {
+    if (!peerAllowed(rawServer?.requestIP?.(rawReq)?.address ?? null)) {
       return new Response(JSON.stringify({ ok: false, error: "peer_not_allowed" }), { status: 403, headers: { "Content-Type": "application/json", Connection: "close" } });
     }
-    // 2026-09-16 —— 所有 JSON/文本响应在客户端要求时 gzip(见 http-gzip.ts);SSE/流式/二进制原样。
-    // 2026-09-30 —— 每个请求的路由形状 + 耗时进内存环(route-timing.ts),GET /api/stats/routes 看谁在吃 CPU。
-    return recordRouteTiming(req, performance.now(), await maybeGzipResponse(req, await logAuthRejection(req, explainExpiredSession(req, await (async (): Promise<Response | undefined> => {
-    const url = new URL(req.url, `http://localhost:${PORT}`);
+    const url = new URL(rawReq.url, `http://localhost:${PORT}`);
+    const isUploadRelayPut = rawReq.method === "PUT" && UPLOAD_RELAY_PUT_PATH_RE.test(url.pathname);
+    let bodyLimitExceeded = false;
+    let cappedRawReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let req: Request = rawReq;
+    let server = rawServer;
+    if (!isUploadRelayPut && rawReq.method !== "OPTIONS") {
+      const rawCl = rawReq.headers.get("content-length");
+      if (rawCl !== null) {
+        const declaredCl = Number(rawCl);
+        if (Number.isFinite(declaredCl) && declaredCl > MAX_REQUEST_CONTENT_LENGTH) {
+          return recordRouteTiming(rawReq, performance.now(), await drainAndEarlyReject(rawReq, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 })));
+        }
+      }
+      if (rawReq.body && rawReq.method !== "GET" && rawReq.method !== "HEAD") {
+        let seenBytes = 0;
+        const cappedBody = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              if (!cappedRawReader) cappedRawReader = rawReq.body!.getReader();
+              const { done, value } = await cappedRawReader.read();
+              if (done) {
+                controller.close();
+                return;
+              }
+              if (!value || value.byteLength === 0) return;
+              seenBytes += value.byteLength;
+              if (seenBytes > MAX_REQUEST_CONTENT_LENGTH) {
+                bodyLimitExceeded = true;
+                controller.error(new PayloadTooLargeError());
+                return;
+              }
+              controller.enqueue(value);
+            } catch (e) {
+              controller.error(e);
+            }
+          },
+          cancel(reason) {
+            if (bodyLimitExceeded) return;
+            if (cappedRawReader) void cappedRawReader.cancel(reason).catch(() => {});
+            else if (rawReq.body && !rawReq.body.locked) void rawReq.body.cancel(reason).catch(() => {});
+          },
+        });
+        req = new Request(rawReq.url, {
+          method: rawReq.method,
+          headers: rawReq.headers,
+          body: cappedBody,
+          signal: rawReq.signal,
+        });
+        const cachedPeerIp = rawServer?.requestIP?.(rawReq) ?? null;
+        if (rawServer) {
+          server = new Proxy(rawServer, {
+            get(target, prop) {
+              if (prop === "requestIP") {
+                return (rArg: Request) => (rArg === req ? cachedPeerIp : target.requestIP(rArg));
+              }
+              const value = Reflect.get(target, prop, target);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+        }
+      }
+    }
+    const dispatchInner = async (): Promise<Response | undefined> => {
+      try {
+        const res = await (async (): Promise<Response | undefined> => {
 
     // ── CORS preflight ──
     if (req.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: corsHeaders(req) });
-    }
-
-    // #6970 — Enforce the 13 MiB request-body ceiling on all routes except streaming upload relay.
-    // Bounded-drain + Connection: close prevents Bun 1.3.x from stalling the next request when
-    // rejecting a large body inside fetch().
-    const isUploadRelayPut = req.method === "PUT" && url.pathname.startsWith("/api/uploads/relay/");
-    if (!isUploadRelayPut) {
-      const rawCl = req.headers.get("content-length");
-      if (rawCl !== null) {
-        const declaredCl = Number(rawCl);
-        if (Number.isFinite(declaredCl) && declaredCl > MAX_REQUEST_CONTENT_LENGTH) {
-          return await drainAndEarlyReject(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 }));
-        }
-      }
     }
 
     // ── WebSocket: tmux terminal ──
@@ -2701,7 +2760,7 @@ const served = Bun.serve({
     if (wsMatch) {
       const tmuxErr = requireTmuxAccess(req, server);
       if (tmuxErr) return withCors(req, tmuxErr);
-      if (server.upgrade(req, { data: { tmuxName: wsMatch[1] } } as any)) return;
+      if (rawServer.upgrade(rawReq, { data: { tmuxName: wsMatch[1] } } as any)) return;
     }
 
     // ── MCP Streamable HTTP endpoint ──
@@ -5098,18 +5157,10 @@ const served = Bun.serve({
     // ── #6970 Server-side streaming upload relay (authenticated by single-use 32B ticket) ──
     // Placed before the global requireAuth gate because clients PUT directly to presign.upload.url
     // with empty headers (exact same capability-URL model as S3 presigned PUT; zero utok_/storage token).
-    const relayUploadMatch = url.pathname.match(/^\/api\/uploads\/relay\/([^/]+)$/);
-    if (relayUploadMatch && req.method === "PUT") {
+    const relayUploadMatch = req.method === "PUT" ? url.pathname.match(UPLOAD_RELAY_PUT_PATH_RE) : null;
+    if (relayUploadMatch) {
       const relayReject = (res: Response): Promise<Response> => drainAndEarlyReject(req, res);
-      let fileId: string;
-      try {
-        fileId = decodeURIComponent(relayUploadMatch[1]);
-      } catch {
-        return await relayReject(Response.json({ ok: false, error: "bad_file_id" }, { status: 400 }));
-      }
-      if (!FILE_ID_REGEX.test(fileId)) {
-        return await relayReject(Response.json({ ok: false, error: "bad_file_id" }, { status: 400 }));
-      }
+      const fileId = relayUploadMatch[1];
       const providedTicket = (url.searchParams.get("ticket") ?? "").trim();
       const acquired = uploadRelayTickets.acquire(fileId, providedTicket);
       if (!acquired.ok) {
@@ -12852,7 +12903,47 @@ Security: ${SECURITY_LABEL}
 `,
       { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } }   // #426
     ));
-    })()), { requestToken, tokenRejectionInfo: tokenRejectionWithId })));
+        })();
+        if (bodyLimitExceeded) {
+          if (cappedRawReader) {
+            let drained = 0;
+            const maxTailDrain = 4 * 1024 * 1024;
+            try {
+              while (drained < maxTailDrain) {
+                const { done, value } = await cappedRawReader.read();
+                if (done) break;
+                drained += value?.byteLength ?? 0;
+              }
+              if (drained >= maxTailDrain) void cappedRawReader.cancel().catch(() => {});
+            } catch {}
+            try { cappedRawReader.releaseLock(); } catch {}
+          }
+          return uploadEarlyReject(rawReq, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 }));
+        }
+        return res;
+      } catch (err) {
+        if (bodyLimitExceeded || err instanceof PayloadTooLargeError) {
+          if (cappedRawReader) {
+            let drained = 0;
+            const maxTailDrain = 4 * 1024 * 1024;
+            try {
+              while (drained < maxTailDrain) {
+                const { done, value } = await cappedRawReader.read();
+                if (done) break;
+                drained += value?.byteLength ?? 0;
+              }
+              if (drained >= maxTailDrain) void cappedRawReader.cancel().catch(() => {});
+            } catch {}
+            try { cappedRawReader.releaseLock(); } catch {}
+          }
+          return uploadEarlyReject(rawReq, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 }));
+        }
+        throw err;
+      }
+    };
+    // 2026-09-16 —— 所有 JSON/文本响应在客户端要求时 gzip(见 http-gzip.ts);SSE/流式/二进制原样。
+    // 2026-09-30 —— 每个请求的路由形状 + 耗时进内存环(route-timing.ts),GET /api/stats/routes 看谁在吃 CPU。
+    return recordRouteTiming(rawReq, performance.now(), await maybeGzipResponse(rawReq, await logAuthRejection(rawReq, explainExpiredSession(rawReq, await dispatchInner()), { requestToken, tokenRejectionInfo: tokenRejectionWithId })));
   },
 
   // ── WebSocket handler for tmux terminal streaming ──
