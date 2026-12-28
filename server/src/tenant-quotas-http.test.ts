@@ -2,10 +2,15 @@
 // runtime 5-dim cloud tenant quotas, network freeze guards, GET /api/auth/me cloud_quota,
 // /api/admin/cloud/* RBAC & zero-PII metrics, concurrent anti-oversell, and #95323 hardening.
 import "./require-explicit-test-db";
+process.env.COMMHUB_AUTH_TOKEN ||= "legacy-master-token-for-test";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { db } from "./db.js";
 import { sqliteToPostgres, type DbAdapter } from "./db-adapter.js";
 import { getActiveNetworkSseCount } from "./push.js";
+import { saveNetworkStorageConfig } from "./storage-relay.js";
 import { TENANT_METRICS_SQL } from "./tenant-metrics.js";
 import {
   TENANT_QUOTA_SCHEMA_DDL,
@@ -16,14 +21,23 @@ import {
   checkNodeQuota,
   checkSseConnectionQuota,
   checkStorageQuotaPreview,
+  getNetworkCloudQuotaSummary,
   getTierQuotaLimits,
+  refundStorageQuota,
+  releaseExpiredStorageReservations,
+  releaseStorageReservation,
+  reserveStorageQuota,
   setTenantControl,
+  settleStorageReservation,
 } from "./tenant-quotas.js";
-import { cloudTenantRateMonitor } from "./tenant-rest.js";
+import { cloudTenantRateMonitor, resolveLegacySseNetworkId } from "./tenant-rest.js";
 
 const STRONG_PW = "CloudQuotaPassw0rd!9";
+const LEGACY_MASTER = "legacy_master_test_secret_6952";
+const TEST_VAULT_KEY = "a".repeat(64);
 let hub: ReturnType<typeof Bun.serve> | null = null;
 let BASE = "";
+let completeCalls = 0;
 
 const ENV_KEYS = [
   "COMMHUB_CLOUD_MODE",
@@ -39,9 +53,13 @@ const ENV_KEYS = [
 function resetState(): void {
   for (const k of ENV_KEYS) delete process.env[k];
   cloudTenantRateMonitor.reset();
+  completeCalls = 0;
+  try { db.exec("DROP TRIGGER IF EXISTS test_fail_task_insert"); } catch {}
   for (const tbl of [
+    "tenant_storage_reservations",
     "tenant_usage_daily",
     "tenant_controls",
+    "network_storage_configs",
     "inbox",
     "tasks",
     "sessions",
@@ -117,8 +135,17 @@ function seedOnlineAgent(networkId: string, nodeId: string, alias: string, owner
 }
 
 beforeAll(async () => {
+  process.env.COMMHUB_AUTH_TOKEN ||= LEGACY_MASTER;
+  process.env.ANET_HUB_SECRET_VAULT_KEY = process.env.ANET_HUB_SECRET_VAULT_KEY || TEST_VAULT_KEY;
   const mod: any = await import("./server.js");
-  hub = mod.bootServer({ port: 0, hostname: "127.0.0.1" });
+  hub = mod.bootServer({
+    port: 0,
+    hostname: "127.0.0.1",
+    storageCompleteFn: async () => {
+      completeCalls += 1;
+      return { ok: true };
+    },
+  });
   BASE = `http://127.0.0.1:${hub!.port}`;
 });
 
@@ -401,6 +428,260 @@ describe("#6952 Track 2 PR3 — 5-dim quotas, freeze/unfreeze, /api/auth/me & /a
     for (const forbidden of ["rbac_admin", "rbac_bob", bob.networkId, admin.networkId, secretReason, admin.token, bob.token]) {
       expect(metricsRes.text).not.toContain(forbidden);
     }
+  });
+
+  test("Blocker 1: SSE /events/network/:id, /events/:session, and legacy SSE paths enforce freeze, SSE quota, and release", async () => {
+    const admin = await registerUser("leg_admin");
+    const alice = await registerUser("leg_alice");
+    seedOnlineAgent(alice.networkId, "node_leg_1", "agent_leg", alice.userId);
+    const nodeTok = await reqJson("POST", "/api/auth/node-token", {
+      token: alice.token,
+      body: { network_id: alice.networkId, node_name: "agent_leg", node_id: "node_leg_1" },
+    });
+    expect(nodeTok.status).toBe(200);
+    const masterTok = process.env.COMMHUB_AUTH_TOKEN || LEGACY_MASTER;
+
+    process.env.COMMHUB_TENANT_QUOTAS_ENABLED = "1";
+    process.env.COMMHUB_QUOTA_FREE_SSE = "1";
+
+    // Freeze network -> /events/network/:id (utok_), /events/:session (ntok_ & utok_), and legacy helper all reject without leaking freeze_reason
+    const secretReason = "LEGACY_FREEZE_SECRET_99";
+    setTenantControl(db, { networkId: alice.networkId, frozen: true, freezeReason: secretReason, updatedBy: admin.userId });
+    const obsFrozen = await reqJson("GET", `/events/network/${encodeURIComponent(alice.networkId)}`, { token: alice.token });
+    const sessNodeFrozen = await reqJson("GET", "/events/agent_leg", { token: nodeTok.json.token });
+    const sessUserFrozen = await reqJson("GET", `/events/agent_leg?network_id=${encodeURIComponent(alice.networkId)}`, { token: alice.token });
+    for (const r of [obsFrozen, sessNodeFrozen, sessUserFrozen]) {
+      expect(r.status).toBe(403);
+      expect(r.json).toEqual({ ok: false, error: "network_frozen" });
+      expect(r.text).not.toContain(secretReason);
+    }
+    // Legacy master token on /events/* is also blocked at requireAuth (401), and defense-in-depth resolver rejects frozen network without network_id
+    expect((await reqJson("GET", `/events/network/${encodeURIComponent(alice.networkId)}`, { token: masterTok })).status).toBe(401);
+    expect((await reqJson("GET", "/events/agent_leg", { token: masterTok })).status).toBe(401);
+    expect(resolveLegacySseNetworkId(db, "agent_leg", null)).toEqual({ ok: false, body: { ok: false, error: "network_frozen" } });
+
+    // Unfreeze -> resolver resolves owning network_id when omitted; /events/network/:id & /events/:session share 1-slot SSE cap and release on abort
+    setTenantControl(db, { networkId: alice.networkId, frozen: false, updatedBy: admin.userId });
+    expect(resolveLegacySseNetworkId(db, "agent_leg", null)).toEqual({ ok: true, networkId: alice.networkId });
+
+    const ac1 = new AbortController();
+    const obs1 = await fetch(`${BASE}/events/network/${encodeURIComponent(alice.networkId)}`, {
+      headers: { Authorization: `Bearer ${alice.token}` },
+      signal: ac1.signal,
+    });
+    expect(obs1.status).toBe(200);
+    expect(getActiveNetworkSseCount(alice.networkId)).toBe(1);
+
+    // 2nd observer stream & /events/:session stream both hit 429 quota_exceeded while slot is held
+    const obs2 = await reqJson("GET", `/events/network/${encodeURIComponent(alice.networkId)}`, { token: alice.token });
+    expect(obs2.status).toBe(429);
+    expect(obs2.json).toMatchObject({ ok: false, error: "quota_exceeded", quota: "sse_connections", limit: 1, used: 1 });
+    const sessBlocked = await reqJson("GET", "/events/agent_leg", { token: nodeTok.json.token });
+    expect(sessBlocked.status).toBe(429);
+    expect(sessBlocked.json).toMatchObject({ ok: false, error: "quota_exceeded", quota: "sse_connections" });
+
+    // Abort observer stream -> slot freed -> /events/:session succeeds and reserves slot, then releases on abort
+    ac1.abort();
+    await obs1.body?.cancel().catch(() => {});
+    for (let i = 0; i < 25 && getActiveNetworkSseCount(alice.networkId) > 0; i++) await Bun.sleep(20);
+    expect(getActiveNetworkSseCount(alice.networkId)).toBe(0);
+
+    const ac2 = new AbortController();
+    const sess1 = await fetch(`${BASE}/events/agent_leg`, {
+      headers: { Authorization: `Bearer ${nodeTok.json.token}` },
+      signal: ac2.signal,
+    });
+    expect(sess1.status).toBe(200);
+    expect(getActiveNetworkSseCount(alice.networkId)).toBe(1);
+
+    const sess2 = await reqJson("GET", `/events/agent_leg?network_id=${encodeURIComponent(alice.networkId)}`, { token: alice.token });
+    expect(sess2.status).toBe(429);
+
+    ac2.abort();
+    await sess1.body?.cancel().catch(() => {});
+    for (let i = 0; i < 25 && getActiveNetworkSseCount(alice.networkId) > 0; i++) await Bun.sleep(20);
+    expect(getActiveNetworkSseCount(alice.networkId)).toBe(0);
+  });
+
+  test("Blocker 2: external storage /api/uploads/presign reserves quota (no bypass, concurrent anti-oversell), repeated /complete is idempotent, and delta/cancel/expiry roll back cleanly", async () => {
+    await registerUser("s3_admin");
+    const alice = await registerUser("s3_alice");
+    const saved = saveNetworkStorageConfig(alice.networkId, alice.userId, "s3_alice", {
+      provider: "s3",
+      enabled: true,
+      bucket: "anet-quota-test-bucket",
+      region: "us-east-1",
+      access_key_id: "test_ak_id_6952",
+      access_key_secret: "test_sk_val_6952",
+    });
+    expect(saved.ok).toBe(true);
+
+    process.env.COMMHUB_TENANT_QUOTAS_ENABLED = "1";
+    process.env.COMMHUB_QUOTA_FREE_STORAGE_BYTES = "250";
+
+    // 1. Presign bypass blocked: repeated presign without calling complete immediately reserves quota
+    const p1 = await reqJson("POST", "/api/uploads/presign", {
+      token: alice.token,
+      body: { network_id: alice.networkId, name: "a.bin", size: 120 },
+    });
+    const p2 = await reqJson("POST", "/api/uploads/presign", {
+      token: alice.token,
+      body: { network_id: alice.networkId, name: "b.bin", size: 120 },
+    });
+    const p3 = await reqJson("POST", "/api/uploads/presign", {
+      token: alice.token,
+      body: { network_id: alice.networkId, name: "c.bin", size: 120 },
+    });
+    expect(p1.status).toBe(200);
+    expect(p1.json.mode).toBe("direct");
+    expect(p2.status).toBe(200);
+    expect(p2.json.mode).toBe("direct");
+    expect(p3.status).toBe(403);
+    expect(p3.json).toMatchObject({ ok: false, error: "quota_exceeded", quota: "storage_bytes", limit: 250, used: 240 });
+
+    // 2. Concurrent & repeated /api/uploads/complete is strictly idempotent (never double-charges)
+    const compBurst = await Promise.all([1, 2, 3].map(() => reqJson("POST", "/api/uploads/complete", {
+      token: alice.token,
+      body: { file_id: p1.json.file_id },
+    })));
+    for (const r of compBurst) expect(r.status).toBe(200);
+    const compAgain = await reqJson("POST", "/api/uploads/complete", {
+      token: alice.token,
+      body: { file_id: p1.json.file_id },
+    });
+    expect(compAgain.status).toBe(200);
+    expect(getNetworkCloudQuotaSummary(db, alice.networkId).storage_used_bytes).toBe(240);
+    expect(completeCalls).toBeGreaterThanOrEqual(1);
+
+    // 3. Concurrent presign burst anti-oversell: limit=200, 4 concurrent presigns of 100 bytes -> exactly 2 succeed
+    db.run("DELETE FROM tenant_storage_reservations");
+    db.run("DELETE FROM tenant_usage_daily");
+    process.env.COMMHUB_QUOTA_FREE_STORAGE_BYTES = "200";
+    const burst = await Promise.all([1, 2, 3, 4].map((i) => reqJson("POST", "/api/uploads/presign", {
+      token: alice.token,
+      body: { network_id: alice.networkId, name: `par_${i}.bin`, size: 100 },
+    })));
+    expect(burst.filter((r) => r.status === 200)).toHaveLength(2);
+    expect(burst.filter((r) => r.status === 403 && r.json?.quota === "storage_bytes")).toHaveLength(2);
+    expect(getNetworkCloudQuotaSummary(db, alice.networkId).storage_used_bytes).toBe(200);
+
+    // 4. Delta reconciliation (smaller actual refunds diff, larger charges diff), cancel rollback, and expiry reclamation
+    db.run("DELETE FROM tenant_storage_reservations");
+    db.run("DELETE FROM tenant_usage_daily");
+    const t0 = new Date("2026-12-28T12:00:00.000Z");
+    const tLater = new Date("2026-12-28T12:05:00.000Z");
+    expect(reserveStorageQuota(db, { fileId: "f_less", networkId: alice.networkId, bytes: 100, now: t0 }).ok).toBe(true);
+    expect(settleStorageReservation(db, { fileId: "f_less", networkId: alice.networkId, actualBytes: 60, now: t0 })).toMatchObject({ ok: true, used: 60 });
+    expect(settleStorageReservation(db, { fileId: "f_less", networkId: alice.networkId, actualBytes: 60, now: t0 })).toMatchObject({ ok: true, used: 60, idempotent: true });
+
+    expect(reserveStorageQuota(db, { fileId: "f_more", networkId: alice.networkId, bytes: 50, now: t0 }).ok).toBe(true);
+    expect(settleStorageReservation(db, { fileId: "f_more", networkId: alice.networkId, actualBytes: 80, now: t0 })).toMatchObject({ ok: true, used: 140 });
+
+    expect(reserveStorageQuota(db, { fileId: "f_cancel", networkId: alice.networkId, bytes: 50, now: t0 }).ok).toBe(true);
+    expect(getNetworkCloudQuotaSummary(db, alice.networkId, { now: t0 }).storage_used_bytes).toBe(190);
+    expect(releaseStorageReservation(db, { fileId: "f_cancel", status: "cancelled", now: t0 })).toBe(true);
+    expect(releaseStorageReservation(db, { fileId: "f_cancel", status: "cancelled", now: t0 })).toBe(false);
+    expect(getNetworkCloudQuotaSummary(db, alice.networkId, { now: t0 }).storage_used_bytes).toBe(140);
+
+    expect(reserveStorageQuota(db, { fileId: "f_exp", networkId: alice.networkId, bytes: 60, ttlMs: 10_000, now: t0 }).ok).toBe(true);
+    expect(getNetworkCloudQuotaSummary(db, alice.networkId, { now: t0 }).storage_used_bytes).toBe(200);
+    // After expiry, reservation is automatically reclaimed and refunded (never negative)
+    expect(releaseExpiredStorageReservations(db, { networkId: alice.networkId, now: tLater })).toBe(1);
+    expect(getNetworkCloudQuotaSummary(db, alice.networkId, { now: tLater }).storage_used_bytes).toBe(140);
+    refundStorageQuota(db, { networkId: alice.networkId, bytes: 99999, now: tLater });
+    expect(getNetworkCloudQuotaSummary(db, alice.networkId, { now: tLater }).storage_used_bytes).toBe(0);
+  });
+
+  test("Blocker 3: REST /api/task failure, MCP send_task failure, and local /api/upload disk-write failure roll back quota cleanly", async () => {
+    await registerUser("tx_admin");
+    const alice = await registerUser("tx_alice");
+    seedOnlineAgent(alice.networkId, "node_tx_1", "agent_tx", alice.userId);
+    const nodeTokRes = await reqJson("POST", "/api/auth/node-token", {
+      token: alice.token,
+      body: { network_id: alice.networkId, node_name: "sender_tx", node_id: "node_tx_sender" },
+    });
+    expect(nodeTokRes.status).toBe(200);
+
+    process.env.COMMHUB_TENANT_QUOTAS_ENABLED = "1";
+    process.env.COMMHUB_QUOTA_FREE_TASKS_DAILY = "1";
+    process.env.COMMHUB_QUOTA_FREE_STORAGE_BYTES = "100";
+
+    // 1. REST POST /api/task DB write failure inside transaction rolls back daily task quota
+    db.exec(`
+      CREATE TRIGGER test_fail_task_insert BEFORE INSERT ON tasks
+      BEGIN SELECT RAISE(ABORT, 'simulated_task_write_fail'); END;
+    `);
+    const restFail = await reqJson("POST", "/api/task", {
+      token: alice.token,
+      body: { alias: "agent_tx", task: "must fail", network_id: alice.networkId },
+    });
+    expect(restFail.status).toBe(500);
+    expect(getNetworkCloudQuotaSummary(db, alice.networkId).tasks_today).toBe(0);
+
+    // 2. MCP send_task DB write failure inside transaction rolls back daily task quota
+    const mcpCall = async (taskText: string) => {
+      const res = await fetch(`${BASE}/mcp`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${nodeTokRes.json.token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "send_task",
+            arguments: { alias: "agent_tx", task: taskText, from_session: "sender_tx" },
+          },
+        }),
+      });
+      return { status: res.status, text: await res.text() };
+    };
+    const mcpFail = await mcpCall("mcp must fail");
+    expect(mcpFail.text).toContain("simulated_task_write_fail");
+    expect(getNetworkCloudQuotaSummary(db, alice.networkId).tasks_today).toBe(0);
+
+    // Drop trigger -> normal dispatch now succeeds using the intact 1/1 quota slot
+    db.exec("DROP TRIGGER test_fail_task_insert");
+    const restOk = await reqJson("POST", "/api/task", {
+      token: alice.token,
+      body: { alias: "agent_tx", task: "now succeeds", network_id: alice.networkId },
+    });
+    expect(restOk.status).toBe(200);
+    expect(getNetworkCloudQuotaSummary(db, alice.networkId).tasks_today).toBe(1);
+
+    // 3. Replacement race (sent=false -> 409 queue_changed) does not consume extra quota
+    process.env.COMMHUB_QUOTA_FREE_TASKS_DAILY = "5";
+    const taskId = restOk.json.id ?? restOk.json.task_id;
+    db.run("UPDATE tasks SET status = 'completed' WHERE task_id = ?1", taskId);
+    const raceRes = await reqJson("POST", `/api/tasks/${encodeURIComponent(taskId)}/queue/retry`, {
+      token: alice.token,
+      body: { alias: "agent_tx", task: "stale retry", network_id: alice.networkId },
+    });
+    expect([404, 409]).toContain(raceRes.status);
+    expect(getNetworkCloudQuotaSummary(db, alice.networkId).tasks_today).toBe(1);
+
+    // 4. Local POST /api/upload disk-write failure symmetrically refunds storage quota (never negative)
+    const prevUploadsDir = process.env.COMMHUB_UPLOADS_DIR;
+    const tmpDir = mkdtempSync(join(tmpdir(), "anet-quota-fail-"));
+    const blockingFile = join(tmpDir, "not-a-dir");
+    writeFileSync(blockingFile, "block mkdirSync");
+    try {
+      process.env.COMMHUB_UPLOADS_DIR = blockingFile;
+      const failUp = await uploadBlob(alice.token, alice.networkId, 80, "fail.txt");
+      expect(failUp.status).toBe(500);
+      expect(getNetworkCloudQuotaSummary(db, alice.networkId).storage_used_bytes).toBe(0);
+    } finally {
+      if (prevUploadsDir === undefined) delete process.env.COMMHUB_UPLOADS_DIR;
+      else process.env.COMMHUB_UPLOADS_DIR = prevUploadsDir;
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+    // Subsequent real upload of 80 bytes succeeds with the refunded quota
+    const okUp = await uploadBlob(alice.token, alice.networkId, 80, "ok.txt");
+    expect(okUp.status).toBe(200);
+    expect(getNetworkCloudQuotaSummary(db, alice.networkId).storage_used_bytes).toBe(80);
   });
 
   test("SQLite/PG dual-stack SQL translation check for quota and metrics queries", () => {

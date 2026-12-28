@@ -16,14 +16,37 @@ export function recordTenantQuotaDenial(res: Extract<TenantQuotaCheckResult, { o
 }
 
 export class TenantQuotaError extends Error {
-  constructor(public readonly body: Record<string, unknown>) { super(String(body.error ?? "quota_exceeded")); }
+  constructor(
+    public readonly body: Record<string, unknown>,
+    public readonly quotaResult?: Extract<TenantQuotaCheckResult, { ok: false }>,
+  ) { super(String(body.error ?? "quota_exceeded")); }
 }
 
 export function assertNodeTokenTenantQuota(adapter: DbAdapter, networkId: string, isNewNode: boolean): void {
   if (!isTenantQuotasEnabled()) return;
   const res = isNewNode ? checkNodeQuota(adapter, { networkId }) : checkNetworkNotFrozen(adapter, networkId);
-  if (!res.ok) { recordTenantQuotaDenial(res); throw new TenantQuotaError(publicQuotaErrorBody(res)); }
+  if (!res.ok) { recordTenantQuotaDenial(res); throw new TenantQuotaError(publicQuotaErrorBody(res), res); }
   if (isNewNode) cloudTenantRateMonitor.recordWrite(networkId);
+}
+
+/** #6952 — Resolve owning network_id for legacy /events/:session streams without explicit ?network_id. */
+export function resolveLegacySseNetworkId(
+  adapter: DbAdapter,
+  sessionName: string,
+  explicitNetId: string | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): { ok: true; networkId: string | null } | { ok: false; body: Record<string, unknown> } {
+  if (explicitNetId) return { ok: true, networkId: explicitNetId };
+  if (!isTenantQuotasEnabled(env)) return { ok: true, networkId: null };
+  const rows = adapter.all<{ network_id: string }>(
+    "SELECT DISTINCT network_id FROM sessions WHERE alias = ?1 AND network_id IS NOT NULL UNION SELECT DISTINCT network_id FROM nodes WHERE alias = ?1 AND network_id IS NOT NULL",
+    sessionName,
+  );
+  for (const r of rows) {
+    const frz = checkNetworkNotFrozen(adapter, r.network_id, env);
+    if (!frz.ok) return { ok: false, body: publicQuotaErrorBody(frz) };
+  }
+  return { ok: true, networkId: rows[0]?.network_id ?? null };
 }
 
 const jsonResp = (body: Record<string, unknown>, status = 200) => Response.json(body, { status, headers: NO_STORE });
