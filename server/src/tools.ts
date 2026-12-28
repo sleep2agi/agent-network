@@ -8930,7 +8930,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "projects_list",
-    "Projects + org_goals. id: project doc. goal_scope_id: org doc. Nodes read only (users: projects_create/projects_update).",
+    "Projects + org_goals. id: project doc. goal_scope_id: org doc. Node tokens read only (users: projects_create/projects_update).",
     {
       network_id: z.string().max(200).optional(),
       id: z.string().min(1).max(200).optional(),
