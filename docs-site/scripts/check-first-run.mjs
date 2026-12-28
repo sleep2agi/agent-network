@@ -29,6 +29,48 @@ async function checkHandoff(page, mobile) {
   assert.equal(await buttons.first().getAttribute('aria-pressed'), 'true')
 }
 
+async function checkStudio(panel) {
+  const members = panel.locator('.members button')
+  const receipt = panel.locator('#task-receipt')
+  assert.equal(await members.count(), 3)
+  assert.equal(await members.first().getAttribute('aria-pressed'), 'true')
+  const assignments = new Set(), replies = new Set()
+  const height = await panel.evaluate(el => el.clientHeight)
+  for (const [i, member] of (await members.all()).entries()) {
+    if (i === 1) await member.press('Enter')
+    else await member.click()
+    assert.equal(await member.getAttribute('aria-pressed'), 'true')
+    assert.equal(await panel.locator('.members [aria-pressed=true]').count(), 1)
+    await member.locator('img').evaluate(img => img.decode())
+    const name = await receipt.locator('b').textContent()
+    assert(name && (await member.innerText()).includes(name))
+    const assignment = await receipt.locator('strong').innerText()
+    const reply = (await receipt.locator('p').innerText()).replace(name, '').trim()
+    assert(assignment && reply)
+    assignments.add(assignment)
+    replies.add(reply)
+    const offsets = await panel.evaluate(el => {
+      const route = el.querySelector('.chosen-route')
+      const point = n => route.getPointAtLength(n).matrixTransform(route.getScreenCTM())
+      const avatar = el.querySelector('[aria-pressed=true] img').getBoundingClientRect()
+      const card = el.querySelector('#task-receipt').getBoundingClientRect()
+      const end = point(route.getTotalLength())
+      return [point(0).x - avatar.x - avatar.width / 2, end.x - card.x - card.width / 2, end.y - card.y]
+    })
+    assert(offsets.every(n => Math.abs(n) < 2), 'Studio connector drifted by ' + offsets)
+    assert.equal(await panel.evaluate(el => el.clientHeight), height, 'switching teammates moves the page')
+  }
+  assert.equal(assignments.size, 3)
+  assert.equal(replies.size, 3)
+  const toggle = panel.locator('.studio-bar button')
+  const y = () => toggle.evaluate(button => button.getBoundingClientRect().y + scrollY)
+  const originalY = await y()
+  await toggle.press('Space')
+  assert(Math.abs(await y() - originalY) < 2, 'screenshot toggle moved')
+  assert.equal(await members.count(), 0)
+  // Leave the three original crops visible for the same image/link checks as the other tabs.
+}
+
 async function checkGallery(page, width, mode) {
   const panel = page.locator('#gallery-panel')
   const tabs = page.getByRole('tablist', { name: /工作台|workspace/ }).getByRole('tab')
@@ -40,6 +82,7 @@ async function checkGallery(page, width, mode) {
     else await tab.click()
     assert.equal(await tab.getAttribute('aria-selected'), 'true')
     assert.equal(await panel.getAttribute('aria-labelledby'), await tab.getAttribute('id'))
+    if (view === 'studio') await checkStudio(panel)
     const images = panel.locator('a.screen img')
     assert.equal(await images.count(), view === 'studio' ? 3 : view === 'voice' ? 2 : 1)
     for (const image of await images.all()) {
@@ -52,6 +95,10 @@ async function checkGallery(page, width, mode) {
       const full = view === 'voice' ? await link.locator('img').getAttribute('src') : `/network/${view}-${mode}.webp`
       assert.equal(await link.getAttribute('href'), full)
       assert.equal(await link.getAttribute('target'), '_blank')
+    }
+    if (view === 'studio') {
+      await panel.locator('.studio-bar button').press('Enter')
+      assert.equal(await panel.locator('.members button').last().getAttribute('aria-pressed'), 'true')
     }
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), view + ' overflows at ' + width)
   }
