@@ -137,7 +137,23 @@ const handoff = computed(() => [
     result: tr('已把修复分支和测试报告发回原对话。', 'Posted the branch and test report in the original chat.') },
 ] as const)
 const lastStep = computed(() => step.value === handoff.value.length - 1)
+// Static captures with sample data: app@4b5f4bc1 (studio-overview-6348,
+// Collaboration view) and dashboard@8f5fe464 (/legion/3d?demo=1).
 const shots = computed(() => [
+  { id: 'studio', label: 'Studio 2D', title: tr('选人、派活、看回执', 'Assign a task and see who accepted it'),
+    entry: tr('桌面客户端 → 协同作战台 Studio → 协作视图', 'Desktop app → Studio → Collaboration'),
+    text: tr('选中值班同事，点「对话派活」。看板上「跟进桌面端新用户引导」正在进行，「最近协作」里能看到接收回执。',
+      'Select the on-call agent and choose “Chat & assign”. Desktop onboarding is in progress. Recent activity shows who accepted it.'),
+    alt: tr('Studio 协作视图：值班同事已接收桌面端新用户引导任务，看板显示进行中。',
+      'Studio: the on-call agent accepted the desktop onboarding task. The board shows it in progress.'),
+    width: 2352, height: 1540 },
+  { id: 'legion', label: tr('3D 军团', '3D Legion'), title: tr('看清各团队的 Agent 分布', 'See how agents are grouped by team'),
+    entry: tr('网页 Dashboard → 军团 → 3D（/legion/3d）', 'Web Dashboard → Legion → 3D (/legion/3d)'),
+    text: tr('打开军团的 3D 视图，从中心沿连线找到部门，再看各部门的成员和 Agent。',
+      'Follow the lines from the center to each department, then look at the members and agents around it.'),
+    alt: tr('Dashboard 军团示例：财务、客服和研发等部门围绕中心排列，外圈显示成员和 Agent。',
+      'Dashboard Legion example: Finance, Support and Engineering branch out to members and agents.'),
+    width: 2464, height: 1738 },
   { id: 'chat', label: tr('对话', 'Chat'), title: tr('在对话里分派任务', 'Assign tasks in a conversation'),
     text: tr('发一句需求，附上报错截图。Agent 可以把任务交给另一台机器上的队友，带着结果回到对话里。', 'Share a bug report and a screenshot. Your agent can ask a teammate on another machine for help and bring the result back to the conversation.') },
   { id: 'tasks', label: tr('任务看板', 'Tasks'), title: tr('查看所有任务的进度', 'Track every task at a glance'),
@@ -148,6 +164,12 @@ const shots = computed(() => [
     text: tr('为 OpenCode V2 选择模型服务商，按任务切换模型。也可以接入自己的推理服务。', 'Configure a provider for OpenCode V2, switch models for different tasks or connect your own inference service.') },
 ])
 const shot = computed(() => shots.value[tab.value])
+// Three unaltered details from the same Studio frame, in reading order.
+const studioDetails = computed(() => [
+  { id: 'team', width: 738, height: 362, alt: tr('协作连线：设计 2 与值班同事', 'Design 2 and the on-call agent are connected') },
+  { id: 'task', width: 538, height: 116, alt: tr('跟进桌面端新用户引导 · 值班同事 · 进行中', 'Desktop onboarding · On-call agent · In progress') },
+  { id: 'ack', width: 656, height: 192, alt: tr('最近协作：值班同事已接收任务', 'Recent activity: the on-call agent accepted the task') },
+])
 // SSR cannot see the saved appearance. Bind these URLs after hydration so
 // Vue also patches them on a direct visit with dark mode already enabled.
 const mounted = ref(false)
@@ -203,6 +225,32 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
         </div>
       </div>
     </section>
+    <section class="wrap tour" aria-labelledby="gallery-title">
+      <div class="tourHead">
+        <div>
+          <small>{{ shot.entry || tr('桌面客户端', 'Desktop app') }}</small>
+          <h2 id="gallery-title">{{ shot.title }}</h2>
+        </div>
+        <div class="tabs" role="group" :aria-label="tr('切换工作台截图', 'Choose a workspace screenshot')">
+          <button v-for="(item,i) in shots" :key="item.id" :title="item.title"
+            :aria-pressed="tab===i" @click="tab=i">{{ item.label }}</button>
+        </div>
+      </div>
+      <p aria-live="polite">{{ shot.text }}</p>
+      <a :href="shotUrl" class="screen" :class="shot.id" target="_blank" rel="noopener">
+        <span v-if="shot.id==='studio'" class="details-strip">
+          <img v-for="detail in studioDetails" :key="detail.id" loading="lazy"
+            :src="`/network/studio-${detail.id}-${mode}.webp`" :alt="detail.alt"
+            :width="detail.width" :height="detail.height"/>
+        </span>
+        <img class="overview" :src="shotUrl" :alt="shot.alt || shot.title" loading="lazy"
+          :width="shot.width || 2880" :height="shot.height || 1800"/>
+        <span class="zoom">{{ tr('在新窗口放大原图', 'Enlarge in a new tab') }} ↗</span>
+      </a>
+      <details id="workspace"><summary>{{ tr('打开交互演示，试试发任务和授权', 'Try sending tasks and granting access') }}</summary>
+        <HeroInteractiveDemo :lang="en ? 'en' : 'zh'"/>
+      </details>
+    </section>
     <section class="wrap connect" id="ai-driver" aria-labelledby="connect-title">
       <div class="driver">
         <h2 id="connect-title"><span>AI Driver</span>{{ tr('让 Agent 帮你搭建', 'Set up with an agent') }}</h2>
@@ -255,20 +303,6 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
           <path d="M3 10h14m-6-6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
       </a>
-    </section>
-    <section class="wrap tour">
-      <div class="tourHead">
-        <div><small>{{ tr('桌面工作台','Workspace') }}</small><h2>{{ shot.title }}</h2></div>
-        <div class="tabs"><button v-for="(item,i) in shots" :key="item.id" :title="item.title" :aria-pressed="tab===i" @click="tab=i">{{ item.label }}</button></div>
-      </div>
-      <p aria-live="polite">{{ shot.text }}</p>
-      <a :href="shotUrl" class="screen" target="_blank" rel="noopener">
-        <img v-for="theme in ['light', 'dark']" :key="theme" :class="theme + '-shot'"
-          :src="`/network/${shot.id}-${theme}.webp`" :alt="shot.title" width="2880" height="1800" loading="lazy"/>
-      </a>
-      <details id="workspace"><summary>{{ tr('打开交互演示，试试发任务和授权', 'Try sending tasks and granting access') }}</summary>
-        <HeroInteractiveDemo :lang="en ? 'en' : 'zh'"/>
-      </details>
     </section>
     <section class="control" id="self-hosted">
       <div class="wrap split">
@@ -526,15 +560,19 @@ h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26
 .dark .art { filter:brightness(1.9) saturate(.65); }
 .capabilities a:is(:hover,:focus-visible) h2 { color:var(--blue); }
 .capabilities a:is(:hover,:focus-visible) .go { color:var(--blue); }
-.tour,.split { padding:clamp(56px,6vw,92px) 0; }
+.split { padding:clamp(56px,6vw,92px) 0; }
+.tour { border-top:1px solid var(--hair); padding:36px 0; }
+.tourHead>div:first-child { flex:1 1 460px; }
+.tourHead h2 { margin-top:6px; }
 .tabs,.host-modes { display:flex; gap:clamp(18px,2vw,28px); border-bottom:1px solid var(--hair); }
 .tabs button,.host-modes button { border-bottom:2px solid transparent; min-height:44px; font-size:15px; color:var(--muted); margin-bottom:-1px; }
 .tabs [aria-pressed=true],.host-modes [aria-pressed=true] { border-bottom-color:var(--blue); color:var(--blue); font-weight:590; }
 .tabs button:hover,.host-modes button:hover { color:var(--blue); }
-.tour>p { margin:18px 0 30px; max-width:48em; }
-.screen { display:block; padding:clamp(8px,2vw,30px); background:var(--soft); border:1px solid var(--hair); border-radius:10px; }
-.screen .dark-shot,.dark .screen .light-shot { display:none; }
-.dark .screen .dark-shot { display:block; }
+.tour>p { margin:14px 0 18px; max-width:60em; }
+.screen { display:block; cursor:zoom-in; padding:10px 10px 0; background:var(--soft); border:1px solid var(--hair); border-radius:10px; }
+.screen .zoom { display:flex; align-items:center; justify-content:center; min-height:44px; font-size:14px; color:var(--blue); }
+.screen:hover .zoom { text-decoration:underline; }
+.details-strip { display:none; }
 .screen img { display:block; border:1px solid var(--hair); border-radius:6px; width:100%; height:auto; }
 details { margin-top:18px; }
 summary { color:var(--blue); font-weight:550; cursor:pointer; padding-block:12px; }
@@ -580,11 +618,14 @@ summary { color:var(--blue); font-weight:550; cursor:pointer; padding-block:12px
   .engines .supported { width:100%; text-align:center; }
   .ownership p { min-height:0; }
   .start figure { margin-top:6px; }
-  .tourHead { gap:18px; }
-  .tour>p { margin:16px 0 20px; }
+  .tourHead { gap:12px; }
+  .tour>p { margin:12px 0 16px; }
+  .studio .overview { display:none; }
+  .details-strip { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; max-width:460px; margin:auto; }
 }
 @media (max-width:620px) {
-  .tour,.split { padding-block:42px; }
+  .split { padding-block:42px; }
+  .tour { padding-block:28px; }
   .driver { align-items:start; }
   .driver h2 { width:100%; }
   .connect > p { margin-top:8px; }
@@ -598,10 +639,15 @@ summary { color:var(--blue); font-weight:550; cursor:pointer; padding-block:12px
   .capabilities .go { grid-area:1 / 3; align-self:center; }
   .capabilities h2 { grid-column:2; margin:0; font-size:17px; }
   .capabilities p { grid-column:2 / 4; font-size:14px; }
-  .tabs { flex-wrap:nowrap; width:100%; justify-content:space-between; gap:4px; }
+  .tabs { display:grid; width:100%; grid-template-columns:repeat(3,1fr); gap:0 4px; }
   .tabs button,.host-modes button { font-size:14px; }
   .host-links { font-size:14px; gap:10px 16px; }
   .screen img { border-radius:4px; }
+  .screen:not(.studio) .overview { object-fit:cover; aspect-ratio:1/1; }
+  .screen.legion .overview { aspect-ratio:4/5; }
+  .screen.tasks .overview { aspect-ratio:1/2; object-position:65% center; }
+  .screen.files .overview { aspect-ratio:2/3; object-position:right; }
+  .screen.providers .overview { aspect-ratio:3/4; }
   .wrap { width:calc(100% - 40px); }
   .opening { padding:16px 0 24px; gap:15px; }
   h1 { margin:12px 0; font-size:min(8.3vw,46px); }
