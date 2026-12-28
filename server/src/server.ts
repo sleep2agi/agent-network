@@ -276,9 +276,11 @@ import {
 import {
   StorageSsrfError,
   completeStorageUpload,
+  createUploadRelayTicketStore,
   deleteExternalStorageObject,
   deleteNetworkStorageConfig,
   isAwsEc2Hostname,
+  isStorageLoopbackAllowed,
   parseStorageCallerCloud,
   parseStorageRoutePreference,
   presignStorageUpload,
@@ -2622,17 +2624,16 @@ const tunnelClient = createTunnelClientManager({ db, getLocalPort: () => boundLo
 activeTunnelOriginGetter = () => tunnelClient.getActiveOrigin();
 const sessionSourceTransport = createSessionSourceTransport({ enabled: process.env.COMMHUB_SOURCE_FORK_PREVIEW === "1",
   directoryEnabled: process.env.COMMHUB_SOURCE_DIRECTORY_PREVIEW === "1", projectEnabled: process.env.COMMHUB_PROJECT_NEW_SESSION_PREVIEW === "1" });
+const MAX_RELAY_REQUEST_BODY_BYTES = MAX_REMOTE_UPLOAD_BYTES + 20 * 1024 * 1024;
+const uploadRelayTickets = createUploadRelayTicketStore();
 const served = Bun.serve({
   port: opts?.port ?? PORT,
   hostname: opts?.hostname ?? HOST,
-  idleTimeout: 255, // max value: keep SSE connections alive (seconds)
-  // #221 — defense-in-depth cap on the raw request body. The /api/upload
-  // handler also pre-checks Content-Length and post-checks parsed size
-  // against the documented 12 MiB cap (MAX_UPLOAD_BYTES); this knob
-  // simply guarantees Bun's own buffer won't grow past 13 MiB on any
-  // route. Default Bun ceiling is 128 MiB which is too permissive for
-  // a hub now exposed to the public internet.
-  maxRequestBodySize: MAX_REQUEST_CONTENT_LENGTH,
+  idleTimeout: 255, // max value: keep SSE & large relay upload connections alive (seconds)
+  // #6970 — Allow PUT /api/uploads/relay/:file_id to stream up to MAX_REMOTE_UPLOAD_BYTES (500 MiB)
+  // directly to upstream storage without buffering on disk; all other routes enforce the original
+  // MAX_REQUEST_CONTENT_LENGTH (13 MiB) ceiling right at the top of fetch().
+  maxRequestBodySize: MAX_RELAY_REQUEST_BODY_BYTES,
   // #695 —— fetch 处理器抛出时不要让 Bun 回默认的非 JSON 500;带上异常 message,
   //   /mcp 客户端按 JSON-RPC 读 error.message,REST 客户端按 { ok:false, message } 读。
   error: (err) => buildServeErrorResponse(err),
@@ -2652,6 +2653,18 @@ const served = Bun.serve({
     // ── CORS preflight ──
     if (req.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: corsHeaders(req) });
+    }
+
+    // #6970 — Enforce the 13 MiB request-body ceiling on all routes except streaming upload relay.
+    const isUploadRelayPut = req.method === "PUT" && url.pathname.startsWith("/api/uploads/relay/");
+    if (!isUploadRelayPut) {
+      const rawCl = req.headers.get("content-length");
+      if (rawCl !== null) {
+        const declaredCl = Number(rawCl);
+        if (Number.isFinite(declaredCl) && declaredCl > MAX_REQUEST_CONTENT_LENGTH) {
+          return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 }));
+        }
+      }
     }
 
     // ── WebSocket: tmux terminal ──
@@ -5051,6 +5064,161 @@ const served = Bun.serve({
         step_count: outcome.step_count,
         stage_updated_at: outcome.stage_updated_at,
       }));
+    }
+
+    // ── #6970 Server-side streaming upload relay (authenticated by single-use 32B ticket) ──
+    // Placed before the global requireAuth gate because clients PUT directly to presign.upload.url
+    // with empty headers (exact same capability-URL model as S3 presigned PUT; zero utok_/storage token).
+    const relayUploadMatch = url.pathname.match(/^\/api\/uploads\/relay\/([^/]+)$/);
+    if (relayUploadMatch && req.method === "PUT") {
+      let fileId: string;
+      try {
+        fileId = decodeURIComponent(relayUploadMatch[1]);
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "bad_file_id" }, { status: 400 }));
+      }
+      if (!FILE_ID_REGEX.test(fileId)) {
+        return withCors(req, Response.json({ ok: false, error: "bad_file_id" }, { status: 400 }));
+      }
+      const providedTicket = (url.searchParams.get("ticket") ?? "").trim();
+      const acquired = uploadRelayTickets.acquire(fileId, providedTicket);
+      if (!acquired.ok) {
+        return withCors(req, Response.json({ ok: false, error: acquired.error }, { status: acquired.status }));
+      }
+      const entry = acquired.entry;
+
+      const rawCl = req.headers.get("content-length");
+      if (rawCl !== null) {
+        const cl = Number(rawCl);
+        if (!Number.isFinite(cl) || !Number.isInteger(cl) || cl < 0) {
+          uploadRelayTickets.release(fileId, entry.ticket);
+          return withCors(req, Response.json({ ok: false, error: "invalid_content_length" }, { status: 400 }));
+        }
+        if (cl > entry.expectedSize) {
+          uploadRelayTickets.release(fileId, entry.ticket);
+          return withCors(req, Response.json(
+            { ok: false, error: "payload_too_large", limit_bytes: entry.expectedSize, observed_bytes: cl },
+            { status: 413 },
+          ));
+        }
+        if (cl !== entry.expectedSize) {
+          uploadRelayTickets.release(fileId, entry.ticket);
+          return withCors(req, Response.json(
+            { ok: false, error: "size_mismatch", expected_bytes: entry.expectedSize, observed_bytes: cl },
+            { status: 400 },
+          ));
+        }
+      }
+      if (!req.body) {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return withCors(req, Response.json({ ok: false, error: "empty_body" }, { status: 400 }));
+      }
+
+      const upstreamHeaders = new Headers(entry.upstreamHeaders);
+      upstreamHeaders.set("Content-Length", String(entry.expectedSize));
+      if (entry.provider === "modelscope" && !upstreamHeaders.has("Range")) {
+        upstreamHeaders.set("Range", "bytes=0-");
+      }
+
+      const hasher = createHash("sha256");
+      let receivedBytes = 0;
+      let computedSha256 = "";
+      let streamError: "payload_too_large" | "size_mismatch" | "sha256_mismatch" | null = null;
+      const upstreamAbort = new AbortController();
+      const timeoutTimer = setTimeout(() => upstreamAbort.abort(new Error("relay_upstream_timeout")), 15 * 60 * 1000);
+      timeoutTimer.unref?.();
+
+      const passThrough = new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          receivedBytes += chunk.byteLength;
+          if (receivedBytes > entry.expectedSize) {
+            streamError = "payload_too_large";
+            const err = new Error("payload_too_large");
+            upstreamAbort.abort(err);
+            controller.error(err);
+            return;
+          }
+          hasher.update(chunk);
+          controller.enqueue(chunk);
+        },
+        flush(controller) {
+          computedSha256 = hasher.digest("hex");
+          if (receivedBytes !== entry.expectedSize) {
+            streamError = "size_mismatch";
+            const err = new Error("size_mismatch");
+            upstreamAbort.abort(err);
+            controller.error(err);
+            return;
+          }
+          if (entry.expectedSha256 && computedSha256 !== entry.expectedSha256) {
+            streamError = "sha256_mismatch";
+            const err = new Error("sha256_mismatch");
+            upstreamAbort.abort(err);
+            controller.error(err);
+            return;
+          }
+        },
+      });
+
+      const pipePromise = req.body.pipeTo(passThrough.writable).catch(() => {});
+      let upstreamRes: Response | null = null;
+      let upstreamErr: unknown = null;
+      try {
+        upstreamRes = await safeStorageFetch(entry.upstreamUrl, {
+          method: entry.upstreamMethod,
+          headers: upstreamHeaders,
+          body: passThrough.readable,
+          signal: upstreamAbort.signal,
+        }, { allowLoopback: isStorageLoopbackAllowed() });
+      } catch (e) {
+        upstreamErr = e;
+      } finally {
+        clearTimeout(timeoutTimer);
+        await pipePromise;
+      }
+
+      if (upstreamRes) await upstreamRes.body?.cancel().catch(() => {});
+
+      if (streamError === "payload_too_large") {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return withCors(req, Response.json(
+          { ok: false, error: "payload_too_large", limit_bytes: entry.expectedSize, observed_bytes: receivedBytes },
+          { status: 413 },
+        ));
+      }
+      if (streamError === "size_mismatch" || receivedBytes !== entry.expectedSize) {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return withCors(req, Response.json(
+          { ok: false, error: "size_mismatch", expected_bytes: entry.expectedSize, observed_bytes: receivedBytes },
+          { status: 400 },
+        ));
+      }
+      if (streamError === "sha256_mismatch" || (entry.expectedSha256 && computedSha256 !== entry.expectedSha256)) {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return withCors(req, Response.json(
+          { ok: false, error: "sha256_mismatch" },
+          { status: 400 },
+        ));
+      }
+      if (upstreamErr) {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        if (upstreamErr instanceof StorageSsrfError) {
+          return withCors(req, Response.json({ ok: false, error: upstreamErr.code, message: upstreamErr.message }, { status: 400 }));
+        }
+        return withCors(req, Response.json({ ok: false, error: "relay_upstream_failed", message: "Upstream storage relay upload failed" }, { status: 502 }));
+      }
+      if (!upstreamRes || !upstreamRes.ok) {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return withCors(req, Response.json(
+          { ok: false, error: "relay_upstream_failed", upstream_status: upstreamRes?.status ?? 0 },
+          { status: 502 },
+        ));
+      }
+
+      uploadRelayTickets.consume(fileId, entry.ticket);
+      const okRes = Response.json({ ok: true, file_id: fileId, size: receivedBytes, sha256: computedSha256 });
+      okRes.headers.set("Cache-Control", "no-store");
+      return withCors(req, okRes);
     }
 
     // ── All REST /api endpoints require auth (if token configured) ──
@@ -7955,6 +8123,25 @@ const served = Bun.serve({
       }
       return false;
     }
+    function resolveHubPublicOrigin(r: Request, u: URL): string {
+      const configured = (process.env.COMMHUB_PUBLIC_URL ?? "").trim();
+      if (configured) {
+        try {
+          const parsed = new URL(configured);
+          if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.origin;
+        } catch {}
+      }
+      const host = (r.headers.get("host") ?? "").trim();
+      if (host && !/[\s/@\\?#]/.test(host)) {
+        const rawProto = (r.headers.get("x-forwarded-proto") ?? "").split(",")[0]?.trim().toLowerCase();
+        const proto = rawProto === "https" || rawProto === "http" ? rawProto : (u.protocol === "https:" ? "https" : "http");
+        try {
+          return new URL(`${proto}://${host}`).origin;
+        } catch {}
+      }
+      return u.origin;
+    }
+
     if (url.pathname === "/api/uploads/presign" && req.method === "POST") {
       const authErr = requireAuth(req, { allowQueryToken: false });
       if (authErr) return withCors(req, authErr);
@@ -8128,23 +8315,6 @@ const served = Bun.serve({
         mime,
         route: routeOpts,
       });
-      if (presigned.ok && (headersCarrySecret(presigned.upload?.headers, cfg.secrets)
-        || headersCarrySecret(presigned.fallback_upload?.headers, cfg.secrets))) {
-        if (size <= MAX_UPLOAD_BYTES) {
-          return withCors(req, Response.json({
-            ok: true,
-            mode: "hub",
-            max_file_bytes: MAX_UPLOAD_BYTES,
-            upload_url: "/api/upload",
-            fallback_reason: "storage_credential_not_shareable",
-          }));
-        }
-        return withCors(req, Response.json({
-          ok: false,
-          error: "storage_credential_not_shareable",
-          message: `这个存储（${presigned.provider}）不能把文件直传给客户端，只能经 Hub 上传，单个文件上限 ${Math.floor(MAX_UPLOAD_BYTES / 1024 / 1024)}MB。需要传更大的文件，请改用 S3 或阿里云 OSS 私有桶。`,
-        }, { status: 413 }));
-      }
       if (!presigned.ok) {
         // Degrade cleanly to Hub local /api/upload for transient upstream/storage outages when file fits Hub cap.
         // Keep security/validation errors (4xx, e.g. SSRF blocks) loud and fail-closed.
@@ -8159,6 +8329,10 @@ const served = Bun.serve({
         }
         return withCors(req, Response.json({ ok: false, error: presigned.error, message: presigned.message }, { status: presigned.status }));
       }
+      const needsServerRelay = !presigned.skip_upload && !!presigned.upload
+        && headersCarrySecret(presigned.upload.headers, cfg.secrets);
+      const fallbackNeedsSecret = !!presigned.fallback_upload
+        && headersCarrySecret(presigned.fallback_upload.headers, cfg.secrets);
 
       // #6384 — Direct-storage uploads bypass POST /api/upload, so charge 1 slot
       // of the actual attachment upload quota only once a direct upload is actually
@@ -8212,6 +8386,27 @@ const served = Bun.serve({
       }
       if (reservedQuotaFileId && uploadNetId) cloudTenantRateMonitor.recordWrite(uploadNetId);
 
+      // #6970 — When upstream PUT requires a network secret (e.g. ModelScope LFS same-host blobs),
+      // issue a 15-min single-use relay ticket and return a Hub streaming relay URL with empty headers
+      // so the secret never leaves the server and 100–500 MiB uploads stream with 0 local disk bytes.
+      let clientUpload = presigned.upload;
+      let clientFallbackUpload = fallbackNeedsSecret ? null : (presigned.fallback_upload ?? null);
+      if (needsServerRelay && presigned.upload) {
+        const relayEntry = uploadRelayTickets.issue({
+          fileId,
+          networkId: uploadNetId,
+          provider: presigned.provider,
+          upstreamUrl: presigned.upload.url,
+          upstreamMethod: presigned.upload.method,
+          upstreamHeaders: presigned.upload.headers,
+          expectedSize: size,
+          expectedSha256: rawSha,
+        });
+        const relayUrl = `${resolveHubPublicOrigin(req, url)}/api/uploads/relay/${encodeURIComponent(fileId)}?ticket=${encodeURIComponent(relayEntry.ticket)}`;
+        clientUpload = { method: "PUT", url: relayUrl, headers: {} };
+        clientFallbackUpload = null;
+      }
+
       const res = Response.json({
         ok: true,
         mode: "direct",
@@ -8219,8 +8414,8 @@ const served = Bun.serve({
         file_id: fileId,
         max_file_bytes: cfg.max_file_bytes,
         skip_upload: presigned.skip_upload,
-        upload: presigned.upload,
-        ...(presigned.fallback_upload ? { fallback_upload: presigned.fallback_upload } : {}),
+        upload: clientUpload,
+        ...(clientFallbackUpload ? { fallback_upload: clientFallbackUpload } : {}),
         ...(presigned.route ? { route: presigned.route } : {}),
         complete_url: "/api/uploads/complete",
       });
