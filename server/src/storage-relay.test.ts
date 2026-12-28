@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, existsSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -28,12 +28,16 @@ let mockDeduplicateOid: string | null = null;
 let mockModelScopeEmptyObjectsDedup = false;
 let mockModelScopeBatchStatus = 200;
 let mockCommitBusyFailuresRemaining = 0;
+let mockPutFailuresRemaining = 0;
 let mockExternalUploadHost = false;
 // "alias": LFS upload href on a different loopback hostname (no Hub token attached) — models
 // ModelScope LFS handing out a third-party/pre-authorised upload URL.
 // "self": href on the configured ModelScope host itself, which would need the network token.
 let mockUploadHostMode: "alias" | "self" = "alias";
 let capturedPutAuthHeader: string | null = null;
+let capturedPutCookieHeader: string | null = null;
+let capturedPutRangeHeader: string | null = null;
+let capturedPutContentLength: string | null = null;
 let mockBucketPublicList = false;
 let mockBucketPublicObjectRead = false;
 let mockBucketAclMode: "private" | "oss-public-read" | "oss-public-read-write" | "s3-all-users" | "s3-auth-users" | "forbidden" = "private";
@@ -130,8 +134,15 @@ beforeAll(async () => {
       // 3. ModelScope LFS direct PUT: PUT /lfs-upload/:oid
       if (req.method === "PUT" && url.pathname.startsWith("/lfs-upload/")) {
         capturedPutAuthHeader = req.headers.get("Authorization");
+        capturedPutCookieHeader = req.headers.get("Cookie");
+        capturedPutRangeHeader = req.headers.get("Range");
+        capturedPutContentLength = req.headers.get("Content-Length");
         const oid = url.pathname.slice("/lfs-upload/".length);
         const bytes = new Uint8Array(await req.arrayBuffer());
+        if (mockPutFailuresRemaining > 0) {
+          mockPutFailuresRemaining--;
+          return Response.json({ Code: 503, Success: false, Message: "transient upstream error" }, { status: 503 });
+        }
         lfsObjects.set(oid, bytes);
         return Response.json({ Code: 200, Success: true });
       }
@@ -824,6 +835,8 @@ describe("Hub /api/storage/* & ModelScope/OSS/S3 direct relay HTTP E2E", () => {
   });
 
   test("ModelScope upload href that needs the network token falls back to Hub upload and never returns the token", async () => {
+    // #6970: instead of downgrading to 12 MiB /api/upload or 413, presign issues a single-use
+    // Hub streaming relay URL (/api/uploads/relay/:file_id?ticket=...) with empty headers and zero token leakage.
     const bytes = Buffer.from("same-host-lfs-blob-needs-token");
     const sha = createHash("sha256").update(bytes).digest("hex");
     mockUploadHostMode = "self";
@@ -837,11 +850,13 @@ describe("Hub /api/storage/* & ModelScope/OSS/S3 direct relay HTTP E2E", () => {
       expect(text).not.toContain(mockExpectedToken);
       const body: any = JSON.parse(text);
       expect(res.status).toBe(200);
-      expect(body.mode).toBe("hub");
-      expect(body.upload_url).toBe("/api/upload");
-      expect(body.fallback_reason).toBe("storage_credential_not_shareable");
+      expect(body.mode).toBe("direct");
+      expect(body.provider).toBe("modelscope");
+      expect(body.upload.method).toBe("PUT");
+      expect(body.upload.url).toMatch(new RegExp(`^${hubBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/api/uploads/relay/${body.file_id}\\?ticket=[A-Za-z0-9_-]{32,}$`));
+      expect(body.upload.headers).toEqual({});
 
-      // Above the Hub cap it fails loudly with a plain next step instead of leaking.
+      // Above the 12 MiB local Hub cap (e.g. 50 MiB) is ALSO accepted via streaming relay with zero token leakage.
       const big = await fetch(`${hubBase}/api/uploads/presign`, {
         method: "POST",
         headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
@@ -849,11 +864,234 @@ describe("Hub /api/storage/* & ModelScope/OSS/S3 direct relay HTTP E2E", () => {
       });
       const bigText = await big.text();
       expect(bigText).not.toContain(mockExpectedToken);
-      expect(big.status).toBe(413);
-      expect(JSON.parse(bigText).error).toBe("storage_credential_not_shareable");
+      expect(big.status).toBe(200);
+      const bigBody: any = JSON.parse(bigText);
+      expect(bigBody.mode).toBe("direct");
+      expect(bigBody.upload.url).toContain(`/api/uploads/relay/${bigBody.file_id}?ticket=`);
+      expect(bigBody.upload.headers).toEqual({});
     } finally {
       mockUploadHostMode = "alias";
     }
+  });
+
+  test("#6970 ModelScope >12MB streaming relay E2E (0 local disk, zero token leak, CORS, replay/error guards, 5xx retry)", async () => {
+    // 13 MiB payload (> 12 MiB MAX_UPLOAD_BYTES) to prove streaming relay breaks the 12 MiB Hub ceiling with 0 local disk blob bytes.
+    const bigSize = 13 * 1024 * 1024;
+    const bigBuf = Buffer.alloc(bigSize, 0x5a);
+    bigBuf.write("ANET-6970-START", 0);
+    bigBuf.write("ANET-6970-END!!", bigSize - 15);
+    const bigSha = createHash("sha256").update(bigBuf).digest("hex");
+
+    mockUploadHostMode = "self";
+    const prevPublicUrl = process.env.COMMHUB_PUBLIC_URL;
+    try {
+      // 1. Origin resolution: X-Forwarded-Proto + Host & COMMHUB_PUBLIC_URL
+      process.env.COMMHUB_PUBLIC_URL = "https://hub.example.test/ignored-path";
+      const pubPresign: any = await fetch(`${hubBase}/api/uploads/presign`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ network_id: ownerNetworkId, name: "origin-check.bin", mime: "application/octet-stream", size: 16, sha256: createHash("sha256").update("0123456789abcdef").digest("hex") }),
+      }).then((r) => r.json());
+      expect(pubPresign.ok).toBe(true);
+      expect(pubPresign.upload.url.startsWith("https://hub.example.test/api/uploads/relay/")).toBe(true);
+      delete process.env.COMMHUB_PUBLIC_URL;
+
+      const fwdPresign: any = await fetch(`${hubBase}/api/uploads/presign`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          "Content-Type": "application/json",
+          "X-Forwarded-Proto": "https",
+          Host: "proxy.example.test",
+        },
+        body: JSON.stringify({ network_id: ownerNetworkId, name: "fwd-check.bin", mime: "application/octet-stream", size: 16, sha256: createHash("sha256").update("fedcba9876543210").digest("hex") }),
+      }).then((r) => r.json());
+      expect(fwdPresign.ok).toBe(true);
+      expect(fwdPresign.upload.url.startsWith("https://proxy.example.test/api/uploads/relay/")).toBe(true);
+
+      // 2. Presign 13 MiB ModelScope upload -> mode=direct, relay URL, empty headers, zero token
+      const preRes = await fetch(`${hubBase}/api/uploads/presign`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          network_id: ownerNetworkId,
+          name: "large-video.mp4",
+          mime: "video/mp4",
+          size: bigSize,
+          sha256: bigSha,
+        }),
+      });
+      const preText = await preRes.text();
+      expect(preText).not.toContain(mockExpectedToken);
+      const pre: any = JSON.parse(preText);
+      expect(preRes.status).toBe(200);
+      expect(pre.ok).toBe(true);
+      expect(pre.mode).toBe("direct");
+      expect(pre.provider).toBe("modelscope");
+      expect(pre.upload.headers).toEqual({});
+
+      // 3. OPTIONS CORS preflight on /api/uploads/relay/:file_id allows PUT
+      const optRes = await fetch(pre.upload.url, {
+        method: "OPTIONS",
+        headers: { Origin: "http://localhost:5173", "Access-Control-Request-Method": "PUT" },
+      });
+      expect(optRes.status).toBe(204);
+      expect(optRes.headers.get("Access-Control-Allow-Methods")).toContain("PUT");
+
+      // 4. Wrong / missing ticket rejected 403
+      const badTicketRes = await fetch(`${hubBase}/api/uploads/relay/${pre.file_id}?ticket=wrong-ticket`, {
+        method: "PUT",
+        body: "x",
+      });
+      expect(badTicketRes.status).toBe(403);
+      expect((await badTicketRes.json() as any).error).toBe("invalid_or_expired_relay_ticket");
+
+      // 5. Upstream 5xx fails with 502 and releases inFlight lock so client retry with same ticket succeeds!
+      mockPutFailuresRemaining = 1;
+      capturedPutAuthHeader = null;
+      capturedPutCookieHeader = null;
+      capturedPutRangeHeader = null;
+      capturedPutContentLength = null;
+      const retryableRes = await fetch(pre.upload.url, { method: "PUT", body: bigBuf });
+      const retryableText = await retryableRes.text();
+      expect(retryableText).not.toContain(mockExpectedToken);
+      expect(retryableRes.status).toBe(502);
+      expect(JSON.parse(retryableText).error).toBe("relay_upstream_failed");
+
+      // 6. Retry succeeds: streams full 13 MiB with server-injected Auth/Cookie/Range/Content-Length & 0 local blob file
+      const putRes = await fetch(pre.upload.url, { method: "PUT", body: bigBuf });
+      const putText = await putRes.text();
+      expect(putText).not.toContain(mockExpectedToken);
+      expect(putRes.status).toBe(200);
+      expect(JSON.parse(putText)).toEqual({ ok: true, file_id: pre.file_id, size: bigSize, sha256: bigSha });
+      expect(capturedPutAuthHeader).toBe(`Bearer ${mockExpectedToken}`);
+      expect(capturedPutCookieHeader).toBe(`m_session_id=${mockExpectedToken}`);
+      expect(capturedPutRangeHeader).toBe("bytes=0-");
+      expect(capturedPutContentLength).toBe(String(bigSize));
+
+      // Verify 0 local blob bytes written to Hub uploads dir for this file_id
+      const uploadsRoot = process.env.COMMHUB_UPLOADS_DIR!;
+      const todayBucketDir = join(uploadsRoot, new Date().toISOString().slice(0, 10));
+      if (existsSync(todayBucketDir)) {
+        const matchingBlobs = readdirSync(todayBucketDir).filter((f) => f.startsWith(pre.file_id));
+        expect(matchingBlobs).toEqual([]);
+      }
+
+      // 7. Replay of consumed ticket rejected 403
+      const replayRes = await fetch(pre.upload.url, { method: "PUT", body: bigBuf });
+      expect(replayRes.status).toBe(403);
+      expect((await replayRes.json() as any).error).toBe("invalid_or_expired_relay_ticket");
+
+      // 8. Complete & download exact 13 MiB bytes (zero token leakage anywhere)
+      const compRes = await fetch(`${hubBase}/api/uploads/complete`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ file_id: pre.file_id }),
+      });
+      const compText = await compRes.text();
+      expect(compText).not.toContain(mockExpectedToken);
+      expect(compRes.status).toBe(200);
+      expect(JSON.parse(compText).ok).toBe(true);
+
+      const dlRes = await fetch(`${hubBase}/api/files/${pre.file_id}`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      expect(dlRes.status).toBe(200);
+      const dlBytes = new Uint8Array(await dlRes.arrayBuffer());
+      expect(dlBytes.byteLength).toBe(bigSize);
+      expect(createHash("sha256").update(dlBytes).digest("hex")).toBe(bigSha);
+
+      // 9. Validation errors: oversized Content-Length (413), oversized chunked stream (413), sha256 mismatch (400), expired ticket (403)
+      const smallPayload = Buffer.from("exact-20-byte-buffer");
+      const smallSha = createHash("sha256").update(smallPayload).digest("hex");
+      const preSmall: any = await fetch(`${hubBase}/api/uploads/presign`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ network_id: ownerNetworkId, name: "check.bin", mime: "application/octet-stream", size: smallPayload.length, sha256: smallSha }),
+      }).then((r) => r.json());
+      expect(preSmall.ok).toBe(true);
+
+      // Oversized Content-Length -> 413
+      const overCl = await fetch(preSmall.upload.url, { method: "PUT", body: Buffer.alloc(smallPayload.length + 10, 0x41) });
+      expect(overCl.status).toBe(413);
+      expect((await overCl.json() as any).error).toBe("payload_too_large");
+
+      // Oversized chunked stream (no Content-Length) -> 413
+      const chunkedOverStream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(new Uint8Array(smallPayload.length));
+          ctrl.enqueue(new Uint8Array(5));
+          ctrl.close();
+        },
+      });
+      const overStream = await fetch(preSmall.upload.url, { method: "PUT", body: chunkedOverStream });
+      expect(overStream.status).toBe(413);
+      expect((await overStream.json() as any).error).toBe("payload_too_large");
+
+      // Wrong sha256 (exact length, altered byte) -> 400 sha256_mismatch
+      const tampered = Buffer.from("EXACT-20-BYTE-BUFFER");
+      expect(tampered.length).toBe(smallPayload.length);
+      const badShaRes = await fetch(preSmall.upload.url, { method: "PUT", body: tampered });
+      expect(badShaRes.status).toBe(400);
+      expect((await badShaRes.json() as any).error).toBe("sha256_mismatch");
+
+      // Ticket expiry unit verification
+      const { createUploadRelayTicketStore } = await import("./storage-relay.js");
+      const tsStore = createUploadRelayTicketStore({ ttlMs: 1_000 });
+      try {
+        const t = tsStore.issue({
+          fileId: "file_exp_01", networkId: ownerNetworkId, provider: "modelscope",
+          upstreamUrl: `${mockProviderBase}/lfs-upload/abc`, upstreamMethod: "PUT",
+          upstreamHeaders: {}, expectedSize: 10, expectedSha256: smallSha,
+        }, 1000);
+        expect(tsStore.acquire("file_exp_01", t.ticket, 2000)).toEqual({
+          ok: false, status: 403, error: "invalid_or_expired_relay_ticket",
+        });
+      } finally {
+        tsStore.stop();
+      }
+    } finally {
+      mockUploadHostMode = "alias";
+      mockPutFailuresRemaining = 0;
+      if (prevPublicUrl === undefined) delete process.env.COMMHUB_PUBLIC_URL;
+      else process.env.COMMHUB_PUBLIC_URL = prevPublicUrl;
+    }
+  });
+
+  test("#6970 non-relay 13 MiB ceiling blocks chunked public routes and nested /api/uploads/relay/foo/bar", async () => {
+    // 1. Transfer-Encoding: chunked (no Content-Length) > 13 MiB to public POST /api/auth/login -> 413 payload_too_large
+    const chunkSize = 1024 * 1024;
+    let chunksSent = 0;
+    const oversizedChunkedLogin = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        if (chunksSent >= 16) {
+          ctrl.close();
+          return;
+        }
+        chunksSent += 1;
+        ctrl.enqueue(new Uint8Array(chunkSize).fill(0x61));
+      },
+    });
+    const loginRes = await fetch(`${hubBase}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: oversizedChunkedLogin,
+    });
+    expect(loginRes.status).toBe(413);
+    expect((await loginRes.json() as any).error).toBe("payload_too_large");
+
+    // 2. Nested path PUT /api/uploads/relay/foo/bar > 13 MiB does NOT bypass the 13 MiB ceiling -> 413 payload_too_large
+    const nestedOver = Buffer.alloc(13 * 1024 * 1024 + 4096, 0x42);
+    const nestedRes = await fetch(`${hubBase}/api/uploads/relay/foo/bar`, {
+      method: "PUT",
+      body: nestedOver,
+    });
+    expect(nestedRes.status).toBe(413);
+    expect((await nestedRes.json() as any).error).toBe("payload_too_large");
+
+    // 3. Hub remains immediately responsive after both early 413 rejections
+    const healthAfter = await fetch(`${hubBase}/health`);
+    expect(healthAfter.status).toBe(200);
   });
 
   test("DM scope isolation enforced on /api/files/:id/direct", async () => {
@@ -2151,6 +2389,10 @@ describe("Storage Relay SSRF Hardening (#5719)", () => {
       "COMMHUB_STORAGE_REVISION",
       "COMMHUB_STORAGE_TOKEN",
       "COMMHUB_STORAGE_API_TOKEN",
+      "COMMHUB_STORAGE_MODELSCOPE_REPO_ID",
+      "COMMHUB_STORAGE_MODELSCOPE_REPO_TYPE",
+      "COMMHUB_STORAGE_MODELSCOPE_REVISION",
+      "COMMHUB_STORAGE_MODELSCOPE_TOKEN",
     ] as const;
     const savedEnv: Record<string, string | undefined> = {};
     for (const k of envKeys) savedEnv[k] = process.env[k];
@@ -2307,17 +2549,32 @@ describe("Storage Relay SSRF Hardening (#5719)", () => {
       expect(offCfg.source).toBe("none");
       expect(offCfg.hub_managed_available).toBe(false);
 
-      // 8. Defense-in-depth: Hub-managed default storage refuses provider=modelscope (only s3/oss allowed)
+      // 8. #6970: Hub-managed default storage supports provider=modelscope via COMMHUB_STORAGE_MODELSCOPE_* (with streaming relay & zero token leak)
       const { readHubManagedStorageConfig } = await import("./storage-relay.js");
+      // Fail-closed when repo_id or token is missing
+      expect(readHubManagedStorageConfig({
+        COMMHUB_STORAGE_PROVIDER: "modelscope",
+        COMMHUB_STORAGE_MODELSCOPE_REPO_ID: "owner/hub-managed-ms",
+      })).toBeNull();
+      expect(readHubManagedStorageConfig({
+        COMMHUB_STORAGE_PROVIDER: "modelscope",
+        COMMHUB_STORAGE_MODELSCOPE_TOKEN: mockExpectedToken,
+      })).toBeNull();
+
       for (const rawProv of ["modelscope", "ModelScope", " MODELSCOPE "]) {
-        expect(readHubManagedStorageConfig({
+        const parsedMs = readHubManagedStorageConfig({
           COMMHUB_STORAGE_PROVIDER: rawProv,
-          COMMHUB_STORAGE_REPO_ID: "owner/hub-managed-ms",
-          COMMHUB_STORAGE_TOKEN: mockExpectedToken,
-          COMMHUB_STORAGE_API_TOKEN: mockExpectedToken,
+          COMMHUB_STORAGE_MODELSCOPE_REPO_ID: "owner/hub-managed-ms",
+          COMMHUB_STORAGE_MODELSCOPE_TOKEN: mockExpectedToken,
+          COMMHUB_STORAGE_MODELSCOPE_REPO_TYPE: "dataset",
+          COMMHUB_STORAGE_MODELSCOPE_REVISION: "main",
           COMMHUB_STORAGE_ENDPOINT: mockProviderBase,
           ANET_STORAGE_ALLOW_LOOPBACK: "1",
-        })).toBeNull();
+        });
+        expect(parsedMs?.config.provider).toBe("modelscope");
+        expect(parsedMs?.config.repo_id).toBe("owner/hub-managed-ms");
+        expect(parsedMs?.config.revision).toBe("main");
+        expect(parsedMs?.config.secrets.token).toBe(mockExpectedToken);
       }
       // S3 and OSS remain accepted for Hub-managed default storage
       expect(readHubManagedStorageConfig({
@@ -2335,27 +2592,72 @@ describe("Storage Relay SSRF Hardening (#5719)", () => {
         COMMHUB_STORAGE_ACCESS_KEY_SECRET: "UnitTestSecretKey123456",
       })?.config.provider).toBe("oss");
 
-      // HTTP E2E: setting COMMHUB_STORAGE_PROVIDER=modelscope in Hub env leaves network unconfigured (mode=hub)
+      // HTTP E2E: COMMHUB_STORAGE_PROVIDER=modelscope enables hub_managed ModelScope, enforces private repo (#3931),
+      // streams uploads via /api/uploads/relay/:file_id, and never exposes the ModelScope token.
       delete process.env.COMMHUB_STORAGE_ENABLED;
       process.env.COMMHUB_STORAGE_PROVIDER = "modelscope";
-      process.env.COMMHUB_STORAGE_REPO_ID = "owner/hub-managed-ms";
-      process.env.COMMHUB_STORAGE_TOKEN = mockExpectedToken;
+      process.env.COMMHUB_STORAGE_MODELSCOPE_REPO_ID = "owner/hub-managed-ms";
+      process.env.COMMHUB_STORAGE_MODELSCOPE_TOKEN = mockExpectedToken;
       process.env.COMMHUB_STORAGE_ENDPOINT = mockProviderBase;
-      const msHubCfg: any = await fetch(`${hubBase}/api/storage/config?network_id=${ownerNetworkId}`, {
+      const msHubCfgText = await fetch(`${hubBase}/api/storage/config?network_id=${ownerNetworkId}`, {
         headers: { Authorization: `Bearer ${ownerToken}` },
-      }).then((r) => r.json());
+      }).then((r) => r.text());
+      expect(msHubCfgText).not.toContain(mockExpectedToken);
+      const msHubCfg: any = JSON.parse(msHubCfgText);
       expect(msHubCfg.ok).toBe(true);
-      expect(msHubCfg.configured).toBe(false);
-      expect(msHubCfg.source).toBe("none");
-      expect(msHubCfg.hub_managed_available).toBe(false);
+      expect(msHubCfg.configured).toBe(true);
+      expect(msHubCfg.source).toBe("hub_managed");
+      expect(msHubCfg.hub_managed_available).toBe(true);
+      expect(msHubCfg.provider).toBe("modelscope");
+      expect(msHubCfg.repo_id).toBe("owner/hub-managed-ms");
 
-      const msPre: any = await fetch(`${hubBase}/api/uploads/presign`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ network_id: ownerNetworkId, name: "deny-ms.bin", mime: "application/octet-stream", size: payload.length, sha256: sha }),
-      }).then((r) => r.json());
-      expect(msPre.ok).toBe(true);
-      expect(msPre.mode).toBe("hub");
+      // #3931 privacy guard still rejects public repos on Hub-managed ModelScope test
+      mockRepoVisibility = 5;
+      try {
+        const pubTest: any = await fetch(`${hubBase}/api/storage/test`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ network_id: ownerNetworkId }),
+        }).then((r) => r.json());
+        expect(pubTest.ok).toBe(false);
+        expect(pubTest.error).toBe("public_storage_forbidden");
+      } finally {
+        mockRepoVisibility = 1;
+      }
+
+      // Full Hub-managed ModelScope presign -> PUT relay -> complete -> GET download with zero token leakage
+      mockUploadHostMode = "self";
+      try {
+        const msPreText = await fetch(`${hubBase}/api/uploads/presign`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ network_id: ownerNetworkId, name: "hub-ms.bin", mime: "application/octet-stream", size: payload.length, sha256: sha }),
+        }).then((r) => r.text());
+        expect(msPreText).not.toContain(mockExpectedToken);
+        const msPre: any = JSON.parse(msPreText);
+        expect(msPre.ok).toBe(true);
+        expect(msPre.mode).toBe("direct");
+        expect(msPre.provider).toBe("modelscope");
+        expect(msPre.upload.url).toContain(`/api/uploads/relay/${msPre.file_id}?ticket=`);
+        expect(msPre.upload.headers).toEqual({});
+
+        const msPut = await fetch(msPre.upload.url, { method: "PUT", body: payload });
+        expect(msPut.status).toBe(200);
+        const msDone: any = await fetch(`${hubBase}/api/uploads/complete`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${ownerToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ file_id: msPre.file_id }),
+        }).then((r) => r.json());
+        expect(msDone.ok).toBe(true);
+
+        const msDl = await fetch(`${hubBase}/api/files/${msPre.file_id}`, {
+          headers: { Authorization: `Bearer ${ownerToken}` },
+        });
+        expect(msDl.status).toBe(200);
+        expect(Buffer.from(await msDl.arrayBuffer()).toString()).toBe(payload.toString());
+      } finally {
+        mockUploadHostMode = "alias";
+      }
     } finally {
       for (const k of envKeys) {
         if (savedEnv[k] === undefined) delete process.env[k];

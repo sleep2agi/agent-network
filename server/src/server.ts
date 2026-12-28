@@ -276,9 +276,11 @@ import {
 import {
   StorageSsrfError,
   completeStorageUpload,
+  createUploadRelayTicketStore,
   deleteExternalStorageObject,
   deleteNetworkStorageConfig,
   isAwsEc2Hostname,
+  isStorageLoopbackAllowed,
   parseStorageCallerCloud,
   parseStorageRoutePreference,
   presignStorageUpload,
@@ -2415,6 +2417,33 @@ function uploadEarlyReject(req: Request, res: Response): Response {
   return wrapped;
 }
 
+async function drainAndEarlyReject(
+  req: Request,
+  res: Response,
+  maxDrainBytes = 16 * 1024 * 1024,
+): Promise<Response> {
+  // #6970 — Bun 1.3.x keeps an in-flight large request body open on the HTTP server loop if a
+  // handler responds early without draining, causing subsequent requests on the same host to hang.
+  // Discard chunks without buffering up to maxDrainBytes, then cancel and close the connection.
+  if (req.body && !req.body.locked) {
+    const reader = req.body.getReader();
+    let drained = 0;
+    try {
+      while (drained < maxDrainBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        drained += value?.byteLength ?? 0;
+      }
+      if (drained >= maxDrainBytes) void reader.cancel().catch(() => {});
+    } catch {
+      // Ignore client abort / reset while draining.
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+  }
+  return uploadEarlyReject(req, res);
+}
+
 function uploadRateLimitHeaders(
   rate: { resetAt: number; retryAfterMs?: number },
   limit: number = UPLOAD_RATE_MAX_PER_WINDOW,
@@ -2622,32 +2651,104 @@ const tunnelClient = createTunnelClientManager({ db, getLocalPort: () => boundLo
 activeTunnelOriginGetter = () => tunnelClient.getActiveOrigin();
 const sessionSourceTransport = createSessionSourceTransport({ enabled: process.env.COMMHUB_SOURCE_FORK_PREVIEW === "1",
   directoryEnabled: process.env.COMMHUB_SOURCE_DIRECTORY_PREVIEW === "1", projectEnabled: process.env.COMMHUB_PROJECT_NEW_SESSION_PREVIEW === "1" });
+const MAX_RELAY_REQUEST_BODY_BYTES = MAX_REMOTE_UPLOAD_BYTES + 20 * 1024 * 1024;
+// #6970 — Exact single-source-of-truth matcher for streaming upload relay PUTs (same pattern as FILE_ID_REGEX).
+// Any other path (including nested /api/uploads/relay/foo/bar) MUST stay under the 13 MiB non-relay ceiling.
+const UPLOAD_RELAY_PUT_PATH_RE = /^\/api\/uploads\/relay\/([A-Za-z0-9_-]{8,64})$/;
+class PayloadTooLargeError extends Error {
+  readonly status = 413;
+  constructor() {
+    super("payload_too_large");
+    this.name = "PayloadTooLargeError";
+  }
+}
+const uploadRelayTickets = createUploadRelayTicketStore();
 const served = Bun.serve({
   port: opts?.port ?? PORT,
   hostname: opts?.hostname ?? HOST,
-  idleTimeout: 255, // max value: keep SSE connections alive (seconds)
-  // #221 — defense-in-depth cap on the raw request body. The /api/upload
-  // handler also pre-checks Content-Length and post-checks parsed size
-  // against the documented 12 MiB cap (MAX_UPLOAD_BYTES); this knob
-  // simply guarantees Bun's own buffer won't grow past 13 MiB on any
-  // route. Default Bun ceiling is 128 MiB which is too permissive for
-  // a hub now exposed to the public internet.
-  maxRequestBodySize: MAX_REQUEST_CONTENT_LENGTH,
+  idleTimeout: 255, // max value: keep SSE & large relay upload connections alive (seconds)
+  // #6970 — Allow PUT /api/uploads/relay/:file_id to stream up to MAX_REMOTE_UPLOAD_BYTES (500 MiB)
+  // directly to upstream storage without buffering on disk; all other routes enforce the original
+  // MAX_REQUEST_CONTENT_LENGTH (13 MiB) ceiling via both Content-Length fast-reject and a streaming
+  // byte-capped Request body wrapper right at the top of fetch().
+  maxRequestBodySize: MAX_RELAY_REQUEST_BODY_BYTES,
   // #695 —— fetch 处理器抛出时不要让 Bun 回默认的非 JSON 500;带上异常 message,
   //   /mcp 客户端按 JSON-RPC 读 error.message,REST 客户端按 { ok:false, message } 读。
   error: (err) => buildServeErrorResponse(err),
 
-  async fetch(req, server) {
+  async fetch(rawReq, rawServer) {
     // 2026-11-11 安全排查 —— COMMHUB_ALLOWED_PEER_IPS：Hub 端口只接这些对端（外加本机回环）。
     // 生产 :9200 直接暴露在公网，但真正的来路只有本机（frp、本机节点）和 https 反代那台机器；
     // 没有云安全组权限时，在 Hub 里把其它来源挡在门外。不设 = 不限制（旧行为）。
-    if (!peerAllowed(server?.requestIP?.(req)?.address ?? null)) {
+    if (!peerAllowed(rawServer?.requestIP?.(rawReq)?.address ?? null)) {
       return new Response(JSON.stringify({ ok: false, error: "peer_not_allowed" }), { status: 403, headers: { "Content-Type": "application/json", Connection: "close" } });
     }
-    // 2026-09-16 —— 所有 JSON/文本响应在客户端要求时 gzip(见 http-gzip.ts);SSE/流式/二进制原样。
-    // 2026-09-30 —— 每个请求的路由形状 + 耗时进内存环(route-timing.ts),GET /api/stats/routes 看谁在吃 CPU。
-    return recordRouteTiming(req, performance.now(), await maybeGzipResponse(req, await logAuthRejection(req, explainExpiredSession(req, await (async (): Promise<Response | undefined> => {
-    const url = new URL(req.url, `http://localhost:${PORT}`);
+    const url = new URL(rawReq.url, `http://localhost:${PORT}`);
+    const isUploadRelayPut = rawReq.method === "PUT" && UPLOAD_RELAY_PUT_PATH_RE.test(url.pathname);
+    let bodyLimitExceeded = false;
+    let cappedRawReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let req: Request = rawReq;
+    let server = rawServer;
+    if (!isUploadRelayPut && rawReq.method !== "OPTIONS") {
+      const rawCl = rawReq.headers.get("content-length");
+      if (rawCl !== null) {
+        const declaredCl = Number(rawCl);
+        if (Number.isFinite(declaredCl) && declaredCl > MAX_REQUEST_CONTENT_LENGTH) {
+          return recordRouteTiming(rawReq, performance.now(), await drainAndEarlyReject(rawReq, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 })));
+        }
+      }
+      if (rawReq.body && rawReq.method !== "GET" && rawReq.method !== "HEAD") {
+        let seenBytes = 0;
+        const cappedBody = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              if (!cappedRawReader) cappedRawReader = rawReq.body!.getReader();
+              const { done, value } = await cappedRawReader.read();
+              if (done) {
+                controller.close();
+                return;
+              }
+              if (!value || value.byteLength === 0) return;
+              seenBytes += value.byteLength;
+              if (seenBytes > MAX_REQUEST_CONTENT_LENGTH) {
+                bodyLimitExceeded = true;
+                controller.error(new PayloadTooLargeError());
+                return;
+              }
+              controller.enqueue(value);
+            } catch (e) {
+              controller.error(e);
+            }
+          },
+          cancel(reason) {
+            if (bodyLimitExceeded) return;
+            if (cappedRawReader) void cappedRawReader.cancel(reason).catch(() => {});
+            else if (rawReq.body && !rawReq.body.locked) void rawReq.body.cancel(reason).catch(() => {});
+          },
+        });
+        req = new Request(rawReq.url, {
+          method: rawReq.method,
+          headers: rawReq.headers,
+          body: cappedBody,
+          signal: rawReq.signal,
+        });
+        const cachedPeerIp = rawServer?.requestIP?.(rawReq) ?? null;
+        if (rawServer) {
+          server = new Proxy(rawServer, {
+            get(target, prop) {
+              if (prop === "requestIP") {
+                return (rArg: Request) => (rArg === req ? cachedPeerIp : target.requestIP(rArg));
+              }
+              const value = Reflect.get(target, prop, target);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+        }
+      }
+    }
+    const dispatchInner = async (): Promise<Response | undefined> => {
+      try {
+        const res = await (async (): Promise<Response | undefined> => {
 
     // ── CORS preflight ──
     if (req.method === "OPTIONS") {
@@ -2659,7 +2760,7 @@ const served = Bun.serve({
     if (wsMatch) {
       const tmuxErr = requireTmuxAccess(req, server);
       if (tmuxErr) return withCors(req, tmuxErr);
-      if (server.upgrade(req, { data: { tmuxName: wsMatch[1] } } as any)) return;
+      if (rawServer.upgrade(rawReq, { data: { tmuxName: wsMatch[1] } } as any)) return;
     }
 
     // ── MCP Streamable HTTP endpoint ──
@@ -5051,6 +5152,220 @@ const served = Bun.serve({
         step_count: outcome.step_count,
         stage_updated_at: outcome.stage_updated_at,
       }));
+    }
+
+    // ── #6970 Server-side streaming upload relay (authenticated by single-use 32B ticket) ──
+    // Placed before the global requireAuth gate because clients PUT directly to presign.upload.url
+    // with empty headers (exact same capability-URL model as S3 presigned PUT; zero utok_/storage token).
+    const relayUploadMatch = req.method === "PUT" ? url.pathname.match(UPLOAD_RELAY_PUT_PATH_RE) : null;
+    if (relayUploadMatch) {
+      const relayReject = (res: Response): Promise<Response> => drainAndEarlyReject(req, res);
+      const fileId = relayUploadMatch[1];
+      const providedTicket = (url.searchParams.get("ticket") ?? "").trim();
+      const acquired = uploadRelayTickets.acquire(fileId, providedTicket);
+      if (!acquired.ok) {
+        return await relayReject(Response.json({ ok: false, error: acquired.error }, { status: acquired.status }));
+      }
+      const entry = acquired.entry;
+
+      const rawCl = req.headers.get("content-length");
+      if (rawCl !== null) {
+        const cl = Number(rawCl);
+        if (!Number.isFinite(cl) || !Number.isInteger(cl) || cl < 0) {
+          uploadRelayTickets.release(fileId, entry.ticket);
+          return await relayReject(Response.json({ ok: false, error: "invalid_content_length" }, { status: 400 }));
+        }
+        if (cl > entry.expectedSize) {
+          uploadRelayTickets.release(fileId, entry.ticket);
+          return await relayReject(Response.json(
+            { ok: false, error: "payload_too_large", limit_bytes: entry.expectedSize, observed_bytes: cl },
+            { status: 413 },
+          ));
+        }
+        if (cl !== entry.expectedSize) {
+          uploadRelayTickets.release(fileId, entry.ticket);
+          return await relayReject(Response.json(
+            { ok: false, error: "size_mismatch", expected_bytes: entry.expectedSize, observed_bytes: cl },
+            { status: 400 },
+          ));
+        }
+      }
+      if (!req.body) {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return await relayReject(Response.json({ ok: false, error: "empty_body" }, { status: 400 }));
+      }
+
+      const upstreamHeaders = new Headers(entry.upstreamHeaders);
+      upstreamHeaders.set("Content-Length", String(entry.expectedSize));
+      if (entry.provider === "modelscope" && !upstreamHeaders.has("Range")) {
+        upstreamHeaders.set("Range", "bytes=0-");
+      }
+
+      const hasher = createHash("sha256");
+      let hasherFinalized = false;
+      const finalizeHash = () => {
+        if (!hasherFinalized) {
+          hasherFinalized = true;
+          computedSha256 = hasher.digest("hex");
+        }
+        return computedSha256;
+      };
+      let receivedBytes = 0;
+      let computedSha256 = "";
+      let streamError: "payload_too_large" | "size_mismatch" | "sha256_mismatch" | null = null;
+      const upstreamAbort = new AbortController();
+      const timeoutTimer = setTimeout(() => upstreamAbort.abort(new Error("relay_upstream_timeout")), 15 * 60 * 1000);
+      timeoutTimer.unref?.();
+
+      const reader = req.body.getReader();
+      let readerClosed = false;
+      const cancelReader = () => {
+        if (readerClosed) return;
+        readerClosed = true;
+        void reader.cancel().catch(() => {});
+      };
+      const upstreamBody = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              readerClosed = true;
+              finalizeHash();
+              if (receivedBytes !== entry.expectedSize) {
+                streamError = "size_mismatch";
+                upstreamAbort.abort();
+                controller.close();
+                return;
+              }
+              if (entry.expectedSha256 && computedSha256 !== entry.expectedSha256) {
+                streamError = "sha256_mismatch";
+                upstreamAbort.abort();
+                controller.close();
+                return;
+              }
+              controller.close();
+              return;
+            }
+            if (!value || value.byteLength === 0) return;
+            receivedBytes += value.byteLength;
+            if (receivedBytes > entry.expectedSize) {
+              streamError = "payload_too_large";
+              cancelReader();
+              upstreamAbort.abort();
+              controller.close();
+              return;
+            }
+            hasher.update(value);
+            controller.enqueue(value);
+          } catch {
+            readerClosed = true;
+            upstreamAbort.abort();
+            try { controller.close(); } catch {}
+          }
+        },
+        cancel() {
+          // Do not eagerly cancel req.body here: when upstream responds 200 immediately after
+          // receiving Content-Length bytes, we still check reader below for EOF vs trailing bytes.
+        },
+      });
+
+      let upstreamRes: Response | null = null;
+      let upstreamErr: unknown = null;
+      try {
+        upstreamRes = await safeStorageFetch(entry.upstreamUrl, {
+          method: entry.upstreamMethod,
+          headers: upstreamHeaders,
+          body: upstreamBody,
+          signal: upstreamAbort.signal,
+        }, { allowLoopback: isStorageLoopbackAllowed() });
+      } catch (e) {
+        upstreamErr = e;
+      } finally {
+        clearTimeout(timeoutTimer);
+      }
+
+      // If upstream responded 2xx as soon as Content-Length bytes were written (before pull() saw EOF),
+      // probe req.body to distinguish clean EOF from trailing oversized bytes and finalize sha256.
+      if (!streamError && !readerClosed && !upstreamErr && upstreamRes?.ok) {
+        try {
+          while (!readerClosed) {
+            const { done, value } = await reader.read();
+            if (done) {
+              readerClosed = true;
+              break;
+            }
+            if (value && value.byteLength > 0) {
+              receivedBytes += value.byteLength;
+              if (receivedBytes > entry.expectedSize) {
+                streamError = "payload_too_large";
+                break;
+              }
+              hasher.update(value);
+            }
+          }
+        } catch {
+          readerClosed = true;
+        }
+      }
+      cancelReader();
+      if (!streamError && !upstreamErr && upstreamRes?.ok) finalizeHash();
+
+      if (upstreamRes) await upstreamRes.body?.cancel().catch(() => {});
+
+      if (streamError === "payload_too_large") {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return await relayReject(Response.json(
+          { ok: false, error: "payload_too_large", limit_bytes: entry.expectedSize, observed_bytes: receivedBytes },
+          { status: 413 },
+        ));
+      }
+      if (streamError === "size_mismatch") {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return await relayReject(Response.json(
+          { ok: false, error: "size_mismatch", expected_bytes: entry.expectedSize, observed_bytes: receivedBytes },
+          { status: 400 },
+        ));
+      }
+      if (streamError === "sha256_mismatch") {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return await relayReject(Response.json(
+          { ok: false, error: "sha256_mismatch" },
+          { status: 400 },
+        ));
+      }
+      if (upstreamErr) {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        if (upstreamErr instanceof StorageSsrfError) {
+          return await relayReject(Response.json({ ok: false, error: upstreamErr.code, message: upstreamErr.message }, { status: 400 }));
+        }
+        return await relayReject(Response.json({ ok: false, error: "relay_upstream_failed", message: "Upstream storage relay upload failed" }, { status: 502 }));
+      }
+      if (!upstreamRes || !upstreamRes.ok) {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return await relayReject(Response.json(
+          { ok: false, error: "relay_upstream_failed", upstream_status: upstreamRes?.status ?? 0 },
+          { status: 502 },
+        ));
+      }
+      if (receivedBytes !== entry.expectedSize) {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return await relayReject(Response.json(
+          { ok: false, error: "size_mismatch", expected_bytes: entry.expectedSize, observed_bytes: receivedBytes },
+          { status: 400 },
+        ));
+      }
+      if (entry.expectedSha256 && computedSha256 !== entry.expectedSha256) {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return await relayReject(Response.json(
+          { ok: false, error: "sha256_mismatch" },
+          { status: 400 },
+        ));
+      }
+
+      uploadRelayTickets.consume(fileId, entry.ticket);
+      const okRes = Response.json({ ok: true, file_id: fileId, size: receivedBytes, sha256: computedSha256 });
+      okRes.headers.set("Cache-Control", "no-store");
+      return withCors(req, okRes);
     }
 
     // ── All REST /api endpoints require auth (if token configured) ──
@@ -7955,6 +8270,25 @@ const served = Bun.serve({
       }
       return false;
     }
+    function resolveHubPublicOrigin(r: Request, u: URL): string {
+      const configured = (process.env.COMMHUB_PUBLIC_URL ?? "").trim();
+      if (configured) {
+        try {
+          const parsed = new URL(configured);
+          if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.origin;
+        } catch {}
+      }
+      const host = (r.headers.get("host") ?? "").trim();
+      if (host && !/[\s/@\\?#]/.test(host)) {
+        const rawProto = (r.headers.get("x-forwarded-proto") ?? "").split(",")[0]?.trim().toLowerCase();
+        const proto = rawProto === "https" || rawProto === "http" ? rawProto : (u.protocol === "https:" ? "https" : "http");
+        try {
+          return new URL(`${proto}://${host}`).origin;
+        } catch {}
+      }
+      return u.origin;
+    }
+
     if (url.pathname === "/api/uploads/presign" && req.method === "POST") {
       const authErr = requireAuth(req, { allowQueryToken: false });
       if (authErr) return withCors(req, authErr);
@@ -8128,23 +8462,6 @@ const served = Bun.serve({
         mime,
         route: routeOpts,
       });
-      if (presigned.ok && (headersCarrySecret(presigned.upload?.headers, cfg.secrets)
-        || headersCarrySecret(presigned.fallback_upload?.headers, cfg.secrets))) {
-        if (size <= MAX_UPLOAD_BYTES) {
-          return withCors(req, Response.json({
-            ok: true,
-            mode: "hub",
-            max_file_bytes: MAX_UPLOAD_BYTES,
-            upload_url: "/api/upload",
-            fallback_reason: "storage_credential_not_shareable",
-          }));
-        }
-        return withCors(req, Response.json({
-          ok: false,
-          error: "storage_credential_not_shareable",
-          message: `这个存储（${presigned.provider}）不能把文件直传给客户端，只能经 Hub 上传，单个文件上限 ${Math.floor(MAX_UPLOAD_BYTES / 1024 / 1024)}MB。需要传更大的文件，请改用 S3 或阿里云 OSS 私有桶。`,
-        }, { status: 413 }));
-      }
       if (!presigned.ok) {
         // Degrade cleanly to Hub local /api/upload for transient upstream/storage outages when file fits Hub cap.
         // Keep security/validation errors (4xx, e.g. SSRF blocks) loud and fail-closed.
@@ -8159,6 +8476,10 @@ const served = Bun.serve({
         }
         return withCors(req, Response.json({ ok: false, error: presigned.error, message: presigned.message }, { status: presigned.status }));
       }
+      const needsServerRelay = !presigned.skip_upload && !!presigned.upload
+        && headersCarrySecret(presigned.upload.headers, cfg.secrets);
+      const fallbackNeedsSecret = !!presigned.fallback_upload
+        && headersCarrySecret(presigned.fallback_upload.headers, cfg.secrets);
 
       // #6384 — Direct-storage uploads bypass POST /api/upload, so charge 1 slot
       // of the actual attachment upload quota only once a direct upload is actually
@@ -8212,6 +8533,27 @@ const served = Bun.serve({
       }
       if (reservedQuotaFileId && uploadNetId) cloudTenantRateMonitor.recordWrite(uploadNetId);
 
+      // #6970 — When upstream PUT requires a network secret (e.g. ModelScope LFS same-host blobs),
+      // issue a 15-min single-use relay ticket and return a Hub streaming relay URL with empty headers
+      // so the secret never leaves the server and 100–500 MiB uploads stream with 0 local disk bytes.
+      let clientUpload = presigned.upload;
+      let clientFallbackUpload = fallbackNeedsSecret ? null : (presigned.fallback_upload ?? null);
+      if (needsServerRelay && presigned.upload) {
+        const relayEntry = uploadRelayTickets.issue({
+          fileId,
+          networkId: uploadNetId,
+          provider: presigned.provider,
+          upstreamUrl: presigned.upload.url,
+          upstreamMethod: presigned.upload.method,
+          upstreamHeaders: presigned.upload.headers,
+          expectedSize: size,
+          expectedSha256: rawSha,
+        });
+        const relayUrl = `${resolveHubPublicOrigin(req, url)}/api/uploads/relay/${encodeURIComponent(fileId)}?ticket=${encodeURIComponent(relayEntry.ticket)}`;
+        clientUpload = { method: "PUT", url: relayUrl, headers: {} };
+        clientFallbackUpload = null;
+      }
+
       const res = Response.json({
         ok: true,
         mode: "direct",
@@ -8219,8 +8561,8 @@ const served = Bun.serve({
         file_id: fileId,
         max_file_bytes: cfg.max_file_bytes,
         skip_upload: presigned.skip_upload,
-        upload: presigned.upload,
-        ...(presigned.fallback_upload ? { fallback_upload: presigned.fallback_upload } : {}),
+        upload: clientUpload,
+        ...(clientFallbackUpload ? { fallback_upload: clientFallbackUpload } : {}),
         ...(presigned.route ? { route: presigned.route } : {}),
         complete_url: "/api/uploads/complete",
       });
@@ -12561,7 +12903,47 @@ Security: ${SECURITY_LABEL}
 `,
       { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } }   // #426
     ));
-    })()), { requestToken, tokenRejectionInfo: tokenRejectionWithId })));
+        })();
+        if (bodyLimitExceeded) {
+          if (cappedRawReader) {
+            let drained = 0;
+            const maxTailDrain = 4 * 1024 * 1024;
+            try {
+              while (drained < maxTailDrain) {
+                const { done, value } = await cappedRawReader.read();
+                if (done) break;
+                drained += value?.byteLength ?? 0;
+              }
+              if (drained >= maxTailDrain) void cappedRawReader.cancel().catch(() => {});
+            } catch {}
+            try { cappedRawReader.releaseLock(); } catch {}
+          }
+          return uploadEarlyReject(rawReq, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 }));
+        }
+        return res;
+      } catch (err) {
+        if (bodyLimitExceeded || err instanceof PayloadTooLargeError) {
+          if (cappedRawReader) {
+            let drained = 0;
+            const maxTailDrain = 4 * 1024 * 1024;
+            try {
+              while (drained < maxTailDrain) {
+                const { done, value } = await cappedRawReader.read();
+                if (done) break;
+                drained += value?.byteLength ?? 0;
+              }
+              if (drained >= maxTailDrain) void cappedRawReader.cancel().catch(() => {});
+            } catch {}
+            try { cappedRawReader.releaseLock(); } catch {}
+          }
+          return uploadEarlyReject(rawReq, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 }));
+        }
+        throw err;
+      }
+    };
+    // 2026-09-16 —— 所有 JSON/文本响应在客户端要求时 gzip(见 http-gzip.ts);SSE/流式/二进制原样。
+    // 2026-09-30 —— 每个请求的路由形状 + 耗时进内存环(route-timing.ts),GET /api/stats/routes 看谁在吃 CPU。
+    return recordRouteTiming(req, performance.now(), await maybeGzipResponse(req, await logAuthRejection(req, explainExpiredSession(req, await dispatchInner()), { requestToken, tokenRejectionInfo: tokenRejectionWithId })));
   },
 
   // ── WebSocket handler for tmux terminal streaming ──

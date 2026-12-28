@@ -17,7 +17,7 @@
 //   Download: Client → GET /api/files/:id/direct (Hub enforces ACL & returns direct target)
 //                    → Direct GET bytes from ModelScope / OSS / S3
 
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { db, logAudit } from "./db.js";
@@ -39,6 +39,102 @@ export const DEFAULT_MODELSCOPE_REVISION = "master";
 export const DEFAULT_STORAGE_PREFIX = "anet-files";
 export const PRESIGN_TTL_SECONDS = 900; // 15 minutes (PUT uploads)
 export const PRESIGN_DOWNLOAD_TTL_SECONDS = 300; // 5 minutes (GET downloads — tighter Bearer URL window)
+export const RELAY_TICKET_TTL_MS = PRESIGN_TTL_SECONDS * 1000;
+export const RELAY_TICKET_MAX_ENTRIES = 10_000;
+
+export interface UploadRelayTicket {
+  ticket: string;
+  fileId: string;
+  networkId: string;
+  provider: StorageProvider;
+  upstreamUrl: string;
+  upstreamMethod: "PUT";
+  upstreamHeaders: Record<string, string>;
+  expectedSize: number;
+  expectedSha256: string;
+  expiresAt: number;
+  inFlight: boolean;
+}
+
+export function createUploadRelayTicketStore(opts?: { ttlMs?: number; maxEntries?: number; sweepIntervalMs?: number }) {
+  const ttlMs = Math.max(1_000, opts?.ttlMs ?? RELAY_TICKET_TTL_MS);
+  const maxEntries = Math.max(16, opts?.maxEntries ?? RELAY_TICKET_MAX_ENTRIES);
+  const tickets = new Map<string, UploadRelayTicket>();
+
+  function prune(now = Date.now()): void {
+    for (const [k, v] of tickets) {
+      if (!v.inFlight && now >= v.expiresAt) tickets.delete(k);
+    }
+    while (tickets.size >= maxEntries) {
+      let evicted = false;
+      for (const [k, v] of tickets) {
+        if (!v.inFlight) { tickets.delete(k); evicted = true; break; }
+      }
+      if (!evicted) break;
+    }
+  }
+
+  const sweepTimer = setInterval(() => prune(), Math.max(5_000, opts?.sweepIntervalMs ?? 60_000));
+  sweepTimer.unref?.();
+
+  function issue(input: Omit<UploadRelayTicket, "ticket" | "expiresAt" | "inFlight">, now = Date.now()): UploadRelayTicket {
+    prune(now);
+    const entry: UploadRelayTicket = {
+      ...input,
+      upstreamHeaders: { ...input.upstreamHeaders },
+      ticket: randomBytes(32).toString("base64url"),
+      expiresAt: now + ttlMs,
+      inFlight: false,
+    };
+    tickets.set(entry.fileId, entry);
+    return entry;
+  }
+
+  function acquire(
+    fileId: string,
+    providedTicket: string,
+    now = Date.now(),
+  ): { ok: true; entry: UploadRelayTicket } | { ok: false; status: 403 | 409; error: "invalid_or_expired_relay_ticket" | "relay_upload_in_flight" } {
+    const entry = tickets.get(fileId);
+    if (!entry || !providedTicket) {
+      return { ok: false, status: 403, error: "invalid_or_expired_relay_ticket" };
+    }
+    const a = Buffer.from(providedTicket, "utf8");
+    const b = Buffer.from(entry.ticket, "utf8");
+    if (a.byteLength !== b.byteLength || !timingSafeEqual(a, b)) {
+      return { ok: false, status: 403, error: "invalid_or_expired_relay_ticket" };
+    }
+    if (now >= entry.expiresAt) {
+      if (!entry.inFlight) tickets.delete(fileId);
+      return { ok: false, status: 403, error: "invalid_or_expired_relay_ticket" };
+    }
+    if (entry.inFlight) {
+      return { ok: false, status: 409, error: "relay_upload_in_flight" };
+    }
+    entry.inFlight = true;
+    return { ok: true, entry };
+  }
+
+  function release(fileId: string, ticket: string): void {
+    const entry = tickets.get(fileId);
+    if (entry && entry.ticket === ticket) entry.inFlight = false;
+  }
+
+  function consume(fileId: string, ticket: string): void {
+    const entry = tickets.get(fileId);
+    if (entry && entry.ticket === ticket) tickets.delete(fileId);
+  }
+
+  return {
+    issue,
+    acquire,
+    release,
+    consume,
+    prune,
+    size: () => tickets.size,
+    stop: () => clearInterval(sweepTimer),
+  };
+}
 
 export const STORAGE_WRITE_ERROR_CODES = [
   "invalid_provider",
@@ -834,9 +930,7 @@ export function readHubManagedStorageConfig(
   const rawProvider = (env.COMMHUB_STORAGE_PROVIDER ?? "").trim().toLowerCase();
   if (!rawProvider) return null;
   const provider = normalizeProvider(rawProvider, "s3");
-  // Defense-in-depth: Hub-managed multi-network default storage only permits per-object presigned
-  // object storage (s3 / oss), never modelscope.
-  if (!provider || provider === "modelscope") return null;
+  if (!provider) return null;
 
   const allowLoopback = isStorageLoopbackAllowed(env);
   const epCheck = validateStorageUrl(env.COMMHUB_STORAGE_ENDPOINT ?? "", "invalid_endpoint", { allowLoopback });
@@ -854,6 +948,43 @@ export function readHubManagedStorageConfig(
       return null;
     }
     maxFileBytes = n;
+  }
+
+  if (provider === "modelscope") {
+    const repoId = validateModelScopeRepoId(
+      env.COMMHUB_STORAGE_MODELSCOPE_REPO_ID ?? env.COMMHUB_STORAGE_REPO_ID ?? "",
+    );
+    const token = (
+      env.COMMHUB_STORAGE_MODELSCOPE_TOKEN
+      ?? env.COMMHUB_STORAGE_TOKEN
+      ?? env.COMMHUB_STORAGE_API_TOKEN
+      ?? ""
+    ).trim();
+    const repoType = normalizeRepoType(
+      env.COMMHUB_STORAGE_MODELSCOPE_REPO_TYPE ?? env.COMMHUB_STORAGE_REPO_TYPE,
+      "dataset",
+    );
+    const revision = validateModelScopeRevision(
+      env.COMMHUB_STORAGE_MODELSCOPE_REVISION ?? env.COMMHUB_STORAGE_REVISION ?? DEFAULT_MODELSCOPE_REVISION,
+    );
+    if (!repoId || !repoType || !revision || !isValidSecretString(token)) return null;
+    return {
+      config: {
+        enabled: true,
+        provider: "modelscope",
+        endpoint: epCheck.url || DEFAULT_MODELSCOPE_ENDPOINT,
+        region: "",
+        bucket: "",
+        repo_id: repoId,
+        repo_type: repoType,
+        revision,
+        prefix,
+        public_base_url: "",
+        max_file_bytes: maxFileBytes,
+        secrets: { token },
+      },
+      keyHint: maskStorageSecretTail(token),
+    };
   }
 
   const bucket = validateBucketName(env.COMMHUB_STORAGE_BUCKET ?? "");
@@ -919,7 +1050,12 @@ function draftMatchesHubManagedWithoutSecrets(
   const epCheck = validateStorageUrl(epRaw, "invalid_endpoint", { allowLoopback });
   if (!epCheck.ok || epCheck.url !== target.endpoint) return false;
 
-  if (target.provider === "modelscope") return false;
+  if (target.provider === "modelscope") {
+    const repoId = typeof draft.repo_id === "string" ? validateModelScopeRepoId(draft.repo_id) : target.repo_id;
+    const repoType = normalizeRepoType(draft.repo_type, target.repo_type);
+    const revision = typeof draft.revision === "string" ? validateModelScopeRevision(draft.revision) : target.revision;
+    return repoId === target.repo_id && repoType === target.repo_type && revision === target.revision;
+  }
 
   const bucket = typeof draft.bucket === "string" ? validateBucketName(draft.bucket) : target.bucket;
   const region = typeof draft.region === "string" ? validateRegion(draft.region) : target.region;
