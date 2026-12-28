@@ -15,8 +15,9 @@ cp .env.example .env
 # Note: use an alphanumeric/hex POSTGRES_PASSWORD, or URL-encode special characters (`@`, `:`, `%`, `/`, `#`) in DATABASE_URL.
 # Keep COMMHUB_PG_EXPERIMENTAL=1 (required by PostgreSQL transactional features / Plan)
 # and COMMHUB_TRUSTED_PROXY_IPS / RELAY_TRUSTED_PROXY_IPS aligned with the internal Caddy bridge CIDR.
-# Set RELAY_SIGNING_SECRET and COMMHUB_TUNNEL_SECRET to the same strong random hex value (no hardcoded defaults).
-# Optional Google OAuth (`GOOGLE_OAUTH_*`) and Phone SMS OTP (`SMS_PROVIDER` / `SMS_WEBHOOK_*` / `ALIYUN_SMS_*`) remain disabled fail-closed when left empty.
+# Set RELAY_SIGNING_SECRET (relay-server) and COMMHUB_TUNNEL_SECRET (commhub-server) to the same strong random hex value (no hardcoded defaults).
+# Optional Google OAuth (`GOOGLE_OAUTH_*`; ensure `GOOGLE_OAUTH_ALLOWED_ORIGINS` includes the origin of `GOOGLE_OAUTH_REDIRECT_URI`, e.g. `https://platform.anet.sh,https://cloud.anet.sh`)
+# and Phone SMS OTP (`SMS_ALLOWED_REGIONS`, `SMS_WEBHOOK_*` or `ALIYUN_SMS_*`) remain disabled fail-closed when left empty.
 # Set DNS_PROVIDER=vercel (default for anet.sh) or cloudflare with your DNS_API_TOKEN.
 chmod 600 .env
 docker compose up -d --build

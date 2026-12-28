@@ -3,7 +3,7 @@ FROM oven/bun:1.3.14
 
 WORKDIR /app/relay
 COPY relay/package.json relay/package-lock.json* relay/bun.lock* relay/tsconfig.json ./
-RUN if [ -f package-lock.json ] || [ -f bun.lock ]; then bun install --production --frozen-lockfile; else bun install --production --no-save; fi
+RUN if [ -f package-lock.json ] || [ -f bun.lock ] || [ -f bun.lockb ]; then bun install --production --frozen-lockfile; else bun install --production --no-save; fi
 
 COPY relay/src ./src
 COPY server/src/tunnel-protocol.ts /app/server/src/tunnel-protocol.ts
