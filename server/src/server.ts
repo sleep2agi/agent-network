@@ -44,6 +44,7 @@ import { isInboxTightening, isPermissionModeTightening } from "./permission-tigh
 import { permissionManagementAudit, permissionManagementDenial } from "./node-permission-management.js";
 import { auditDepartment, createDepartment, deleteDepartment, listDepartments, setAgentDepartment, setMemberDepartment, updateDepartment } from "./departments.js";
 import { getOrgGoal, listOrgGoals, orgGoalHistory, putOrgGoal } from "./org-goals.js";
+import { clearNodeFromCommandConfig, getNetworkCommanderConfig, putNetworkCommanderConfig } from "./command-config.js";
 import { getMemberGoal, listMemberGoals, putMemberGoal } from "./member-goals.js";
 import { activeBinding, createdDaemon } from "./node-daemon-bindings.js";
 import { countInFlightTasks } from "./node-in-flight-tasks.js";
@@ -3928,6 +3929,53 @@ return Bun.serve({
           netId,
           JSON.stringify({ scope_id: scopeId, has_goal: res.goal !== null, has_doc: res.has_doc }),
         );
+        return noStoreJson(res);
+      }
+      return noStoreJson({ ok: false, error: "method_not_allowed" }, 405);
+    }
+
+    // ── 网络默认总控协调节点配置（#6913 / 父卡 #6893）──
+    const commanderMatch = url.pathname.match(/^\/api\/networks\/([^/]+)\/commander$/);
+    if (commanderMatch) {
+      const noStoreJson = (body: unknown, status = 200) =>
+        withCors(req, Response.json(body, { status, headers: { "Cache-Control": "private, no-store" } }));
+      const token = requestToken(req, { allowQueryToken: false });
+      const resolved = token ? resolveToken(token) : null;
+      if (!resolved) return noStoreJson({ ok: false, error: "auth required" }, 401);
+      let netId: string;
+      try { netId = decodeURIComponent(commanderMatch[1]); }
+      catch { return noStoreJson({ ok: false, error: "invalid_network_id" }, 400); }
+      if (resolved.networkId && resolved.networkId !== netId) {
+        return noStoreJson({ ok: false, error: "not a member of this network" }, 403);
+      }
+      const hubAdmin = isHubAdminCredential(resolved);
+      const role = resolved.networkId ? null : resolvedCallerNetworkRole(resolved, netId);
+      if (!hubAdmin && !role && !resolved.networkId) {
+        return noStoreJson({ ok: false, error: "not a member of this network" }, 403);
+      }
+      if (!db.get("SELECT 1 AS x FROM networks WHERE network_id = ?1", netId)) {
+        return noStoreJson({ ok: false, error: "network_not_found" }, 404);
+      }
+      if (req.method === "GET") {
+        return noStoreJson(getNetworkCommanderConfig(netId));
+      }
+      if (req.method === "PUT") {
+        if (resolved.networkId) return noStoreJson({ ok: false, error: "user_token_required" }, 403);
+        if (!hubAdmin && role !== "owner" && role !== "admin") {
+          return noStoreJson({ ok: false, error: "permission_denied" }, 403);
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          const parsed = await req.json();
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return noStoreJson({ ok: false, error: "invalid JSON" }, 400);
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          return noStoreJson({ ok: false, error: "invalid JSON" }, 400);
+        }
+        const res = putNetworkCommanderConfig(netId, resolved.user.user_id, body);
+        if (!res.ok) return noStoreJson({ ok: false, error: res.error }, res.status);
         return noStoreJson(res);
       }
       return noStoreJson({ ok: false, error: "method_not_allowed" }, 405);
@@ -9568,6 +9616,7 @@ return Bun.serve({
         deleteNodeGrants(node.node_id);
         db.run("DELETE FROM nodes WHERE node_id = ?1", [node.node_id]);
         clearNodeFromAgentTeams(node.node_id); // #764
+        clearNodeFromCommandConfig(node.node_id); // #6913
         clearNodeFromRequirements(node.node_id); // #3277：卡上指向它的引用一并清掉
         if (node.alias) {
           db.run(
