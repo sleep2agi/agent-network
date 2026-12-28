@@ -8930,14 +8930,17 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
   server.tool(
     "projects_list",
-    "Projects (id, name, color, sort, archived, parentId, goal, hasDoc). Pass id for full doc. Node tokens read only (user: projects_create/projects_update).",
+    "Projects + org_goals. id: project doc. goal_scope_id: org doc. Node tokens read only (users: projects_create/projects_update).",
     {
       network_id: z.string().max(200).optional(),
       id: z.string().min(1).max(200).optional(),
+      goal_scope_id: z.string().min(1).max(64).optional(),
     },
-    async ({ network_id, id }) => id
-      ? requirementsCall("GET", `/api/requirements/projects/${encodeURIComponent(id)}`, network_id)
-      : requirementsCall("GET", "/api/requirements/projects", network_id),
+    async ({ network_id, id, goal_scope_id }) => {
+      if (id && goal_scope_id) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "choose_project_or_goal" }) }] };
+      const suffix = id ? `/${encodeURIComponent(id)}` : goal_scope_id ? `?goal_scope_id=${encodeURIComponent(goal_scope_id)}` : "";
+      return requirementsCall("GET", `/api/requirements/projects${suffix}`, network_id);
+    },
   );
 
   // Agent parity (app task audit 2026-10-02 M3): what people do under 管理项目 and the task 动态 timeline. Both go

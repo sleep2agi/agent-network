@@ -355,6 +355,56 @@ export function listTeamGoalsForWhoami(networkId: string, limit = 100): TeamGoal
   }));
 }
 
+/** #6888. The board reads the same goals as the org page. Never copy Markdown
+ * into project records or fetch it for a list (500 departments × 20,000 chars). */
+export function boardOrgGoals(networkId: string) {
+  type Summary = Pick<TeamGoalOverview, "scope_id" | "goal" | "updated_at"> & { has_doc: boolean };
+  const rows = db.all<Omit<Summary, "has_doc"> & { has_doc: number }>(
+    "SELECT scope_id, goal, updated_at, CASE WHEN doc IS NULL OR doc = '' THEN 0 ELSE 1 END AS has_doc FROM network_org_goals WHERE network_id = ?1",
+    networkId,
+  );
+  const goals = new Map<string, Summary>();
+  for (const row of rows) {
+    const scope_id = row.scope_id === ROOT_STORAGE_SCOPE_ID ? ROOT_SCOPE_ID : row.scope_id;
+    if (row.goal || row.has_doc) goals.set(scope_id, { ...row, scope_id, has_doc: !!row.has_doc });
+  }
+  const root = goals.get(ROOT_SCOPE_ID);
+  const rootEntry = root && { ...root, name: networkNameOf(networkId), path: [] as string[] };
+  const depts = goals.size > (root ? 1 : 0) ? departmentRowsOf(networkId) : [];
+  const byId = new Map(depts.map(d => [d.department_id, d]));
+  // The schemas have no shared ID. An unambiguous exact name is a display
+  // hint only. Count even goal-less departments to avoid false matches.
+  const byName = new Map<string, DeptMetaRow | null>();
+  for (const d of depts) byName.set(d.name, byName.has(d.name) ? null : d);
+  const chain = (dept?: DeptMetaRow | null) => {
+    const seen = new Set<string>();
+    const result: DeptMetaRow[] = [];
+    while (dept && !seen.has(dept.department_id)) {
+      seen.add(dept.department_id);
+      result.push(dept);
+      dept = dept.parent_id ? byId.get(dept.parent_id) : undefined;
+    }
+    return result.reverse();
+  };
+  const entries = depts.flatMap(d => {
+    const goal = goals.get(d.department_id);
+    return goal ? [{ ...goal, name: d.name, path: chain(d).map(a => a.name) }] : [];
+  });
+  const byScope = new Map(entries.map(g => [g.scope_id, g]));
+  const roots = rootEntry ? [rootEntry] : [];
+  return {
+    all: [...roots, ...entries],
+    forProject(name?: string) {
+      const result = [...roots];
+      for (const d of chain(name ? byName.get(name) : null)) {
+        const goal = byScope.get(d.department_id);
+        if (goal) result.push(goal);
+      }
+      return result;
+    },
+  };
+}
+
 /** 删部门时联动清理对应目标行。 */
 export function deleteOrgGoal(networkId: string, departmentId: string): void {
   db.run(ORG_GOALS_SQL.deleteOne, [networkId, departmentId]);

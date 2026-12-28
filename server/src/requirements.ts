@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { parsePeopleQuery, peopleDirectory, resolvePersonName } from "./requirements-people.js";
 import { encodeCursor, matchesTaskId, matchesTerms, parseListQuery, type ListQuery, type NameMaps } from "./requirements-search.js";
 import { db, logAudit } from "./db.js";
+import { boardOrgGoals, getOrgGoal, ROOT_STORAGE_SCOPE_ID } from "./org-goals.js";
 import { resolveNodeCaller } from "./create-node.js";
 import { markGzipLevel, markGzipReusable } from "./http-gzip.js";
 import { applyTagOp, normalizeTags, parseTagOp, storedTags, type TagOp } from "./requirement-tags.js";
@@ -491,6 +492,15 @@ async function handleProjects(ctx: RequirementsRequestContext): Promise<Response
   if (!networkId) return jsonError("network_id_required", 400);
   const one = url.pathname.match(/^\/api\/requirements\/projects\/([^/]+)$/);
   if (url.pathname === "/api/requirements/projects" && req.method === "GET") {
+    // Use the authenticated network even for members without any visible projects.
+    const scope = url.searchParams.get("goal_scope_id");
+    if (scope !== null) {
+      if (!ctx.auth) return jsonError("permission_denied", 403);
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(scope) || scope === ROOT_STORAGE_SCOPE_ID) return jsonError("department_not_found", 404);
+      const detail = getOrgGoal(networkId, scope, { canEditRoot: false, canEditDept: () => false });
+      if (!detail.ok) return jsonError(detail.error, detail.status);
+      return Response.json({ ok: true, network_id: networkId, org_goal: detail }, { headers: { "Cache-Control": "no-store" } });
+    }
     // scoped 成员只列授权给自己的项目(RFC-038 §9.3)。
     const projectParams: unknown[] = [networkId];
     const projectSql = addProjectVisibilityScope(`SELECT ${PROJECT_SELECT} FROM requirement_projects WHERE network_id = ?1`, projectParams, taskCaller(ctx), networkId);
@@ -508,13 +518,18 @@ async function handleProjects(ctx: RequirementsRequestContext): Promise<Response
     // 三条共同点：响应码不携带「你问的是不是这个网络」。
     // ③ 尤其危险 —— 客户端以为在看 A 的项目，实际拿到的是 B 的（自己的）。
     //
-    // 只加一个回显字段：不改鉴权、不改返回内容、不引入新的 4xx。
     // 调用方（dashboard / MCP）可以据此判定「拿到的到底是谁的网络」。
+    const org = ctx.auth ? boardOrgGoals(networkId) : null;
     return Response.json({
       ok: true,
       network_id: networkId,
-      projects: rows.map((row) => ({ ...projectPublic(row), viewer_can: { edit: writable && !row.archived && canUse(row.project_id) } })),
-    });
+      ...(org ? { org_goals: org.all } : {}),
+      projects: rows.map((row) => ({
+        ...projectPublic(row),
+        ...(org?.all.length ? { orgGoalScopeIds: org.forProject(row.name).map(g => g.scope_id) } : {}),
+        viewer_can: { edit: writable && !row.archived && canUse(row.project_id) },
+      })),
+    }, { headers: { "Cache-Control": "no-store" } });
   }
   // GET /api/requirements/projects/:id — 读取单个项目的完整文档（含 doc Markdown 与父项目大目标），节点和用户皆可读。
   if (one && req.method === "GET") {
@@ -533,8 +548,9 @@ async function handleProjects(ctx: RequirementsRequestContext): Promise<Response
     return Response.json({
       ok: true,
       network_id: networkId,
+      ...(ctx.auth ? { org_goals: boardOrgGoals(networkId).forProject(row.name) } : {}),
       project: { ...projectPublic(row, { includeDoc: true, parentGoal }), viewer_can: { edit: writable && !row.archived } },
-    });
+    }, { headers: { "Cache-Control": "no-store" } });
   }
   if (!canWrite(ctx, networkId)) return jsonError("permission_denied", 403);
   // 项目管理(建 / 改名 / 归档 / 删)只给不受任务范围限制的人。
@@ -2305,18 +2321,25 @@ async function handleRequirementsRequestInner(ctx: RequirementsRequestContext): 
     if (row instanceof Response) return row;
     nodeReadNote(ctx, "GET /api/requirements/:id", row);
     const pub = toPublicFor(ctx, row);
-    let projectMeta: { project_goal?: string; project_has_doc?: boolean } = {};
+    const projectMeta: { project_goal?: string; project_has_doc?: boolean } = {};
+    let projectName: string | undefined;
     if (row.project_id) {
-      const proj = db.get<{ goal: string | null; doc: string | null }>(
-        "SELECT goal, doc FROM requirement_projects WHERE project_id = ?1 AND network_id = ?2",
-        row.project_id, row.network_id,
+      // Assignment can grant a card without granting the underlying project.
+      const params: unknown[] = [row.project_id, row.network_id];
+      const sql = addProjectVisibilityScope(
+        "SELECT name, goal, doc FROM requirement_projects WHERE project_id = ?1 AND network_id = ?2",
+        params, taskCaller(ctx), row.network_id,
       );
+      const proj = db.get<{ name: string; goal: string | null; doc: string | null }>(sql, ...params);
       if (proj) {
+        projectName = proj.name;
         if (proj.goal) projectMeta.project_goal = proj.goal;
         if (proj.doc && proj.doc.trim()) projectMeta.project_has_doc = true;
       }
     }
-    return Response.json({ ok: true, requirement: { ...pub, ...projectMeta } });
+    const goals = ctx.auth ? boardOrgGoals(row.network_id).forProject(projectName) : [];
+    return Response.json({ ok: true, requirement: { ...pub, ...projectMeta, ...(goals.length ? { org_goals: goals } : {}) } },
+      { headers: { "Cache-Control": "no-store" } });
   }
   if (req.method === "DELETE") {
     // 删除只给人(节点令牌在入口已被拒):Agent 用 archived 归档。

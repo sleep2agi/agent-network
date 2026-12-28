@@ -31,6 +31,7 @@ let ownerTok = "";
 let adminTok = "";
 let headTok = "";
 let memberTok = "";
+let memberId = "";
 let viewerHeadTok = "";
 let foreignTok = "";
 let nodeTok = "";
@@ -113,7 +114,7 @@ beforeAll(async () => {
   const head = mkMember("head", "member");
   headTok = head.token;
   headId = head.id;
-  memberTok = mkMember("member", "member").token;
+  ({ token: memberTok, id: memberId } = mkMember("member", "member"));
   const viewerHead = mkMember("vhead", "viewer");
   viewerHeadTok = viewerHead.token;
   viewerHeadId = viewerHead.id;
@@ -447,6 +448,71 @@ describe("#6762 REST /api/networks/:id/org-goals CRUD, inheritance & auth", () =
     const whoamiTool = listed.tools.find((t: any) => t.name === "org_whoami");
     expect(whoamiTool).toBeDefined();
     expect(Object.keys(whoamiTool.inputSchema?.properties ?? {})).toEqual([]);
+  });
+
+  test("board reads live goals with no projects, separate project content and unambiguous ancestry", async () => {
+    const { replaceTaskGrants } = await import("./task-access.js");
+    const { createDepartment } = await import("./departments.js");
+    const catalog = "/api/requirements/projects?network_id=" + NET;
+    const post = (scope: string, goal: string | null, doc: string | null) =>
+      httpJson(ownerTok, "PUT", "/api/networks/" + NET + "/org-goals/" + scope, { goal, doc });
+    const projects = async (token: string, args = {}) => {
+      const result = await mcpRpc(token, "tools/call", { name: "projects_list", arguments: { network_id: NET, ...args } });
+      return JSON.parse(result.content[0].text);
+    };
+    expect((await post("root", "共同方向", null)).status).toBe(200);
+    expect((await post(deptEng, "提高质量", "## 验收清单")).status).toBe(200);
+    expect((await post(deptBackend, null, "## 仅有正文")).status).toBe(200);
+    expect((await post(deptApi, null, null)).status).toBe(200);
+    const created = await httpJson(ownerTok, "POST", catalog, { name: "API小组", goal: "项目独立目标", doc: "项目原文" });
+    expect(created.status).toBe(201);
+    const id = created.body.project.id;
+    const card = await httpJson(ownerTok, "POST", "/api/requirements?network_id=" + NET,
+      { name: "核对边界", project_id: id, owner: { kind: "user", id: memberId } });
+    expect(card.status).toBe(201);
+    const cardPath = "/api/requirements/" + card.body.requirement.id + "?network_id=" + NET;
+    const expected = ["root", deptEng, deptBackend];
+    for (const token of [memberTok, viewerHeadTok, unassignedNodeTok, nodeTok]) {
+      const list = await httpJson(token, "GET", catalog);
+      expect(list.status).toBe(200);
+      expect(list.cacheControl).toBe("no-store");
+      expect(list.body.org_goals.find((g: any) => g.scope_id === deptBackend)).toMatchObject({
+        path: ["研发中心", "后端组"], has_doc: true, goal: null,
+      });
+      expect(list.body.org_goals.every((g: any) => !("doc" in g))).toBe(true);
+    }
+    const nodeList = await projects(unassignedNodeTok);
+    expect(nodeList.projects.find((p: any) => p.id === id).orgGoalScopeIds).toEqual(expected);
+    const full = await projects(nodeTok, { id });
+    expect(full.org_goals.map((g: any) => g.scope_id)).toEqual(expected);
+    expect(full.project.doc).toBe("项目原文");
+    const task = JSON.parse((await mcpRpc(nodeTok, "tools/call", { name: "requirements_get",
+      arguments: { id: card.body.requirement.id } })).content[0].text).requirement;
+    expect(task.project_goal).toBe("项目独立目标");
+    expect(task.org_goals.map((g: any) => g.scope_id)).toEqual(expected);
+    expect((await projects(nodeTok, { id, goal_scope_id: deptEng })).ok).toBe(false);
+    expect((await projects(unassignedNodeTok, { goal_scope_id: deptEng })).org_goal.doc).toBe("## 验收清单");
+    expect((await projects(foreignNodeTok, { goal_scope_id: deptEng })).ok).toBe(false);
+    expect((await httpJson(foreignTok, "GET", catalog + "&goal_scope_id=" + deptEng)).status).toBe(403);
+
+    expect(replaceTaskGrants({ networkId: NET, userId: memberId, taskAccess: "scoped", projectGrants: [], actorUserId: ownerId }).ok).toBe(true);
+    const restricted = await projects(memberTok);
+    expect(restricted.projects).toEqual([]);
+    expect(restricted.org_goals[0].goal).toBe("共同方向");
+    expect((await projects(memberTok, { id })).ok).toBe(false);
+    const mine = (await httpJson(memberTok, "GET", cardPath)).body.requirement;
+    expect(mine.org_goals.map((g: any) => g.scope_id)).toEqual(["root"]);
+    expect(mine.project_goal).toBeUndefined();
+    expect((await projects(memberTok, { goal_scope_id: deptBackend })).org_goal.doc).toBe("## 仅有正文");
+    expect((await post(deptEng, "第二版", "## 新方向")).status).toBe(200);
+    expect((await projects(memberTok, { goal_scope_id: deptEng })).org_goal.doc).toBe("## 新方向");
+    expect((await projects(nodeTok, { id })).org_goals[1].goal).toBe("第二版");
+    expect((await post(deptBackend, null, null)).status).toBe(200);
+    expect((await projects(nodeTok, { id })).org_goals.map((g: any) => g.scope_id)).toEqual(["root", deptEng]);
+    // A namesake with no goal is still ambiguous. Neither branch wins.
+    expect(createDepartment(NET, ownerId, { name: "API小组", parent_id: deptSales }).ok).toBe(true);
+    expect((await projects(nodeTok, { id })).org_goals.map((g: any) => g.scope_id)).toEqual(["root"]);
+    expect((await projects(nodeTok, { id })).project.goal).toBe("项目独立目标");
   });
 
   test("PostgreSQL SQL translation compatibility for every ORG_GOALS_SQL statement", async () => {
