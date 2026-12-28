@@ -211,7 +211,11 @@ describe("#6949 PR-B — Google OAuth 2.0 (PKCE) E2E + /api/auth/exchange", () =
     enableGoogleEnv();
     process.env.COMMHUB_CLOUD_MODE = "1";
 
-    // Open redirect, non-loopback http, credentials, hash, and bad next rejections
+    // Open redirect, non-/login path, non-loopback http, credentials, hash, and bad next rejections
+    const nonLoginRedirect = await reqJson("GET", "/api/auth/google/start?redirect_uri=https://platform.anet.sh/console/hub&next=/console");
+    expect(nonLoginRedirect.status).toBe(400);
+    expect(nonLoginRedirect.json.error).toBe("redirect_uri_not_allowed");
+    expect((await reqJson("GET", "/api/auth/google/start?redirect_uri=https://platform.anet.sh/login/&next=/console")).status).toBe(400);
     expect((await reqJson("GET", "/api/auth/google/start?redirect_uri=https://evil.example/login&next=/console")).status).toBe(400);
     expect((await reqJson("GET", "/api/auth/google/start?redirect_uri=http://platform.anet.sh/login&next=/console")).status).toBe(400);
     expect((await reqJson("GET", "/api/auth/google/start?redirect_uri=https://user:pass@platform.anet.sh/login&next=/console")).status).toBe(400);
@@ -321,8 +325,15 @@ describe("#6949 PR-B — Phone SMS OTP E2E + XFF spoofing defense", () => {
     expect(noTsFlag.status).toBe(200);
     expect(noTsFlag.json.cooldown_seconds).toBe(60);
 
-    // When COMMHUB_PHONE_OTP_TURNSTILE_ENABLED=1 is also set, Turnstile is strictly enforced
+    // When COMMHUB_PHONE_OTP_TURNSTILE_ENABLED=1 is set without COMMHUB_TURNSTILE_SECRET -> fail-closed 503
+    delete process.env.COMMHUB_TURNSTILE_SECRET;
     process.env.COMMHUB_PHONE_OTP_TURNSTILE_ENABLED = "1";
+    const missingTsSecret = await reqJson("POST", "/api/auth/phone/send-code", { body: { phone: "13800131234", country_code: "+86" } });
+    expect(missingTsSecret.status).toBe(503);
+    expect(missingTsSecret.json.error).toBe("turnstile_not_configured");
+
+    // When both COMMHUB_PHONE_OTP_TURNSTILE_ENABLED=1 and COMMHUB_TURNSTILE_SECRET are set, Turnstile is strictly enforced
+    process.env.COMMHUB_TURNSTILE_SECRET = "ts_test_secret";
     expect((await reqJson("POST", "/api/auth/phone/send-code", { body: { phone: "13800131234", country_code: "+86" } })).status).toBe(400);
     expect((await reqJson("POST", "/api/auth/phone/send-code", { body: { phone: "13800131234", country_code: "+86", turnstile_token: "bad_tok" } })).status).toBe(403);
 
@@ -457,11 +468,25 @@ describe("#6949 PR-B — Phone SMS OTP E2E + XFF spoofing defense", () => {
     expect(resolveExternalAuthClientIp(spoofReq, "127.0.0.1", {})).toBe("127.0.0.1");
     // Peer not in trusted proxy list -> ignores XFF
     expect(resolveExternalAuthClientIp(spoofReq, "198.51.100.7", { COMMHUB_TRUSTED_PROXY_IPS: "10.0.0.1" })).toBe("198.51.100.7");
-    // Trusted proxy peer -> walks XFF right-to-left skipping trusted hops
+    // Trusted proxy peer (exact + IPv4 CIDR + ::ffff: mapped IPv4) -> walks XFF right-to-left skipping trusted hops
     const chainedReq = new Request("http://127.0.0.1/api/auth/phone/send-code", {
       headers: { "X-Forwarded-For": "1.1.1.1, 203.0.113.42, 10.0.0.2" },
     });
     expect(resolveExternalAuthClientIp(chainedReq, "10.0.0.1", { COMMHUB_TRUSTED_PROXY_IPS: "10.0.0.1,10.0.0.2" })).toBe("203.0.113.42");
+
+    // Docker Compose Caddy CIDR (172.16.0.0/12) + ::ffff: normalized peer & hops
+    const caddyReq = new Request("http://127.0.0.1/api/auth/phone/send-code", {
+      headers: { "X-Forwarded-For": "1.1.1.1, 203.0.113.42, 172.18.0.2" },
+    });
+    const prodTrusted = { COMMHUB_TRUSTED_PROXY_IPS: "127.0.0.1,10.0.0.0/8,172.16.0.0/12" };
+    expect(resolveExternalAuthClientIp(caddyReq, "172.18.0.4", prodTrusted)).toBe("203.0.113.42");
+    expect(resolveExternalAuthClientIp(caddyReq, "::ffff:172.18.0.4", prodTrusted)).toBe("203.0.113.42");
+    expect(resolveExternalAuthClientIp(caddyReq, "198.51.100.7", prodTrusted)).toBe("198.51.100.7");
+
+    // Malformed CIDRs NEVER fail-open to trust arbitrary peers
+    expect(resolveExternalAuthClientIp(spoofReq, "172.18.0.4", { COMMHUB_TRUSTED_PROXY_IPS: "bad/cidr" })).toBe("172.18.0.4");
+    expect(resolveExternalAuthClientIp(spoofReq, "172.18.0.4", { COMMHUB_TRUSTED_PROXY_IPS: "172.16.0.0/99" })).toBe("172.18.0.4");
+    expect(resolveExternalAuthClientIp(spoofReq, "172.18.0.4", { COMMHUB_TRUSTED_PROXY_IPS: "999.16.0.0/12,172.16.0.0/-1" })).toBe("172.18.0.4");
 
     // 2. HTTP test: rotating spoofed XFF on untrusted direct connection hits 20/h IP limit on 21st phone
     process.env.SMS_WEBHOOK_URL = "https://sms.test.local/otp";

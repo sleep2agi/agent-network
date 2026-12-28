@@ -4,7 +4,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { DbAdapter } from "./db-adapter.js";
 import { generateId, hashPassword, hashToken } from "./db.js";
-import { normalizePeerIp, trustedProxyIps } from "./auth_login_guard.js";
+import { normalizePeerIp } from "./auth_login_guard.js";
 import { isAnetClientLabel, issueUserToken, type UserTokenKind } from "./auth.js";
 import { isCloudMode, verifyCloudTurnstile } from "./cloud-onboarding.js";
 import {
@@ -73,25 +73,71 @@ function parseAllowedClientRedirectUri(raw: string, allowedOrigins: Set<string>)
     if ((u.protocol !== "https:" && !(u.protocol === "http:" && isLoopbackHost(u.hostname))) || u.username || u.password || u.hash) return null;
     const origin = u.origin.toLowerCase();
     if (!allowedOrigins.has(origin)) return null;
-    const pathname = u.pathname || "/";
-    if (!isSafeRelativeNextPath(pathname)) return null;
-    return { origin, redirectUri: `${u.origin}${pathname}` };
+    if (u.pathname !== "/login") return null;
+    return { origin, redirectUri: `${u.origin}/login` };
   } catch { return null; }
 }
 
-/** Right-to-left XFF extraction aligned with COMMHUB_TRUSTED_PROXY_IPS.
- *  Never trusts X-Forwarded-For / X-Real-IP unless direct peer is explicitly trusted. */
+function parseIpv4Uint32(raw: string): number | null {
+  const parts = normalizePeerIp(raw).split(".");
+  if (parts.length !== 4) return null;
+  let out = 0;
+  for (const p of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(p)) return null;
+    const n = Number(p);
+    if (n > 255) return null;
+    out = ((out << 8) | n) >>> 0;
+  }
+  return out;
+}
+
+function createTrustedProxyMatcher(raw: string | undefined): ((ip: string) => boolean) | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const exact = new Set<string>();
+  const cidrs: Array<{ network: number; mask: number }> = [];
+  for (const entry of trimmed.split(",")) {
+    const item = entry.trim();
+    if (!item) continue;
+    if (item.includes("/")) {
+      const slashParts = item.split("/");
+      if (slashParts.length !== 2) continue;
+      const [addrPart, bitsPart] = slashParts;
+      if (!/^(?:0|[1-9]\d?)$/.test(bitsPart!)) continue;
+      const bits = Number(bitsPart);
+      if (bits < 0 || bits > 32) continue;
+      const ipNum = parseIpv4Uint32(addrPart!);
+      if (ipNum === null) continue;
+      const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+      cidrs.push({ network: (ipNum & mask) >>> 0, mask });
+    } else {
+      const norm = normalizePeerIp(item).toLowerCase();
+      if (norm) exact.add(norm);
+    }
+  }
+  if (exact.size === 0 && cidrs.length === 0) return null;
+  return (rawIp: string): boolean => {
+    const norm = normalizePeerIp(rawIp).toLowerCase();
+    if (!norm) return false;
+    if (exact.has(norm)) return true;
+    const ipNum = parseIpv4Uint32(norm);
+    return ipNum !== null && cidrs.some((c) => ((ipNum & c.mask) >>> 0) === c.network);
+  };
+}
+
+/** Right-to-left XFF extraction aligned with COMMHUB_TRUSTED_PROXY_IPS (exact IP + IPv4 CIDR).
+ *  Never trusts X-Forwarded-For / X-Real-IP unless direct peer matches a valid trusted entry. */
 export function resolveExternalAuthClientIp(
   req: Request, peer: string | null | undefined, env: Record<string, string | undefined> = process.env,
 ): string {
   const direct = normalizePeerIp(peer);
-  const trusted = trustedProxyIps(env);
-  if (!trusted || !direct || !trusted.has(direct)) return direct || "unknown";
+  const isTrusted = createTrustedProxyMatcher(env.COMMHUB_TRUSTED_PROXY_IPS);
+  if (!isTrusted || !direct || !isTrusted(direct)) return direct || "unknown";
   const fwd = req.headers.get("x-forwarded-for");
   if (fwd) {
     const hops = fwd.split(",").map((s) => normalizePeerIp(s)).filter(Boolean);
     for (let i = hops.length - 1; i >= 0; i--) {
-      if (!trusted.has(hops[i]!)) return hops[i]!;
+      if (!isTrusted(hops[i]!)) return hops[i]!;
     }
     if (hops.length > 0) return hops[0]!;
   }
@@ -354,7 +400,8 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
       const parsed = await readSmallJsonBody(req);
       if (!parsed.ok) return jsonNoStore({ ok: false, error: parsed.error }, parsed.status);
       const clientIp = resolveExternalAuthClientIp(req, peerIp, env);
-      if (env.COMMHUB_PHONE_OTP_TURNSTILE_ENABLED?.trim() === "1" && env.COMMHUB_TURNSTILE_SECRET?.trim()) {
+      if (env.COMMHUB_PHONE_OTP_TURNSTILE_ENABLED?.trim() === "1") {
+        if (!env.COMMHUB_TURNSTILE_SECRET?.trim()) return jsonNoStore({ ok: false, error: "turnstile_not_configured" }, 503);
         const turnstile = await verifyCloudTurnstile({ body: parsed.data, remoteIp: clientIp, env: { ...env, COMMHUB_CLOUD_MODE: "1" } });
         if (!turnstile.ok) return jsonNoStore({ ok: false, error: turnstile.error }, turnstile.status);
       }
