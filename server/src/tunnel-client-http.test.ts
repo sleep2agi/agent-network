@@ -3,16 +3,8 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { startRelayServer, type RelayServerHandle } from "../../relay/src/relay-server.js";
 import { SQLiteAdapter, sqliteToPostgres } from "./db-adapter.js";
-import {
-  TUNNEL_PROTOCOL_VERSION,
-  TunnelFrameType,
-  createTunnelFrameDecoder,
-  decodeJsonPayload,
-  encodeJsonFrame,
-  encodeTunnelFrame,
-  type TunnelFrame,
-} from "./tunnel-protocol.js";
 import { parseTunnelQrUri } from "./tunnel-slug.js";
 import { createTunnelPairStore } from "./tunnel-pair.js";
 import {
@@ -20,23 +12,27 @@ import {
   TUNNEL_STATE_SQL,
   computeTunnelBackoffMs,
   createTunnelClientManager,
+  isLoopbackTunnelControlRequest,
+  signLocalTunnelToken,
 } from "./tunnel-client.js";
 
 const root = mkdtempSync(join(tmpdir(), "tunnel-client-"));
 process.env.COMMHUB_DB = join(root, "test.db");
 process.env.COMMHUB_UPLOADS_DIR = join(root, "uploads");
+delete process.env.COMMHUB_TUNNEL_SECRET;
+delete process.env.COMMHUB_TUNNEL_TOKEN;
+delete process.env.COMMHUB_TUNNEL_RELAY_URL;
+
+const RELAY_SECRET = "e2e-real-relay-hmac-signing-secret-6936";
 
 let hub: ReturnType<typeof Bun.serve>;
-let mockRelay: ReturnType<typeof Bun.serve>;
+let realRelay: RelayServerHandle;
 let hubBase = "";
-let relayUrl = "";
+let realRelayWsUrl = "";
 let ownerToken = "";
+let ownerNetId = "";
 let memberToken = "";
 let nodeToken = "";
-
-const receivedHellos: Array<{ tunnel_id: string; conn_epoch: number; requested_slug?: string }> = [];
-let relayActiveWs: any = null;
-const streamResponses = new Map<number, { head?: any; chunks: Uint8Array[]; ended: boolean; resolve?: () => void }>();
 
 async function reqJson(token: string, method: string, path: string, body?: object, extraHeaders?: Record<string, string>) {
   const res = await fetch(hubBase + path, {
@@ -51,81 +47,36 @@ async function reqJson(token: string, method: string, path: string, body?: objec
   return { status: res.status, headers: res.headers, data: (await res.json()) as any };
 }
 
-async function sendViaRelay(streamId: number, method: string, path: string, headers: Record<string, string> = {}) {
-  const bucket = { chunks: [] as Uint8Array[], ended: false, head: undefined as any, resolve: undefined as (() => void) | undefined };
-  const done = new Promise<void>((r) => { bucket.resolve = r; });
-  streamResponses.set(streamId, bucket);
-  relayActiveWs.send(encodeJsonFrame(streamId, TunnelFrameType.OPEN_REQ, { method, path, headers }));
-  relayActiveWs.send(encodeTunnelFrame({ streamId, type: TunnelFrameType.REQ_END, payload: new Uint8Array(0) }));
-  await Promise.race([done, new Promise((_, rej) => setTimeout(() => rej(new Error("relay response timeout")), 3000))]);
-  streamResponses.delete(streamId);
-  return { head: bucket.head, bodyText: Buffer.concat(bucket.chunks).toString("utf8") };
-}
-
-async function waitForOnline(timeoutMs = 3000) {
+async function waitForStatus(pred: (st: any) => boolean, timeoutMs = 3000) {
   const deadline = Date.now() + timeoutMs;
+  let last: any = null;
   while (Date.now() < deadline) {
-    const st = await reqJson(ownerToken, "GET", "/api/local/tunnel/status");
-    if (st.data.state === "online") return st.data;
+    last = (await reqJson(ownerToken, "GET", "/api/local/tunnel/status")).data;
+    if (pred(last)) return last;
     await Bun.sleep(25);
   }
-  throw new Error("tunnel did not reach online state");
+  throw new Error(`tunnel did not reach expected state; last=${JSON.stringify(last)}`);
 }
 
 beforeAll(async () => {
-  const decoderByWs = new WeakMap<object, ReturnType<typeof createTunnelFrameDecoder>>();
-  mockRelay = Bun.serve({
+  realRelay = startRelayServer({
     port: 0,
     hostname: "127.0.0.1",
-    fetch(req, server) {
-      if (new URL(req.url).pathname === "/_tunnel/connect" && server.upgrade(req, { data: {} })) return;
-      return new Response("not found", { status: 404 });
-    },
-    websocket: {
-      open(ws) {
-        relayActiveWs = ws;
-        decoderByWs.set(ws, createTunnelFrameDecoder());
-      },
-      message(ws, msg) {
-        const raw = typeof msg === "string" ? new TextEncoder().encode(msg) : new Uint8Array(msg as Uint8Array);
-        const res = decoderByWs.get(ws)!.push(raw);
-        if (!res.ok) return;
-        for (const frame of res.frames as TunnelFrame[]) {
-          if (frame.type === TunnelFrameType.HELLO) {
-            const hello = decodeJsonPayload<any>(frame.payload);
-            receivedHellos.push(hello);
-            ws.send(encodeJsonFrame(0, TunnelFrameType.HELLO_ACK, {
-              v: TUNNEL_PROTOCOL_VERSION, ok: true, slug: hello.requested_slug, slug_kind: "ephemeral", tier: "free",
-            }));
-          } else if (frame.type === TunnelFrameType.PING) {
-            ws.send(encodeTunnelFrame({ streamId: 0, type: TunnelFrameType.PONG, payload: frame.payload }));
-          } else if (frame.type === TunnelFrameType.RES_HEAD) {
-            const b = streamResponses.get(frame.streamId);
-            if (b) b.head = decodeJsonPayload(frame.payload);
-          } else if (frame.type === TunnelFrameType.RES_BODY) {
-            streamResponses.get(frame.streamId)?.chunks.push(frame.payload);
-          } else if (frame.type === TunnelFrameType.RES_END || frame.type === TunnelFrameType.RESET) {
-            const b = streamResponses.get(frame.streamId);
-            if (b) { b.ended = true; b.resolve?.(); }
-          }
-        }
-      },
-    },
+    signingSecret: RELAY_SECRET,
   });
-  relayUrl = `ws://127.0.0.1:${mockRelay.port}/_tunnel/connect`;
+  realRelayWsUrl = `ws://127.0.0.1:${realRelay.port}/_tunnel/connect`;
 
   const { register, createNetworkTokenForNode, addNetworkMember } = await import("./auth.js");
   register("tun_bootstrap", "TunBoot-Admin-1!");
   const owner = register("tun_owner", "TunOwner-Pass-1!");
   ownerToken = owner.token!;
-  const netId = owner.network_id!;
+  ownerNetId = owner.network_id!;
   const member = register("tun_member", "TunMember-Pass-1!");
   memberToken = member.token!;
-  // Remove member's auto-owned network so member is strictly non-owner on this Hub
   const { db } = await import("./db.js");
   db.run("DELETE FROM network_members WHERE user_id = ?1", [member.user!.user_id]);
-  addNetworkMember(netId, member.user!.user_id, "member", owner.user!.user_id);
-  nodeToken = createNetworkTokenForNode(owner.user!.user_id, netId, "tun-agent", "n_tun_agent").token!;
+  addNetworkMember(ownerNetId, member.user!.user_id, "member", owner.user!.user_id);
+  nodeToken = createNetworkTokenForNode(owner.user!.user_id, ownerNetId, "tun-agent", "n_tun_agent").token!;
 
   const { bootServer } = await import("./server.js");
   hub = bootServer({ port: 0, hostname: "127.0.0.1" });
@@ -133,14 +84,16 @@ beforeAll(async () => {
 }, 30000);
 
 afterAll(async () => {
+  delete process.env.COMMHUB_TUNNEL_SECRET;
+  delete process.env.COMMHUB_TUNNEL_TOKEN;
   await reqJson(ownerToken, "POST", "/api/local/tunnel/disable").catch(() => {});
   hub?.stop(true);
-  mockRelay?.stop(true);
+  realRelay?.stop();
   rmSync(root, { recursive: true, force: true });
 });
 
 describe("tunnel-pair & tunnel-client unit primitives + PG compat", () => {
-  test("pair store enforces 120s/300s TTL, 410 expiry, 409 single-use, and 5-failure lockout", () => {
+  test("pair store enforces TTL, 410 expiry, per-IP 429 lockout without cross-IP DoS, and control-char cleaning on client_label/UA", () => {
     const store = createTunnelPairStore();
     const t0 = 1_700_000_000_000;
     const issued = store.issue({
@@ -148,7 +101,7 @@ describe("tunnel-pair & tunnel-client unit primitives + PG compat", () => {
     });
     expect(issued.ok).toBe(true);
     if (!issued.ok) return;
-    expect(issued.ttl_seconds).toBe(300); // clamped at MAX_PAIR_TTL_SECONDS
+    expect(issued.ttl_seconds).toBe(300);
 
     // Expired -> 410 pair_expired
     const expired = store.redeem({
@@ -156,18 +109,68 @@ describe("tunnel-pair & tunnel-client unit primitives + PG compat", () => {
       issueToken: () => ({ token: "utok_unused", token_id: "tok_1" }), now: t0 + 300_000,
     });
     expect(expired).toEqual({ ok: false, status: 410, body: { ok: false, error: "pair_expired" } });
+
+    // Per-IP brute-force 5 failures locks attacker IP (429) WITHOUT revoking legitimate owner's active code
+    const issued2 = store.issue({
+      userId: "u1", username: "alice", displayName: "Alice", networkId: "net_1", slug: "k7m2p9q4", ttlSeconds: 120, now: t0,
+    });
+    expect(issued2.ok).toBe(true);
+    if (!issued2.ok) return;
+    for (let i = 0; i < 4; i++) {
+      expect(store.redeem({
+        pairCode: "pair_bad000000000000000000000000000000", tunnelEnabled: true, currentSlug: "k7m2p9q4",
+        clientIp: "203.0.113.66", issueToken: () => ({ token: "utok_no", token_id: "t0" }), now: t0 + i * 100,
+      }).status).toBe(403);
+    }
+    const locked = store.redeem({
+      pairCode: "pair_bad000000000000000000000000000000", tunnelEnabled: true, currentSlug: "k7m2p9q4",
+      clientIp: "203.0.113.66", issueToken: () => ({ token: "utok_no", token_id: "t0" }), now: t0 + 500,
+    });
+    expect(locked.status).toBe(429);
+    expect(locked.body).toMatchObject({ ok: false, error: "rate_limited" });
+
+    // Legitimate device on another IP still redeems cleanly + clientLabel & userAgent control chars cleaned
+    let capturedOpts: { clientLabel: string | null; userAgent: string | null } | undefined;
+    const okRedeem = store.redeem({
+      pairCode: issued2.pair_code, tunnelEnabled: true, currentSlug: "k7m2p9q4", clientIp: "198.51.100.77",
+      clientLabel: "My\r\nPhone\x00Label", userAgent: "ANetApp/1.0\r\nInjected\x1b[31m",
+      issueToken: (_u, _n, opts) => { capturedOpts = { clientLabel: opts.clientLabel, userAgent: opts.userAgent }; return { token: "utok_ok", token_id: "tok_2" }; },
+      now: t0 + 600,
+    });
+    expect(okRedeem.status).toBe(200);
+    expect(capturedOpts as unknown).toEqual({ clientLabel: "My  Phone Label", userAgent: "ANetApp/1.0  Injected [31m" });
   });
 
-  test("sleep/wake clock-jump detection triggers sleeping -> reconnecting with monotonic conn_epoch and PG SQL compat", () => {
+  test("sleep/wake clock-jump detection, fail-closed missing credentials, loopback proxy header guards, and PG SQL compat", () => {
+    // Loopback guard rejects forwarded / x-real-ip / x-forwarded-proto as well
+    for (const [k, v] of [
+      ["x-anet-tunnel", "1"],
+      ["x-forwarded-for", "203.0.113.1"],
+      ["x-forwarded-host", "abc.h.anet.sh"],
+      ["x-forwarded-proto", "https"],
+      ["x-real-ip", "203.0.113.1"],
+      ["forwarded", "for=203.0.113.1"],
+    ]) {
+      expect(isLoopbackTunnelControlRequest(new Request("http://127.0.0.1/api/local/tunnel/status", { headers: { [k]: v } }), "127.0.0.1")).toBe(false);
+    }
+    expect(isLoopbackTunnelControlRequest(new Request("http://127.0.0.1/api/local/tunnel/status"), "127.0.0.1")).toBe(true);
+
     const adapter = new SQLiteAdapter(new Database(":memory:"));
     let fakeNow = 1_700_000_000_000;
-    const openedSockets: any[] = [];
+    const capturedAuthHeaders: Array<string | undefined> = [];
+    const mgrNoCreds = createTunnelClientManager({ db: adapter, getLocalPort: () => 9200, now: () => fakeNow });
+    const noCredRes = mgrNoCreds.enable({ relay_url: "ws://127.0.0.1:9999/_tunnel/connect" });
+    expect(noCredRes).toEqual({ ok: false, error: "missing_relay_credentials" });
+    expect(mgrNoCreds.getStatus().enabled).toBe(false);
+
     const mgr = createTunnelClientManager({
       db: adapter,
       getLocalPort: () => 9200,
+      signingSecret: RELAY_SECRET,
       now: () => fakeNow,
       backoffBaseMs: 5,
-      webSocketFactory: () => {
+      webSocketFactory: (_url, headers) => {
+        capturedAuthHeaders.push(headers?.Authorization);
         const listeners = new Map<string, Array<(e?: any) => void>>();
         const sock: any = {
           readyState: 1,
@@ -178,16 +181,17 @@ describe("tunnel-pair & tunnel-client unit primitives + PG compat", () => {
           send: () => {},
           close: () => { sock.readyState = 3; for (const fn of listeners.get("close") ?? []) fn(); },
         };
-        openedSockets.push(sock);
         return sock;
       },
     });
     expect(computeTunnelBackoffMs(0)).toBe(500);
     expect(computeTunnelBackoffMs(5)).toBe(15_000);
+    expect(mgr.enable({ relay_url: "ws://127.0.0.1:9999/_tunnel/connect?token=bad" })).toEqual({ ok: false, error: "query_token_forbidden" });
 
     const en = mgr.enable({ relay_url: "ws://127.0.0.1:9999/_tunnel/connect" });
     expect(en.ok).toBe(true);
     expect(mgr.getConnEpoch()).toBe(1);
+    expect(capturedAuthHeaders[0]).toMatch(/^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
 
     // Simulate laptop sleep jump (+30s)
     fakeNow += 30_000;
@@ -208,36 +212,68 @@ describe("tunnel-pair & tunnel-client unit primitives + PG compat", () => {
   });
 });
 
-describe("Track 1 PR2 HTTP integration: loopback guards, tunnel relay forwarding, dynamic CORS, and QR pairing", () => {
-  test("default OFF zero-regression & strict loopback/owner guards on /api/local/tunnel/*", async () => {
+describe("Track 1 PR2 real startRelayServer E2E integration: auth, HTTP/SSE forwarding, QR pair redeem, and 403 guards", () => {
+  test("default OFF zero-regression, missing-credential guard, query-token rejection, and strict loopback/owner guards", async () => {
     const st = await reqJson(ownerToken, "GET", "/api/local/tunnel/status");
     expect(st.status).toBe(200);
     expect(st.headers.get("cache-control")).toBe("private, no-store");
     expect(st.data).toMatchObject({ ok: true, supported: true, enabled: false, state: "off", public_url: null, slug: null });
 
-    // Default OFF rejects pair-code (409) and redeem (403)
     expect((await reqJson(ownerToken, "POST", "/api/local/tunnel/pair-code")).status).toBe(409);
     expect((await reqJson("", "POST", "/api/auth/pair/redeem", { pair_code: "pair_0123456789abcdef0123456789abcdef" })).status).toBe(403);
 
-    // Auth & loopback rejections
+    // Fail-closed when no COMMHUB_TUNNEL_SECRET / COMMHUB_TUNNEL_TOKEN / relay_token is provided
+    const noCreds = await reqJson(ownerToken, "POST", "/api/local/tunnel/enable", { relay_url: realRelayWsUrl });
+    expect(noCreds.status).toBe(400);
+    expect(noCreds.data).toEqual({ ok: false, error: "missing_relay_credentials" });
+
+    // Query token in relay_url is rejected
+    const qTokUrl = await reqJson(ownerToken, "POST", "/api/local/tunnel/enable", { relay_url: `${realRelayWsUrl}?token=abc`, relay_token: "a.b" });
+    expect(qTokUrl.status).toBe(400);
+    expect(qTokUrl.data).toEqual({ ok: false, error: "query_token_forbidden" });
+
+    // Auth & loopback proxy-header rejections
     expect((await reqJson("", "GET", "/api/local/tunnel/status")).status).toBe(401);
     expect((await fetch(`${hubBase}/api/local/tunnel/status?token=${ownerToken}`)).status).toBe(401);
     expect((await reqJson(nodeToken, "GET", "/api/local/tunnel/status")).status).toBe(403);
     expect((await reqJson(memberToken, "GET", "/api/local/tunnel/status")).status).toBe(403);
-    expect((await reqJson(ownerToken, "GET", "/api/local/tunnel/status", undefined, { "X-ANet-Tunnel": "1" })).status).toBe(403);
-    expect((await reqJson(ownerToken, "GET", "/api/local/tunnel/status", undefined, { "X-Forwarded-For": "203.0.113.5" })).status).toBe(403);
-    expect((await reqJson(ownerToken, "GET", "/api/local/tunnel/status", undefined, { "X-Forwarded-Host": "abc.h.anet.sh" })).status).toBe(403);
+    const proxyHeaders: Array<Record<string, string>> = [
+      { "X-ANet-Tunnel": "1" },
+      { "X-Forwarded-For": "203.0.113.5" },
+      { "X-Forwarded-Host": "abc.h.anet.sh" },
+      { "X-Forwarded-Proto": "https" },
+      { "X-Real-IP": "203.0.113.5" },
+      { Forwarded: "for=203.0.113.5" },
+    ];
+    for (const hdr of proxyHeaders) {
+      expect((await reqJson(ownerToken, "GET", "/api/local/tunnel/status", undefined, hdr)).status).toBe(403);
+    }
   });
 
-  test("enables tunnel, forwards HTTP over binary mux, blocks /api/local/tunnel/* inside tunnel, enables dynamic CORS, and completes 120s QR pairing", async () => {
-    const en = await reqJson(ownerToken, "POST", "/api/local/tunnel/enable", { relay_url: relayUrl });
+  test("real startRelayServer rejects invalid token with HELLO_ACK { ok: false, error: 'unauthorized' } and surfaces exact error_code", async () => {
+    const badToken = signLocalTunnelToken({ tunnel_id: "tun_wrong_id" }, "wrong-secret");
+    const en = await reqJson(ownerToken, "POST", "/api/local/tunnel/enable", { relay_url: realRelayWsUrl, relay_token: badToken });
     expect(en.status).toBe(200);
-    const online = await waitForOnline();
+
+    const errStatus = await waitForStatus((s) => s.state === "error");
+    expect(errStatus.error_code).toBe("unauthorized");
+    expect(errStatus.error_message).toBe("unauthorized");
+    expect(realRelay.stats().active_tunnels).toBe(0);
+
+    await reqJson(ownerToken, "POST", "/api/local/tunnel/disable");
+  });
+
+  test("full E2E via real startRelayServer: signed auth -> HTTP & SSE forwarding -> pair redeem -> utok_ -> 403 /api/local/tunnel/* -> rotate -> per-IP 429", async () => {
+    process.env.COMMHUB_TUNNEL_SECRET = RELAY_SECRET;
+    const en = await reqJson(ownerToken, "POST", "/api/local/tunnel/enable", { relay_url: realRelayWsUrl, relay_token: "" });
+    expect(en.status).toBe(200);
+
+    const online = await waitForStatus((s) => s.state === "online");
     expect(online.enabled).toBe(true);
-    expect(online.state).toBe("online");
     expect(online.public_url).toBe(`https://${online.slug}.h.anet.sh`);
     expect(online.short_url).toBe(`https://anet.sh/h/${online.slug}`);
-    expect(receivedHellos.length).toBeGreaterThanOrEqual(1);
+    expect(realRelay.stats().active_tunnels).toBe(1);
+    const tunnelHost = `${online.slug}.h.anet.sh`;
 
     // Dynamic CORS allows ONLY active tunnel origin
     const goodCors = await reqJson("", "GET", "/api/hub/capabilities", undefined, { Origin: online.public_url });
@@ -245,76 +281,111 @@ describe("Track 1 PR2 HTTP integration: loopback guards, tunnel relay forwarding
     const badCors = await reqJson("", "GET", "/api/hub/capabilities", undefined, { Origin: "https://other999.h.anet.sh" });
     expect(badCors.headers.get("access-control-allow-origin") || "").toBe("");
 
-    // Multiplexed HTTP forward via mock relay succeeds for public API
-    const fwdOk = await sendViaRelay(1, "GET", "/api/hub/capabilities");
-    expect(fwdOk.head.status).toBe(200);
-    expect(JSON.parse(fwdOk.bodyText).ok).toBe(true);
+    // 1. Real relay HTTP forwarding -> local Hub /api/hub/capabilities
+    const fwdCaps = await fetch(`${realRelay.url}/api/hub/capabilities`, { headers: { Host: tunnelHost } });
+    expect(fwdCaps.status).toBe(200);
+    expect((await fwdCaps.json() as any).ok).toBe(true);
 
-    // Multiplexed request to /api/local/tunnel/status inside tunnel is HARD-BLOCKED (403)
-    const fwdBlocked = await sendViaRelay(2, "GET", "/api/local/tunnel/status", { Authorization: `Bearer ${ownerToken}` });
-    expect(fwdBlocked.head.status).toBe(403);
-    expect(JSON.parse(fwdBlocked.bodyText).error).toBe("local_control_route_blocked");
+    // 2. Real relay hard-blocks /api/local/tunnel/* (403)
+    const fwdBlocked = await fetch(`${realRelay.url}/api/local/tunnel/status`, {
+      headers: { Host: tunnelHost, Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(fwdBlocked.status).toBe(403);
+    expect(await fwdBlocked.json()).toEqual({ ok: false, error: "local_control_route_blocked" });
 
-    // Mint 120s QR pairing code -> verify v1 fragment qr_uri -> redeem -> utok_ works -> replay 409
+    // 3. Mint 120s QR code locally -> redeem THROUGH REAL RELAY -> utok_ authenticates through real relay
     const pc = await reqJson(ownerToken, "POST", "/api/local/tunnel/pair-code", { ttl_seconds: 120 });
     expect(pc.status).toBe(200);
-    expect(pc.data.ttl_seconds).toBe(120);
     const parsedQr = parseTunnelQrUri(pc.data.qr_uri);
     expect(parsedQr.ok).toBe(true);
     if (parsedQr.ok) expect(parsedQr.pairCode).toBe(pc.data.pair_code);
 
-    const redeemed = await reqJson("", "POST", "/api/auth/pair/redeem", {
-      pair_code: pc.data.pair_code, client_label: "iPhone 16 Pro", client_kind: "ios",
+    const redeemRes = await fetch(`${realRelay.url}/api/auth/pair/redeem`, {
+      method: "POST",
+      headers: { Host: tunnelHost, "Content-Type": "application/json" },
+      body: JSON.stringify({ pair_code: pc.data.pair_code, client_label: "iPhone 16 Pro", client_kind: "ios" }),
     });
-    expect(redeemed.status).toBe(200);
-    expect(redeemed.data.ok).toBe(true);
-    expect(String(redeemed.data.token)).toMatch(/^utok_/);
-    expect(redeemed.data.user.username).toBe("tun_owner");
-    expect(redeemed.data.hub_url).toBe(online.public_url);
+    expect(redeemRes.status).toBe(200);
+    const redeemed = (await redeemRes.json()) as any;
+    expect(redeemed.ok).toBe(true);
+    expect(String(redeemed.token)).toMatch(/^utok_/);
+    expect(redeemed.user.username).toBe("tun_owner");
+    expect(redeemed.hub_url).toBe(online.public_url);
 
-    // Issued utok_ authenticates against /api/auth/me
-    const me = await reqJson(redeemed.data.token, "GET", "/api/auth/me");
-    expect(me.status).toBe(200);
-    expect(me.data.user.username).toBe("tun_owner");
+    // Verify redeemed utok_ works through real relay on /api/auth/me
+    const meRes = await fetch(`${realRelay.url}/api/auth/me`, {
+      headers: { Host: tunnelHost, Authorization: `Bearer ${redeemed.token}` },
+    });
+    expect(meRes.status).toBe(200);
+    expect((await meRes.json() as any).user.username).toBe("tun_owner");
 
-    // Re-redeem same code -> 409 pair_used
-    const used = await reqJson("", "POST", "/api/auth/pair/redeem", { pair_code: pc.data.pair_code });
-    expect(used.status).toBe(409);
-    expect(used.data.error).toBe("pair_used");
+    // 4. Real relay SSE forwarding -> /events/users/me returns live SSE stream with X-Accel-Buffering: no
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${realRelay.url}/events/users/me?network_id=${encodeURIComponent(ownerNetId)}`, {
+      headers: { Host: tunnelHost, Authorization: `Bearer ${redeemed.token}`, Accept: "text/event-stream" },
+      signal: sseAbort.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+    expect(sseRes.headers.get("x-accel-buffering")).toBe("no");
+    const sseReader = sseRes.body!.getReader();
+    const firstSse = await sseReader.read();
+    expect(firstSse.done).toBe(false);
+    expect(new TextDecoder().decode(firstSse.value).length).toBeGreaterThan(0);
+    sseAbort.abort();
+    await sseReader.cancel().catch(() => {});
 
-    // Rotate slug invalidates active pair codes & increments conn_epoch
+    // Replay same pair code -> 409 pair_used
+    const usedRes = await fetch(`${realRelay.url}/api/auth/pair/redeem`, {
+      method: "POST",
+      headers: { Host: tunnelHost, "Content-Type": "application/json" },
+      body: JSON.stringify({ pair_code: pc.data.pair_code }),
+    });
+    expect(usedRes.status).toBe(409);
+    expect((await usedRes.json() as any).error).toBe("pair_used");
+
+    // 5. Rotate slug -> reconnects to real relay cleanly (zero zombies) & revokes active pair codes
     const pc2 = await reqJson(ownerToken, "POST", "/api/local/tunnel/pair-code");
     expect(pc2.status).toBe(200);
     const rotated = await reqJson(ownerToken, "POST", "/api/local/tunnel/rotate-slug");
     expect(rotated.status).toBe(200);
     expect(rotated.data.slug).not.toBe(online.slug);
-    await waitForOnline();
-    expect(receivedHellos[receivedHellos.length - 1]!.conn_epoch).toBeGreaterThan(receivedHellos[0]!.conn_epoch);
-    const revokedRes = await reqJson("", "POST", "/api/auth/pair/redeem", { pair_code: pc2.data.pair_code });
-    expect(revokedRes.status).toBe(403);
-    expect(revokedRes.data.error).toBe("pair_disabled");
+    const online2 = await waitForStatus((s) => s.state === "online" && s.slug === rotated.data.slug);
+    expect(realRelay.stats().active_tunnels).toBe(1);
 
-    // Brute-force 5 failures -> 429 rate_limited with retry_after_ms & active code revoked
+    const revokedRes = await fetch(`${realRelay.url}/api/auth/pair/redeem`, {
+      method: "POST",
+      headers: { Host: `${online2.slug}.h.anet.sh`, "Content-Type": "application/json" },
+      body: JSON.stringify({ pair_code: pc2.data.pair_code }),
+    });
+    expect(revokedRes.status).toBe(403);
+    expect((await revokedRes.json() as any).error).toBe("pair_disabled");
+
+    // 6. Per-IP brute-force lockout (5 bad guesses -> 429) does NOT DoS legitimate owner on another IP
     const pc3 = await reqJson(ownerToken, "POST", "/api/local/tunnel/pair-code");
     expect(pc3.status).toBe(200);
     for (let i = 0; i < 4; i++) {
-      const bad = await reqJson("", "POST", "/api/auth/pair/redeem", { pair_code: "pair_wrong0000000000000000000000000000" }, { "X-Forwarded-For": "198.51.100.88" });
-      expect(bad.status).toBe(403);
+      expect((await reqJson("", "POST", "/api/auth/pair/redeem", { pair_code: "pair_wrong0000000000000000000000000000" }, { "X-Forwarded-For": "198.51.100.88" })).status).toBe(403);
     }
     const fifth = await reqJson("", "POST", "/api/auth/pair/redeem", { pair_code: "pair_wrong0000000000000000000000000000" }, { "X-Forwarded-For": "198.51.100.88" });
     expect(fifth.status).toBe(429);
     expect(fifth.data.error).toBe("rate_limited");
     expect(fifth.data.retry_after_ms).toBeGreaterThan(0);
 
-    // Active pc3 was also circuit-broken on 5th failure even from a different IP
-    const afterLock = await reqJson("", "POST", "/api/auth/pair/redeem", { pair_code: pc3.data.pair_code }, { "X-Forwarded-For": "198.51.100.99" });
-    expect(afterLock.status).toBe(403);
+    // Different IP can STILL redeem pc3 cleanly (no cross-user DoS!)
+    const legitAfterAttacker = await reqJson("", "POST", "/api/auth/pair/redeem", { pair_code: pc3.data.pair_code }, { "X-Forwarded-For": "198.51.100.99" });
+    expect(legitAfterAttacker.status).toBe(200);
+    expect(legitAfterAttacker.data.ok).toBe(true);
 
-    // Disable cleans up and revokes dynamic CORS
+    // 7. Disable disconnects from real relay -> relay returns 503 tunnel_offline & dynamic CORS revoked
     const dis = await reqJson(ownerToken, "POST", "/api/local/tunnel/disable");
     expect(dis.status).toBe(200);
     expect(dis.data).toMatchObject({ enabled: false, state: "off", public_url: null });
-    const afterOffCors = await reqJson("", "GET", "/api/hub/capabilities", undefined, { Origin: online.public_url });
+    await Bun.sleep(40);
+    expect(realRelay.stats().active_tunnels).toBe(0);
+    const offlineRes = await fetch(`${realRelay.url}/api/hub/capabilities`, { headers: { Host: `${online2.slug}.h.anet.sh` } });
+    expect(offlineRes.status).toBe(503);
+    const afterOffCors = await reqJson("", "GET", "/api/hub/capabilities", undefined, { Origin: online2.public_url });
     expect(afterOffCors.headers.get("access-control-allow-origin") || "").toBe("");
   });
 });

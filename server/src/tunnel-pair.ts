@@ -18,34 +18,35 @@ export type RedeemPairCodeResult =
   | { ok: false; status: 403 | 409 | 410 | 429; body: { ok: false; error: "pair_disabled" | "pair_used" | "pair_expired" | "rate_limited"; retry_after_ms?: number } };
 
 const sha256Hex = (raw: string) => createHash("sha256").update(raw).digest("hex");
-const cleanLabel = (raw: unknown) => typeof raw === "string" ? (raw.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 64) || null) : null;
+const cleanClientField = (raw: unknown, maxLen: number) =>
+  typeof raw === "string" ? (raw.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, maxLen) || null) : null;
 
 export function createTunnelPairStore() {
   const records = new Map<string, PairRecord>();
   const ipLocks = new Map<string, { failures: number; lockedUntil: number; windowStart: number }>();
-  let activeFailures = 0;
 
   function prune(now: number): void {
     for (const rec of records.values()) if (rec.state === "active" && rec.expiresAt <= now) rec.state = "expired";
     while (records.size > 256) { const k = records.keys().next().value; if (!k) break; records.delete(k); }
-    if (ipLocks.size > 4096) for (const [k, v] of ipLocks) if (now - v.windowStart > PAIR_LOCKOUT_MS && v.lockedUntil <= now) ipLocks.delete(k);
+    if (ipLocks.size > 4096) {
+      for (const [k, v] of ipLocks) if (now - v.windowStart > PAIR_LOCKOUT_MS && v.lockedUntil <= now) ipLocks.delete(k);
+      while (ipLocks.size > 4096) { const k = ipLocks.keys().next().value; if (!k) break; ipLocks.delete(k); }
+    }
   }
 
   function revokeAll(): void {
     for (const rec of records.values()) if (rec.state === "active") rec.state = "revoked";
-    activeFailures = 0;
   }
 
   function recordFailure(ipKey: string, now: number): RedeemPairCodeResult {
-    activeFailures += 1;
     let bucket = ipLocks.get(ipKey);
     if (!bucket || now - bucket.windowStart > PAIR_LOCKOUT_MS) {
       bucket = { failures: 0, lockedUntil: 0, windowStart: now };
       ipLocks.set(ipKey, bucket);
     }
     bucket.failures += 1;
-    if (activeFailures >= MAX_PAIR_REDEEM_FAILURES || bucket.failures >= MAX_PAIR_REDEEM_FAILURES) {
-      revokeAll();
+    // Per-IP lockout prevents external brute-force DoS from wiping legitimate owner's active pair codes.
+    if (bucket.failures >= MAX_PAIR_REDEEM_FAILURES) {
       bucket.lockedUntil = now + PAIR_LOCKOUT_MS;
       return { ok: false, status: 429, body: { ok: false, error: "rate_limited", retry_after_ms: PAIR_LOCKOUT_MS } };
     }
@@ -65,7 +66,6 @@ export function createTunnelPairStore() {
       userId: input.userId, username: input.username, displayName: input.displayName,
       networkId: input.networkId, slug: input.slug, publicUrl: qr.public_url, expiresAt, state: "active",
     });
-    activeFailures = 0;
     return { ok: true as const, pair_code: pairCode, expires_at: new Date(expiresAt).toISOString(), ttl_seconds: ttlSeconds, public_url: qr.public_url, short_url: qr.short_url, slug: input.slug, qr_uri: qr.qr_uri };
   }
 
@@ -88,11 +88,10 @@ export function createTunnelPairStore() {
     if (rec.state === "expired" || rec.expiresAt <= now) { rec.state = "expired"; return { ok: false, status: 410, body: { ok: false, error: "pair_expired" } }; }
 
     rec.state = "used";
-    activeFailures = 0;
     ipLocks.delete(ipKey);
     const kind = typeof input.clientKind === "string" && CLIENT_KINDS.has(input.clientKind) ? input.clientKind : "mobile";
-    const label = cleanLabel(input.clientLabel) ?? `qr-pair-${kind}`;
-    const ua = typeof input.userAgent === "string" ? input.userAgent.slice(0, 256) : null;
+    const label = cleanClientField(input.clientLabel, 64) ?? `qr-pair-${kind}`;
+    const ua = cleanClientField(input.userAgent, 256);
     const issued = input.issueToken(rec.userId, `pair:${kind}`, { kind: "login", clientLabel: label, userAgent: ua });
     return {
       ok: true, status: 200,
@@ -100,7 +99,7 @@ export function createTunnelPairStore() {
     };
   }
 
-  return { issue, redeem, revokeAll, resetAll: () => { records.clear(); ipLocks.clear(); activeFailures = 0; } };
+  return { issue, redeem, revokeAll, resetAll: () => { records.clear(); ipLocks.clear(); } };
 }
 
 export type TunnelPairStore = ReturnType<typeof createTunnelPairStore>;

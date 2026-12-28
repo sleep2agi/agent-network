@@ -3024,7 +3024,11 @@ const served = Bun.serve({
       if (url.pathname === "/api/local/tunnel/enable" && req.method === "POST") {
         let body: Record<string, unknown> = {};
         try { const txt = await req.text(); if (txt.trim()) body = JSON.parse(txt); } catch { return noStore({ ok: false, error: "invalid JSON" }, 400); }
-        const r = tunnelClient.enable({ relay_url: typeof body.relay_url === "string" ? body.relay_url : undefined, requested_slug: typeof body.requested_slug === "string" ? body.requested_slug : undefined });
+        const r = tunnelClient.enable({
+          relay_url: typeof body.relay_url === "string" ? body.relay_url : undefined,
+          requested_slug: typeof body.requested_slug === "string" ? body.requested_slug : undefined,
+          relay_token: typeof body.relay_token === "string" ? body.relay_token : undefined,
+        });
         return r.ok ? noStore(r.status) : noStore({ ok: false, error: r.error }, 400);
       }
       if (url.pathname === "/api/local/tunnel/disable" && req.method === "POST") return noStore(tunnelClient.disable());

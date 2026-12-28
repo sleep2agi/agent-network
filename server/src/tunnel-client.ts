@@ -1,6 +1,6 @@
 // #6936 (parent #6926 / #6925, Track 1 PR2) — Built-in local Hub reverse-tunnel client,
 // state machine, sleep/wake reconnect, loopback forwarding, and dual-stack tunnel_state store.
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import type { DbAdapter } from "./db-adapter.js";
 import { createTunnelPairStore, type TunnelPairStore } from "./tunnel-pair.js";
 import {
@@ -40,16 +40,26 @@ export const TUNNEL_STATE_SQL = {
 const DEFAULT_RELAY_URL = "wss://relay.anet.sh/_tunnel/connect";
 const SLEEP_JUMP_THRESHOLD_MS = 25_000;
 const DEFRAMER_BUFFER_BYTES = TUNNEL_MAX_FRAME_PAYLOAD_BYTES * 2 + TUNNEL_FRAME_HEADER_BYTES * 2 + 64;
+const TOKEN_TTL_SECONDS = 300;
+const QUERY_TOKEN_RE = /[?&](?:token|access_token|auth)=/i;
 
 export const isLoopbackAddress = (addr: string | null | undefined) => addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
 export const isLoopbackTunnelControlRequest = (req: Request, remoteAddr: string | null | undefined) =>
-  isLoopbackAddress(remoteAddr) && !req.headers.has("x-anet-tunnel") && !req.headers.has("x-forwarded-for") && !req.headers.has("x-forwarded-host");
+  isLoopbackAddress(remoteAddr) && !req.headers.has("x-anet-tunnel") && !req.headers.has("x-forwarded-for")
+  && !req.headers.has("x-forwarded-host") && !req.headers.has("x-forwarded-proto")
+  && !req.headers.has("x-real-ip") && !req.headers.has("forwarded");
 export const computeTunnelBackoffMs = (attempt: number, baseMs = 500, maxMs = 15_000) => Math.min(maxMs, Math.round(baseMs * Math.pow(2, Math.max(0, attempt))));
+
+export function signLocalTunnelToken(claims: { tunnel_id: string; slug?: string; exp?: number }, secret: string): string {
+  const payload = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url");
+  return `${payload}.${createHmac("sha256", secret).update(payload).digest("base64url")}`;
+}
 
 export interface TunnelClientOptions {
   db: DbAdapter; getLocalPort: () => number; baseDomain?: string; shortOrigin?: string; pairStore?: TunnelPairStore;
+  signingSecret?: string; relayToken?: string;
   heartbeatIntervalMs?: number; heartbeatTimeoutMs?: number; backoffBaseMs?: number; now?: () => number;
-  webSocketFactory?: (url: string) => WebSocket;
+  webSocketFactory?: (url: string, headers?: Record<string, string>) => WebSocket;
 }
 
 export function createTunnelClientManager(opts: TunnelClientOptions) {
@@ -57,15 +67,27 @@ export function createTunnelClientManager(opts: TunnelClientOptions) {
   const pairStore = opts.pairStore ?? createTunnelPairStore();
   const baseDomain = opts.baseDomain ?? TUNNEL_BASE_DOMAIN, shortOrigin = opts.shortOrigin ?? TUNNEL_SHORT_ORIGIN;
   const hbIntervalMs = opts.heartbeatIntervalMs ?? TUNNEL_HEARTBEAT_INTERVAL_MS, hbTimeoutMs = opts.heartbeatTimeoutMs ?? TUNNEL_HEARTBEAT_TIMEOUT_MS;
-  const backoffBaseMs = opts.backoffBaseMs ?? 500, nowFn = opts.now ?? Date.now, wsFactory = opts.webSocketFactory ?? ((u: string) => new WebSocket(u));
+  const backoffBaseMs = opts.backoffBaseMs ?? 500, nowFn = opts.now ?? Date.now;
+  const wsFactory = opts.webSocketFactory ?? ((u: string, headers?: Record<string, string>) =>
+    headers ? new WebSocket(u, { headers } as unknown as string[]) : new WebSocket(u));
   const saved = opts.db.get<{ tunnel_id: string; slug: string; slug_kind: string; conn_epoch: number; relay_url: string | null }>(TUNNEL_STATE_SQL.select);
   let tunnelId = saved?.tunnel_id ?? `tun_${randomBytes(12).toString("hex")}`, enabled = false, slug = saved?.slug ?? generateEphemeralSlug();
   let slugKind: "ephemeral" | "fixed" = saved?.slug_kind === "fixed" ? "fixed" : "ephemeral", connEpoch = Number(saved?.conn_epoch ?? 0);
   let relayUrl = saved?.relay_url || process.env.COMMHUB_TUNNEL_RELAY_URL || DEFAULT_RELAY_URL, state: TunnelClientState = "off", tier: "free" | "pro" | "team" = "free";
+  let runtimeRelayToken: string | null = opts.relayToken?.trim() || null;
+  let ackPublicUrl: string | null = null;
   let latencyMs: number | null = null, connectedSince: string | null = null, reconnectAttempts = 0;
   let errorCode: string | null = null, errorMessage: string | null = null, expiresAt: string | null = null;
   let ws: WebSocket | null = null, hbTimer: ReturnType<typeof setInterval> | null = null, reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let lastTickAt = nowFn(), lastPongAt = nowFn(), lastPingSentAt = 0;
+
+  const resolveAuthToken = (): string | null => {
+    const explicit = runtimeRelayToken || process.env.COMMHUB_TUNNEL_TOKEN?.trim() || "";
+    if (explicit) return explicit;
+    const secret = opts.signingSecret?.trim() || process.env.COMMHUB_TUNNEL_SECRET?.trim() || "";
+    if (secret) return signLocalTunnelToken({ tunnel_id: tunnelId, exp: Math.floor(nowFn() / 1000) + TOKEN_TTL_SECONDS }, secret);
+    return null;
+  };
 
   type StreamEntry = { abort: AbortController; bodyChunks: Uint8Array[]; reqReady?: () => void; credit: ReturnType<typeof createStreamCreditWindow>; onCredit?: () => void };
   const activeStreams = new Map<number, StreamEntry>();
@@ -124,12 +146,15 @@ export function createTunnelClientManager(opts: TunnelClientOptions) {
     if (frame.type === TunnelFrameType.HELLO_ACK) {
       const ack = decodeJsonPayload<Record<string, unknown>>(frame.payload);
       if (!ack || ack.ok !== true) {
-        errorCode = typeof ack?.error_code === "string" ? ack.error_code : "auth_failed";
-        errorMessage = typeof ack?.error_message === "string" ? ack.error_message : errorCode;
+        const relayErr = typeof ack?.error === "string" && ack.error ? ack.error : typeof ack?.error_code === "string" && ack.error_code ? ack.error_code : "auth_failed";
+        errorCode = relayErr;
+        errorMessage = typeof ack?.error_message === "string" && ack.error_message ? ack.error_message : relayErr;
         state = "error"; ws?.close(); return;
       }
       if (typeof ack.slug === "string" && validateTunnelSlug(ack.slug, "any").ok) slug = ack.slug;
-      slugKind = ack.slug_kind === "fixed" ? "fixed" : "ephemeral";
+      ackPublicUrl = typeof ack.public_url === "string" && ack.public_url.startsWith("https://") ? ack.public_url : null;
+      if (typeof ack.conn_epoch === "number" && Number.isSafeInteger(ack.conn_epoch) && ack.conn_epoch > connEpoch) connEpoch = ack.conn_epoch;
+      if (ack.slug_kind === "fixed" || ack.slug_kind === "ephemeral") slugKind = ack.slug_kind;
       tier = ack.tier === "pro" || ack.tier === "team" ? ack.tier : "free";
       expiresAt = typeof ack.expires_at === "string" ? ack.expires_at : null;
       state = "online"; connectedSince = new Date(nowFn()).toISOString(); reconnectAttempts = 0; errorCode = null; errorMessage = null; lastPongAt = nowFn(); persist();
@@ -169,16 +194,23 @@ export function createTunnelClientManager(opts: TunnelClientOptions) {
   function connectSocket(): void {
     clearTimers();
     if (ws) { try { ws.close(); } catch { /* ignore */ } ws = null; }
+    const authToken = resolveAuthToken();
+    if (!authToken) {
+      errorCode = "missing_relay_credentials";
+      errorMessage = "Configure COMMHUB_TUNNEL_SECRET, COMMHUB_TUNNEL_TOKEN, or relay_token";
+      state = "error";
+      return;
+    }
     connEpoch += 1; persist();
     const decoder = createTunnelFrameDecoder(TUNNEL_MAX_FRAME_PAYLOAD_BYTES, DEFRAMER_BUFFER_BYTES);
     let sock: WebSocket;
-    try { sock = wsFactory(relayUrl); }
+    try { sock = wsFactory(relayUrl, { Authorization: `Bearer ${authToken}` }); }
     catch (e: any) { errorCode = "relay_unreachable"; errorMessage = e?.message ?? "connect failed"; scheduleReconnect("relay_unreachable"); return; }
     ws = sock; sock.binaryType = "arraybuffer";
     sock.addEventListener("open", () => {
       if (ws !== sock) return;
       lastTickAt = nowFn(); lastPongAt = lastTickAt;
-      sendFrame(encodeJsonFrame(0, TunnelFrameType.HELLO, { v: TUNNEL_PROTOCOL_VERSION, tunnel_id: tunnelId, conn_epoch: connEpoch, requested_slug: slug }));
+      sendFrame(encodeJsonFrame(0, TunnelFrameType.HELLO, { v: TUNNEL_PROTOCOL_VERSION, tunnel_id: tunnelId, conn_epoch: connEpoch, requested_slug: slug, token: authToken }));
       hbTimer = setInterval(() => {
         if (handleSleepWakeCheck()) return;
         lastPingSentAt = nowFn();
@@ -199,33 +231,44 @@ export function createTunnelClientManager(opts: TunnelClientOptions) {
 
   const getStatus = (): TunnelStatusSnapshot => {
     const activeSlug = enabled ? slug : null;
+    const publicUrl = activeSlug ? (ackPublicUrl ?? buildTunnelPublicUrl(activeSlug, baseDomain)) : null;
     return {
-      ok: true, supported: true, enabled, state, public_url: activeSlug ? buildTunnelPublicUrl(activeSlug, baseDomain) : null,
+      ok: true, supported: true, enabled, state, public_url: publicUrl,
       short_url: activeSlug ? buildTunnelShortUrl(activeSlug, shortOrigin) : null, slug: activeSlug, slug_kind: activeSlug ? slugKind : null,
       latency_ms: state === "online" ? latencyMs : null, active_streams: activeStreams.size, connected_since: state === "online" ? connectedSince : null,
       reconnect_attempts: reconnectAttempts, error_code: errorCode, error_message: errorMessage, tier, expires_at: expiresAt,
     };
   };
 
-  function enable(input?: { relay_url?: string; requested_slug?: string }) {
+  function enable(input?: { relay_url?: string; requested_slug?: string; relay_token?: string }) {
     if (input?.requested_slug) {
       const checked = validateTunnelSlug(input.requested_slug, "fixed");
       if (!checked.ok) return { ok: false as const, error: checked.error };
       slug = checked.slug; slugKind = "fixed";
     }
-    if (typeof input?.relay_url === "string" && /^wss?:\/\/.{1,300}$/.test(input.relay_url.trim())) relayUrl = input.relay_url.trim();
-    else if (process.env.COMMHUB_TUNNEL_RELAY_URL) relayUrl = process.env.COMMHUB_TUNNEL_RELAY_URL;
-    enabled = true; state = "connecting"; errorCode = null; errorMessage = null; reconnectAttempts = 0;
+    if (typeof input?.relay_url === "string" && input.relay_url.trim()) {
+      const candidate = input.relay_url.trim();
+      if (QUERY_TOKEN_RE.test(candidate)) return { ok: false as const, error: "query_token_forbidden" as const };
+      if (!/^wss?:\/\/.{1,300}$/.test(candidate)) return { ok: false as const, error: "invalid_relay_url" as const };
+      relayUrl = candidate;
+    } else if (process.env.COMMHUB_TUNNEL_RELAY_URL) relayUrl = process.env.COMMHUB_TUNNEL_RELAY_URL;
+    if (typeof input?.relay_token === "string") runtimeRelayToken = input.relay_token.trim() || null;
+    if (!resolveAuthToken()) {
+      enabled = false; state = "error"; errorCode = "missing_relay_credentials";
+      errorMessage = "Configure COMMHUB_TUNNEL_SECRET, COMMHUB_TUNNEL_TOKEN, or relay_token";
+      return { ok: false as const, error: "missing_relay_credentials" as const };
+    }
+    ackPublicUrl = null; enabled = true; state = "connecting"; errorCode = null; errorMessage = null; reconnectAttempts = 0;
     connectSocket(); return { ok: true as const, status: getStatus() };
   }
   function disable(): TunnelStatusSnapshot {
-    enabled = false; state = "off"; errorCode = null; errorMessage = null; connectedSince = null; latencyMs = null; reconnectAttempts = 0;
+    enabled = false; state = "off"; ackPublicUrl = null; errorCode = null; errorMessage = null; connectedSince = null; latencyMs = null; reconnectAttempts = 0;
     clearTimers(); pairStore.revokeAll();
     if (ws) { try { sendFrame(encodeJsonFrame(0, TunnelFrameType.GOAWAY, { reason: "disabled" })); ws.close(); } catch { /* ignore */ } ws = null; }
     abortAllStreams(); persist(); return getStatus();
   }
   function rotateSlug(): TunnelStatusSnapshot {
-    pairStore.revokeAll(); slug = generateEphemeralSlug(); slugKind = "ephemeral"; persist();
+    pairStore.revokeAll(); slug = generateEphemeralSlug(); slugKind = "ephemeral"; ackPublicUrl = null; persist();
     if (enabled) { state = "connecting"; connectSocket(); }
     return getStatus();
   }
