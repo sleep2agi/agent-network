@@ -112,13 +112,20 @@ export function revokePlanToken(
   });
 }
 
+const LAST_USED_THROTTLE_MS = 60_000;
+
 export function verifyPlanToken(rawToken: string, nowMs = Date.now(), adapter: DbAdapter = db): { token_id: string; account_id: string; network_id: string } | null {
   if (!rawToken || !rawToken.startsWith("anet_plan_")) return null;
-  const row = adapter.get<{ token_id: string; account_id: string; network_id: string; status: string; expires_at: string | null }>(
-    "SELECT token_id, account_id, network_id, status, expires_at FROM plan_tokens WHERE token_hash = ?1",
+  const row = adapter.get<{ token_id: string; account_id: string; network_id: string; status: string; expires_at: string | null; last_used_at: string | null }>(
+    "SELECT token_id, account_id, network_id, status, expires_at, last_used_at FROM plan_tokens WHERE token_hash = ?1",
     hashPlanSecret(rawToken),
   );
   if (!row || row.status !== "active") return null;
   if (row.expires_at && Date.parse(row.expires_at) <= nowMs) return null;
+  if (!row.last_used_at || nowMs - Date.parse(row.last_used_at) >= LAST_USED_THROTTLE_MS) {
+    try {
+      adapter.run("UPDATE plan_tokens SET last_used_at = ?1 WHERE token_id = ?2", [new Date(nowMs).toISOString(), row.token_id]);
+    } catch {}
+  }
   return { token_id: row.token_id, account_id: row.account_id, network_id: row.network_id };
 }

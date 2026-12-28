@@ -58,7 +58,7 @@ export function createPlanVoucher(input: CreateVoucherInput, adapter: DbAdapter 
   const grantTierId = input.grantTierId ? String(input.grantTierId).trim() : null;
   const tag = (grantTierId || "PRO").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6) || "PRO";
   const part1 = randomCodePart(4), part2 = randomCodePart(4);
-  const code = `ANET-${tag}-${part1}-${part2}`, codeHint = `ANET-${tag}-****-${part2}`, voucherId = `pv_${randomUUID()}`;
+  const code = `ANET-${tag}-${part1}-${part2}`, codeHint = `ANET-${tag}-****-**${part2.slice(-2)}`, voucherId = `pv_${randomUUID()}`;
 
   return adapter.transaction((): CreateVoucherResult => {
     ensureDefaultPlanTiers(adapter, nowIso);

@@ -330,6 +330,9 @@ import { recordDeliveredStaleEvents } from "./task-lifecycle-watcher.js";
 import { SIDE_THREAD_FEATURE_FLAG, SideThreadCoordinator, SideThreadPortRegistry, SideThreadStore, type SideThreadActor, type SideThreadAttachmentRef, type SideThreadExecutionPort } from "./side-thread.js";
 import { handleSideThreadHttpRequest } from "./side-thread-http.js";
 import { handlePlanRestRequest } from "./plan-rest.js";
+import { handlePlanGatewayRequest } from "./plan-gateway.js";
+import { releaseExpiredHolds } from "./plan-ledger.js";
+import { isPlanEnabled } from "./plan-schema.js";
 import { createProductionSideThreadTransport } from "./side-thread-production.js";
 import { parseHubTimestamp } from "./hub-timestamp";
 import { logTaskRejection } from "./task-rejection-log.js";
@@ -2486,6 +2489,9 @@ export function patrolExpiredTasks(): void {
     console.warn("[patrol] unclaimed queue check failed");
   }
   try {
+    if (isPlanEnabled()) releaseExpiredHolds();
+  } catch {}
+  try {
     const { expired, deferredCount } = patrolPendingTaskExpiry();
     if (deferredCount > 0) {
       console.log(`[patrol] deferred ${deferredCount} queued task(s) while target is actively working (#6246)`);
@@ -4401,6 +4407,10 @@ return Bun.serve({
       logAudit(resolved.user.user_id, resolved.user.username, "admin_user_created", "user", result.user.user_id,
         JSON.stringify({ username: result.user.username, membership: result.membership }), clientIP, result.membership?.network_id);
       return withCors(req, Response.json({ ok: true, user: result.user, personal_network_id: result.network_id, membership: result.membership }));
+    }
+
+    if (url.pathname.startsWith("/api/plan/v1/")) {
+      return withCors(req, await handlePlanGatewayRequest({ req, url }));
     }
 
     if (url.pathname === "/api/plan" || url.pathname.startsWith("/api/plan/") || url.pathname === "/api/admin/plan" || url.pathname.startsWith("/api/admin/plan/")) {
