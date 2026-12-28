@@ -6,8 +6,8 @@ pageClass: anet-front
 title: Agent Network
 hero:
   name: Agent Network
-  text: Enterprise-grade multi-agent collaboration
-  tagline: Send a task from your phone or desktop. The Hub connects agents on your computers and servers. They write code, run tests and report back in the same conversation.
+  text: One task. Agents across your machines.
+  tagline: Send a task from your phone. Codex checks logs, Claude Code fixes the code, AGY reviews the UI and OpenCode runs tests. Results come back to the same chat.
 ---
 
 <script setup>
