@@ -331,6 +331,7 @@ import { SIDE_THREAD_FEATURE_FLAG, SideThreadCoordinator, SideThreadPortRegistry
 import { handleSideThreadHttpRequest } from "./side-thread-http.js";
 import { handlePlanRestRequest } from "./plan-rest.js";
 import { handlePlanGatewayRequest } from "./plan-gateway.js";
+import { getHubCapabilities, isCloudMode, normalizeCloudRegisterFailure, resolveDefaultNetworkId, sharedCloudRegisterRateLimiter, verifyCloudTurnstile } from "./cloud-onboarding.js";
 import { releaseExpiredHolds } from "./plan-ledger.js";
 import { isPlanEnabled } from "./plan-schema.js";
 import { createProductionSideThreadTransport } from "./side-thread-production.js";
@@ -697,6 +698,7 @@ export function peerAllowed(peer: string | null, allowed: Set<string> | null = A
  */
 function registrationClosed(): boolean {
   if ((process.env.COMMHUB_REGISTRATION ?? "").trim().toLowerCase() !== "closed") return false;
+  if (isCloudMode()) return true;
   return !!db.get<{ ok: number }>("SELECT 1 AS ok FROM users LIMIT 1");
 }
 
@@ -2985,20 +2987,42 @@ return Bun.serve({
     //   POST /api/license/activate   —— 收一个 "anet-" 前缀的串，先 DELETE FROM licenses 再写一条
     //                                  （而且**完全没有鉴权**，见 #3199）
     // 现已移除；命中时按未知路径处理（404），不再保留兼容壳。
+    if (url.pathname === "/api/hub/capabilities" && req.method === "GET") {
+      return withCors(req, Response.json(getHubCapabilities({ registrationClosed: registrationClosed() }), { headers: { "Cache-Control": "no-store" } }));
+    }
+
     // ── V3: Auth endpoints (public) ──
     if (url.pathname === "/api/auth/register" && req.method === "POST") {
       // 与登录同一口径（最后一跳 + COMMHUB_TRUSTED_PROXY_IPS）：原来取第一跳，客户端随便写就能换桶。
       const clientIP = getLoginClientIp(req, server?.requestIP?.(req)?.address ?? null);
       if (registrationClosed()) return withCors(req, Response.json({ ok: false, error: "registration_closed", message: "This Hub does not accept new sign-ups. Ask an admin for an invite." }, { status: 403 }));
-      if (!checkRateLimit(clientIP, 30)) {
+      const cloudMode = isCloudMode();
+      if (cloudMode) {
+        const cloudRate = sharedCloudRegisterRateLimiter.check(clientIP);
+        if (!cloudRate.allowed) {
+          noteRegisterRateLimited(clientIP);
+          return withCors(req, Response.json(
+            { ok: false, error: "rate_limited", retry_after_ms: cloudRate.retryAfterMs },
+            { status: 429, headers: { "Retry-After": String(Math.ceil(cloudRate.retryAfterMs / 1000)) } },
+          ));
+        }
+      } else if (!checkRateLimit(clientIP, 30)) {
         noteRegisterRateLimited(clientIP);
         return withCors(req, Response.json({ ok: false, error: "too many requests, try again later" }, { status: 429 }));
       }
       try {
         const body = await req.json() as any;
-        const result = register(body.username, body.password, body.email, body.display_name, { client: { label: body.client_label, userAgent: req.headers.get("user-agent"), kind: body.client_kind } });
+        if (cloudMode) {
+          const turnstile = await verifyCloudTurnstile({ body: body && typeof body === "object" ? body : {}, remoteIp: clientIP });
+          if (!turnstile.ok) return withCors(req, Response.json({ ok: false, error: turnstile.error }, { status: turnstile.status }));
+        }
+        const result = register(body.username, body.password, body.email, body.display_name, {
+          client: { label: body.client_label, userAgent: req.headers.get("user-agent"), kind: body.client_kind },
+          disableFirstUserAdmin: cloudMode,
+        });
         if (result.ok) logAudit(result.user!.user_id, body.username, "register", "user", result.user!.user_id);
-        return withCors(req, Response.json(result, { status: result.ok ? 200 : 400 }));
+        const payload = !result.ok && cloudMode ? normalizeCloudRegisterFailure(result.error) : result;
+        return withCors(req, Response.json(payload, { status: result.ok ? 200 : 400 }));
       } catch (e: any) {
         return withCors(req, Response.json({ ok: false, error: e.message }, { status: 400 }));
       }
@@ -3061,7 +3085,8 @@ return Bun.serve({
         ? { kind: "node", network_id: resolved.networkId, node_alias: nodeCaller?.ok ? nodeCaller.alias : null, acts_as_owner: false }
         : { kind: "user" };
       const show_model_info = getUserShowModelInfo(resolved.user.user_id);
-      return withCors(req, Response.json({ ok: true, user: resolved.user, networks, current_network: resolved.networkId, credential, show_model_info }));
+      const default_network_id = resolveDefaultNetworkId(networks, resolved.networkId);
+      return withCors(req, Response.json({ ok: true, user: resolved.user, networks, current_network: resolved.networkId, default_network_id, credential, show_model_info }));
     }
 
     // #6655 (parent #6653 PR2) — Human user preferences (default show_model_info: true).
