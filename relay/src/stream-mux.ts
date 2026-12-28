@@ -11,7 +11,7 @@ export const RELAY_DEFRAMER_BUFFER_BYTES = TUNNEL_MAX_FRAME_PAYLOAD_BYTES * 2 + 
 export const WS_DATA_OPCODE_TEXT = 0x01;
 export const WS_DATA_OPCODE_BINARY = 0x02;
 const UTF8_ENC = new TextEncoder(), UTF8_DEC = new TextDecoder("utf-8"), BODY_CHUNK_BYTES = 64 * 1024;
-const HOP_BY_HOP_RES = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade", "content-length"]);
+const HOP_BY_HOP_RES = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "trailers", "transfer-encoding", "upgrade", "content-length"]);
 
 export interface RelaySocketLike { send(data: Uint8Array | string): unknown; close(code?: number, reason?: string): void; }
 export interface HttpStreamResponse { status: number; headers: Headers; body: ReadableStream<Uint8Array>; }
@@ -20,9 +20,10 @@ interface PendingHttp {
   timer: ReturnType<typeof setTimeout>; controller: ReadableStreamDefaultController<Uint8Array> | null;
   enqueued: number; granted: number; overflow: number; closed: boolean;
 }
-interface PendingWs { clientWs: RelaySocketLike; acked: boolean; queued: Uint8Array[]; closed: boolean; }
+interface PendingWs { clientWs: RelaySocketLike; acked: boolean; queued: Uint8Array[]; closed: boolean; ackTimer: ReturnType<typeof setTimeout> | null; }
 export interface TunnelStreamMuxOptions {
-  tunnelId: string; slug: string; connEpoch: number; ws: RelaySocketLike;
+  tunnelId: string; slug: string; connEpoch: number; ws: RelaySocketLike; tier?: "free" | "pro";
+  maxConcurrentStreams?: number; wsAckTimeoutMs?: number; maxWsPreAckQueue?: number;
   sseWindowBytes?: number; headerTimeoutMs?: number; onGoaway?: () => void; onProtocolError?: (reason: string) => void;
 }
 
@@ -43,16 +44,22 @@ export function sanitizeResponseHeaders(raw: Record<string, string> | undefined)
 }
 
 export class TunnelStreamMux {
-  readonly tunnelId: string; readonly slug: string; readonly connEpoch: number;
+  readonly tunnelId: string; readonly slug: string; readonly connEpoch: number; readonly tier: "free" | "pro";
+  readonly maxConcurrentStreams: number;
   lastPongAt = Date.now(); lastPingSentAt = Date.now();
   private readonly decoder = createTunnelFrameDecoder(TUNNEL_MAX_FRAME_PAYLOAD_BYTES, RELAY_DEFRAMER_BUFFER_BYTES);
   private readonly httpStreams = new Map<number, PendingHttp>();
   private readonly wsStreams = new Map<number, PendingWs>();
   private readonly sseWindowBytes: number; private readonly headerTimeoutMs: number;
+  private readonly wsAckTimeoutMs: number; private readonly maxWsPreAckQueue: number;
   private nextStreamId = 1; private closed = false;
 
   constructor(private readonly opts: TunnelStreamMuxOptions) {
     this.tunnelId = opts.tunnelId; this.slug = opts.slug; this.connEpoch = opts.connEpoch;
+    this.tier = opts.tier === "pro" ? "pro" : "free";
+    this.maxConcurrentStreams = Math.max(1, opts.maxConcurrentStreams ?? (this.tier === "pro" ? 100 : 20));
+    this.wsAckTimeoutMs = Math.max(50, opts.wsAckTimeoutMs ?? 10_000);
+    this.maxWsPreAckQueue = Math.max(1, opts.maxWsPreAckQueue ?? 16);
     this.sseWindowBytes = Math.max(1024, Math.min(opts.sseWindowBytes ?? TUNNEL_SSE_WINDOW_BYTES, TUNNEL_MAX_STREAM_WINDOW_BYTES));
     this.headerTimeoutMs = opts.headerTimeoutMs ?? 60_000;
   }
@@ -92,6 +99,7 @@ export class TunnelStreamMux {
     if (f.type === TunnelFrameType.RESET) { this.abortHttp(f.streamId, "tunnel_disconnected"); return; }
     const ws = this.wsStreams.get(f.streamId); if (!ws || ws.closed) return;
     if (f.type === TunnelFrameType.WS_OPEN_ACK) {
+      if (ws.ackTimer) { clearTimeout(ws.ackTimer); ws.ackTimer = null; }
       const ack = decodeJsonPayload<{ ok?: boolean; error?: string }>(f.payload);
       if (!ack?.ok) { ws.closed = true; this.wsStreams.delete(f.streamId); try { ws.clientWs.close(1011, ack?.error ?? "ws_open_rejected"); } catch {} return; }
       ws.acked = true; for (const q of ws.queued.splice(0)) this.sendRaw(q);
@@ -99,6 +107,7 @@ export class TunnelStreamMux {
       try { ws.clientWs.send(f.payload[0] === WS_DATA_OPCODE_TEXT ? UTF8_DEC.decode(f.payload.subarray(1)) : f.payload.subarray(1)); }
       catch { this.closeClientWs(f.streamId, 1011, "client_send_failed"); }
     } else if (f.type === TunnelFrameType.WS_CLOSE) {
+      if (ws.ackTimer) { clearTimeout(ws.ackTimer); ws.ackTimer = null; }
       ws.closed = true; this.wsStreams.delete(f.streamId);
       const p = f.payload.byteLength > 0 ? decodeJsonPayload<{ code?: number; reason?: string }>(f.payload) : null;
       const code = typeof p?.code === "number" && p.code >= 1000 && p.code <= 4999 ? p.code : 1000;
@@ -108,6 +117,7 @@ export class TunnelStreamMux {
 
   async openHttpStream(req: { method: string; path: string; headers: Record<string, string>; body: ReadableStream<Uint8Array> | null; maxBodyBytes: number }): Promise<HttpStreamResponse> {
     if (this.closed) throw new Error("tunnel_disconnected");
+    if (this.activeStreamCount >= this.maxConcurrentStreams) throw new Error("tunnel_capacity_exceeded");
     const id = this.allocId();
     const headPromise = new Promise<HttpStreamResponse>((resolveHead, rejectHead) => {
       const timer = setTimeout(() => { this.sendReset(id); this.abortHttp(id, "tunnel_timeout"); }, this.headerTimeoutMs);
@@ -119,14 +129,14 @@ export class TunnelStreamMux {
   }
 
   private async pumpReqBody(id: number, body: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<void> {
-    let total = 0;
+    let total = 0, reader: ReadableStreamDefaultReader<Uint8Array> | null = null, finished = false;
     try {
       if (body) {
-        const reader = body.getReader();
+        reader = body.getReader();
         while (true) {
-          const { done, value } = await reader.read(); if (done) break;
+          const { done, value } = await reader.read(); if (done) { finished = true; break; }
           if (!value || value.byteLength === 0) continue;
-          if ((total += value.byteLength) > maxBytes) { reader.cancel().catch(() => {}); this.sendReset(id); this.abortHttp(id, "payload_too_large"); return; }
+          if ((total += value.byteLength) > maxBytes) { this.sendReset(id); this.abortHttp(id, "payload_too_large"); return; }
           for (let off = 0; off < value.byteLength; off += BODY_CHUNK_BYTES) {
             if (this.closed || !this.httpStreams.has(id)) return;
             if (!this.sendRaw(encodeTunnelFrame({ streamId: id, type: TunnelFrameType.REQ_BODY, payload: value.subarray(off, Math.min(off + BODY_CHUNK_BYTES, value.byteLength)) }))) { this.abortHttp(id, "tunnel_disconnected"); return; }
@@ -135,6 +145,7 @@ export class TunnelStreamMux {
       }
       if (!this.closed && this.httpStreams.has(id)) this.sendRaw(encodeTunnelFrame({ streamId: id, type: TunnelFrameType.REQ_END, payload: new Uint8Array(0) }));
     } catch { this.sendReset(id); this.abortHttp(id, "tunnel_disconnected"); }
+    finally { if (reader && !finished) { reader.cancel().catch(() => {}); } }
   }
 
   private grantCredit(id: number, st: PendingHttp, minGrant: number): void {
@@ -174,8 +185,17 @@ export class TunnelStreamMux {
 
   openWsStream(clientWs: RelaySocketLike, req: { path: string; headers: Record<string, string>; protocols?: string[] }): number | null {
     if (this.closed) return null;
-    const id = this.allocId(); this.wsStreams.set(id, { clientWs, acked: false, queued: [], closed: false });
-    if (!this.sendRaw(encodeJsonFrame(id, TunnelFrameType.WS_OPEN, req))) { this.wsStreams.delete(id); return null; }
+    if (this.activeStreamCount >= this.maxConcurrentStreams) { try { clientWs.close(1013, "tunnel_capacity_exceeded"); } catch {} return null; }
+    const id = this.allocId();
+    const ackTimer = setTimeout(() => {
+      const st = this.wsStreams.get(id); if (!st || st.acked || st.closed) return;
+      st.closed = true; st.ackTimer = null; this.wsStreams.delete(id);
+      this.sendRaw(encodeJsonFrame(id, TunnelFrameType.WS_CLOSE, { code: 1011, reason: "ws_open_timeout" }));
+      try { st.clientWs.close(1011, "ws_open_timeout"); } catch {}
+    }, this.wsAckTimeoutMs);
+    ackTimer.unref?.();
+    this.wsStreams.set(id, { clientWs, acked: false, queued: [], closed: false, ackTimer });
+    if (!this.sendRaw(encodeJsonFrame(id, TunnelFrameType.WS_OPEN, req))) { clearTimeout(ackTimer); this.wsStreams.delete(id); return null; }
     return id;
   }
 
@@ -185,12 +205,20 @@ export class TunnelStreamMux {
     if (body.byteLength + 1 > TUNNEL_MAX_FRAME_PAYLOAD_BYTES) { this.closeClientWs(id, 1009, "message_too_large"); return; }
     const payload = new Uint8Array(body.byteLength + 1); payload[0] = isText ? WS_DATA_OPCODE_TEXT : WS_DATA_OPCODE_BINARY; payload.set(body, 1);
     const frame = encodeTunnelFrame({ streamId: id, type: TunnelFrameType.WS_DATA, payload });
-    if (!st.acked) { if (st.queued.length < 16) st.queued.push(frame); return; }
+    if (!st.acked) {
+      if (st.queued.length >= this.maxWsPreAckQueue) {
+        this.closeClientWs(id, 1008, "ws_queue_overflow");
+        try { st.clientWs.close(1008, "ws_queue_overflow"); } catch {}
+        return;
+      }
+      st.queued.push(frame); return;
+    }
     this.sendRaw(frame);
   }
 
   closeClientWs(id: number, code = 1000, reason = ""): void {
     const st = this.wsStreams.get(id); if (!st || st.closed) return;
+    if (st.ackTimer) { clearTimeout(st.ackTimer); st.ackTimer = null; }
     st.closed = true; this.wsStreams.delete(id); this.sendRaw(encodeJsonFrame(id, TunnelFrameType.WS_CLOSE, { code, reason }));
   }
 
@@ -199,7 +227,7 @@ export class TunnelStreamMux {
     if (sendGoaway) { try { this.opts.ws.send(encodeJsonFrame(0, TunnelFrameType.GOAWAY, { reason })); } catch {} }
     this.closed = true;
     for (const id of Array.from(this.httpStreams.keys())) this.abortHttp(id, "tunnel_disconnected");
-    for (const [id, st] of Array.from(this.wsStreams.entries())) { st.closed = true; this.wsStreams.delete(id); try { st.clientWs.close(1011, "tunnel_disconnected"); } catch {} }
+    for (const [id, st] of Array.from(this.wsStreams.entries())) { if (st.ackTimer) clearTimeout(st.ackTimer); st.closed = true; this.wsStreams.delete(id); try { st.clientWs.close(1011, "tunnel_disconnected"); } catch {} }
     try { this.opts.ws.close(1001, reason.slice(0, 120)); } catch {}
   }
 }
