@@ -1,52 +1,52 @@
 {
-  "version": "0.2.819",
-  "pub_date": "2026-12-28T09:57:25Z",
+  "version": "0.2.820",
+  "pub_date": "2026-12-28T11:10:49Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmZXcTVyT1k1NG9oNCtQTlpaOWo1MlpYbGh5Q3BUSzZZczNERytsSkQwY3NuYUhGdUZwNlVzekRvQVB0SVZqTWsveUZLM09HeG51Mi9tc2pMYnpKSHd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDUxNDY4CWZpbGU6QU5ldC5hcHAudGFyLmd6Ck9EWFhhZ2tRb2svZmE5OEhTNnMrWkdUZFQyZno4V1QxbWpzY2ZzVENmL3pKMlFuT2pHeWQwU2VGSjZFZ2dRUHEyQnNtT2VSMktXRkhwb3Rnajd5MUF3PT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.819/ANet_0.2.819_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmZiTHhxamZHelJ0K1lmOFl2TXdQbmRkMjJoZ1hSZG4wSUFWN3RFY1JnYzNYREdhNWR2MXFQc05vRjF5MnJ6dHNObUgwVzFpa1VjMUtrd1RaVTV5RVFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDU1NzU1CWZpbGU6QU5ldC5hcHAudGFyLmd6ClBLenh5amdsU0x6RWtYZzg4U3JZSkdFU1o5ejFXVHJKdldVejVEQ1FnWjE3c2RmUjh6V2hjVDVzdk9XTFIvaWgwRm0wVlBFbmRpSjFCK3Q5L0hGekJnPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.820/ANet_0.2.820_aarch64.app.tar.gz"
     },
     "darwin-aarch64-app": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmZXcTVyT1k1NG9oNCtQTlpaOWo1MlpYbGh5Q3BUSzZZczNERytsSkQwY3NuYUhGdUZwNlVzekRvQVB0SVZqTWsveUZLM09HeG51Mi9tc2pMYnpKSHd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDUxNDY4CWZpbGU6QU5ldC5hcHAudGFyLmd6Ck9EWFhhZ2tRb2svZmE5OEhTNnMrWkdUZFQyZno4V1QxbWpzY2ZzVENmL3pKMlFuT2pHeWQwU2VGSjZFZ2dRUHEyQnNtT2VSMktXRkhwb3Rnajd5MUF3PT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.819/ANet_0.2.819_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmZiTHhxamZHelJ0K1lmOFl2TXdQbmRkMjJoZ1hSZG4wSUFWN3RFY1JnYzNYREdhNWR2MXFQc05vRjF5MnJ6dHNObUgwVzFpa1VjMUtrd1RaVTV5RVFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDU1NzU1CWZpbGU6QU5ldC5hcHAudGFyLmd6ClBLenh5amdsU0x6RWtYZzg4U3JZSkdFU1o5ejFXVHJKdldVejVEQ1FnWjE3c2RmUjh6V2hjVDVzdk9XTFIvaWgwRm0wVlBFbmRpSjFCK3Q5L0hGekJnPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.820/ANet_0.2.820_aarch64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TllvSVBaMk1BNE1LdlB0cDBDMmJHOCtkVFhzVWo1RFVqakRLRXp2Y2RvUDNtcWxqNTZOTjN0MDVVRERzd3cxVkF2ZXJhODBZWTFpOTBXcmNQSHdBeVFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDQ5MTE0CWZpbGU6QU5ldF8wLjIuODE5X3g2NC1zZXR1cC5leGUKdTZWMjRubUovMUhmTFA2YUZtZWNqSm5rMDY3ZUlxMmZUdjlnOVRuNWhFYkFwNjQ3RmM5UFNIMzZvWW5aS3cyOXlycGtjeVRFaUpxQ1J5SFRyaklWRHc9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.819/ANet_0.2.819_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlYwVzg5LytFdmkwYUZDak9BWFpGM0pOOFlYeHo5cHd1d01ScW1uVWxKSW1nWUFISlRab0JRbFNCdlFWektEdzh4eXNlWlNRanFzUmx3UW81WCsxMlFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDU1NzkzCWZpbGU6QU5ldF8wLjIuODIwX3g2NC1zZXR1cC5leGUKYXorNVFBR0FjeU5MZzhHQzdPNG9OTUU3bWt5UkczUjZsK3RZa0RlMXBuV3Y1S0NRdUFTWEl4R2lmcXBseDFMRVdWdG80SnpibHpLdzZUNGtqYTVGRGc9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.820/ANet_0.2.820_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TllvSVBaMk1BNE1LdlB0cDBDMmJHOCtkVFhzVWo1RFVqakRLRXp2Y2RvUDNtcWxqNTZOTjN0MDVVRERzd3cxVkF2ZXJhODBZWTFpOTBXcmNQSHdBeVFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDQ5MTE0CWZpbGU6QU5ldF8wLjIuODE5X3g2NC1zZXR1cC5leGUKdTZWMjRubUovMUhmTFA2YUZtZWNqSm5rMDY3ZUlxMmZUdjlnOVRuNWhFYkFwNjQ3RmM5UFNIMzZvWW5aS3cyOXlycGtjeVRFaUpxQ1J5SFRyaklWRHc9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.819/ANet_0.2.819_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlYwVzg5LytFdmkwYUZDak9BWFpGM0pOOFlYeHo5cHd1d01ScW1uVWxKSW1nWUFISlRab0JRbFNCdlFWektEdzh4eXNlWlNRanFzUmx3UW81WCsxMlFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDU1NzkzCWZpbGU6QU5ldF8wLjIuODIwX3g2NC1zZXR1cC5leGUKYXorNVFBR0FjeU5MZzhHQzdPNG9OTUU3bWt5UkczUjZsK3RZa0RlMXBuV3Y1S0NRdUFTWEl4R2lmcXBseDFMRVdWdG80SnpibHpLdzZUNGtqYTVGRGc9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.820/ANet_0.2.820_x64-setup.exe"
     },
     "windows-x86_64-msi": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmN6ZWo5VUxWQ29mOHJzbk5SWGlvaE1GbEgxbXMzUWI4b3RCRnJWVGdVcDM2a05FclNadXB0cU5QMnJzdHN6VndTdytMZXl4bGV3TnFmVFdPeHo4SkE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDQ5MTE0CWZpbGU6QU5ldF8wLjIuODE5X3g2NF9lbi1VUy5tc2kKZGFpWDk0WHJDT3JsVlN2SjdmV1FYcFV1QzIxU3QrdkUwRmd3WkFnN3BxWjk1cVBXUU92QjBTKyt2K0lWZHk5WDRLZ2pPRW5HZzd6SkhWY09JQlJhQUE9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.819/ANet_0.2.819_x64_en-US.msi"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmJ1ZlpKL0dnT0ZnWHdkcC9ocHhXWTJ4NWx3aEM2Y1BsYU5DU0VDNG0rQXBUblBnNXg1ZzBGaE55NzJjUUJqdVJtWEFjQnhDdEFTeUc4T3U5TklPTlFFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDU1NzkzCWZpbGU6QU5ldF8wLjIuODIwX3g2NF9lbi1VUy5tc2kKVkpXNXdtTEZUWDRrcmZNU2RLdTRpL3hTOExEL0kyc0xOMkY5dE1tOHhrQ1dIMW83L3RVd3MzOWl2VFBYYWZudHIyNVhzZ1ltK3BmRXNXb0hQMHd4Q0E9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.820/ANet_0.2.820_x64_en-US.msi"
     }
   },
-  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.819:\n- 作战室深色对话配色修复：作战室切换到深色或浅色时，右侧内嵌对话、消息气泡、工具步骤卡、时间戳胶囊、进行中条、输入框与模型浮层跟随作战室主题，不再出现亮白或暗色失配；离开作战室后全局主题保持原状。 / Studio docked chat theme fix: switching Studio between dark and light now applies the Studio palette to the right-hand chat, message bubbles, tool-step cards, timestamp pills, running strips, composer and model overlays with no bright patches; leaving Studio keeps the global app theme unchanged.\n- 组织页近期大目标更快展开：进入有重点方向的部门时按需预读，展开、编辑与同步复用同一读取结果，减少重复请求和等待；保存时只提交实际改动的标题或正文，避免旧草稿覆盖他人更新，显式清空才清除对应内容。 / Faster organization goal details: entering a department with focus notes prefetches them, and expand, edit and sync share one read to reduce duplicate requests and waiting; saving sends only fields you changed so stale content cannot overwrite newer updates, while explicit clearing still clears that field.\n- 实时通话显式追加与停止：配合 Hub 0.9.21 的 `voice_control_v1` 能力，活跃的直接派单通话任务可以在确认后追加指令或停止，连续免提对话仍按原方式继续，不会自动被改成追加；旧版 Hub 下这些控制会优雅隐藏。 / Explicit steer and stop in voice calls: with Hub 0.9.21 `voice_control_v1` support, active direct-dispatched call tasks offer explicit steer and confirm-stop controls while continuous hands-free conversation stays unchanged; older Hubs hide these controls cleanly.\n- 升级说明：本版为纯客户端更新，可直接升级，无需更新 Hub、CLI 或节点。 / Upgrade note: this is a client-only update and can be installed directly without updating Hub, CLI or nodes.\n\nWhat's new in 0.2.818:\n- 桌面聊天顶栏更简洁。点「用量」查看可用额度、本轮上下文、会话累计及近 24 小时或 7 天的用量。筛选和语音通话仍能直接点，统计加载完成时消息不会下跳。 / The desktop chat header is cleaner. Open Usage to check available quota, context, session totals and usage over 24 hours or 7 days. Filters and calls stay within reach, and messages stay put as usage loads.\n- 在协同作战台打开「组织近期大目标」，可切换查看组织与部门的目标和重点方向。有编辑权限的成员可以直接更新目标。 / Open Organization goals in the collaboration workspace to switch between organization and department priorities. Members with edit access can update goals there.\n\nWhat's new in 0.2.817:\n- 声纹识别误拒修复：在低噪与短时语调波动场景下改用相对帧峰值的频谱下限并校准模板稳定性，同时收紧滑窗串音锁存条件，只拦截明确异人或双峰重叠；降低轻噪与正常语调变化下的本人误拒，仍保持对旁人接话和同时说话的拦截。 / Speaker verification false-reject fix: spectral flooring is now relative to frame peak and template stability is calibrated for quiet and briefly varying speech, while sliding-window crosstalk latching only triggers on clear foreign or dual-pitch evidence; fewer false rejects for the enrolled speaker in light noise or natural intonation changes while retaining interception of other speakers and overlapping voices.\n- 旧版声纹平滑兼容：已保存的 v2 声纹模板在读取时自动迁移到新特征坐标，v1 旧模板继续按保守门槛校验，无需重新录入；声纹录入新增时长、有效浊音、估算信噪比与音高稳定性体检，拒绝在嘈杂环境下录入脏模板。 / Smooth legacy compatibility: saved v2 voiceprints migrate automatically to the new feature coordinates on load and v1 templates keep their stricter legacy check, without requiring re-enrollment; enrollment now checks duration, effective voicing, estimated SNR and pitch stability so noisy recordings are rejected before saving a poor template.\n- 升级说明：本版为纯客户端更新，可直接升级，无需更新 Hub、CLI 或节点。 / Upgrade note: this is a client-only update and can be installed directly without updating Hub, CLI or nodes.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
+  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.820:\n- 声纹识别兼容真人连续语音：修复开启「只识别本人声音」后本人语音被误拦截的问题。放宽真人四声语调与元音变化的评分容差，旧版声纹模板平滑兼容并提示可重新录入；改为长窗连续缓冲与整句综合判定，不再切碎或静默丢弃已说出的语音，同时保留对明显他人语音和串音的本地拦截。语音设置新增最近 20 次脱敏判定摘要与一键复制，便于排查问题（仅本机内存、无原始音频）。 / Speaker verification tuned for natural continuous speech: fixes false rejection of your own voice with \"Recognize my voice only\" enabled. Scoring tolerance now covers natural tonal pitch and vowel variation, legacy v1 templates remain compatible with a gentle re-enroll hint, and audio is evaluated in 640 ms windows plus the whole utterance without chopping or silently dropping speech, while clear other-speaker and crosstalk audio stays blocked locally. Speech settings adds the last 20 desensitized decisions with one-tap copy for troubleshooting (in-memory only, no raw audio).\n- 浅色作战台更清楚：浅色界面下团队全景、工作卡与协作流向采用更高对比的配色与纸面网格；放大后的交接卡可继续查看记录，工作中的成员会显示可点击的任务卡并直达对应成员。同时优化窄屏下主题/全屏按钮与项目看板筛选条的布局。 / Clearer light-mode Studio: the team panorama, work cards and collaboration flows use higher-contrast light styling and a paper grid; zoomed handoff cards keep their record shortcut, and working members show clickable task cards that jump straight to the right person. Narrow layouts also place theme/fullscreen controls beside tabs and keep the project-board filter strip usable.\n- 语音通话切后台更稳：切后台、锁屏、切换应用或最小化到托盘后继续通话，不再一离开前台就断开。修复回前台看门狗误判、桌面音频挂起/静音时误超时、切网时语音识别偶发失败不重试，并补齐 iOS/Android 原生音频恢复与麦克风瞬时错误自愈。 / More resilient background voice calls: leaving the app, locking the screen, switching apps or minimizing to the tray no longer drops the call immediately. Fixes foreground watchdog false timeouts, desktop suspended/muted capture false loss, adds one transient network retry for speech recognition, and restores iOS/Android native audio and transient microphone errors automatically.\n- 通话中的任务与历史更清楚：桌面全屏通话右侧和手机抽屉共用同一任务面板，显示在办/排队数量、任务转交给谁或本节点、头像、状态与耗时；本人的任务可二次确认停止，未确认时行内提醒，已转交任务只提供查看对方会话。最近结束改为可折叠列表，取消与失败分开标记，缺失时间戳时不再显示持续增长的用时。 / Clearer tasks and history during calls: the desktop fullscreen rail and phone drawer now share one task panel showing running/queued counts, who a task is assigned to (or this node), avatars, state and timing; inbound tasks can be stopped after confirmation with an inline unconfirmed notice, while handed-off tasks only offer opening the other side's chat. Recent results collapse into a compact list that separates cancellations from failures and no longer shows an ever-growing timer when timestamps are missing.\n- 升级说明：本版为纯客户端更新，可直接升级，无需更新 Hub、CLI 或节点。 / Upgrade note: this is a client-only update and can be installed directly without updating Hub, CLI or nodes.\n\nWhat's new in 0.2.819:\n- 作战室深色对话配色修复：作战室切换到深色或浅色时，右侧内嵌对话、消息气泡、工具步骤卡、时间戳胶囊、进行中条、输入框与模型浮层跟随作战室主题，不再出现亮白或暗色失配；离开作战室后全局主题保持原状。 / Studio docked chat theme fix: switching Studio between dark and light now applies the Studio palette to the right-hand chat, message bubbles, tool-step cards, timestamp pills, running strips, composer and model overlays with no bright patches; leaving Studio keeps the global app theme unchanged.\n- 组织页近期大目标更快展开：进入有重点方向的部门时按需预读，展开、编辑与同步复用同一读取结果，减少重复请求和等待；保存时只提交实际改动的标题或正文，避免旧草稿覆盖他人更新，显式清空才清除对应内容。 / Faster organization goal details: entering a department with focus notes prefetches them, and expand, edit and sync share one read to reduce duplicate requests and waiting; saving sends only fields you changed so stale content cannot overwrite newer updates, while explicit clearing still clears that field.\n- 实时通话显式追加与停止：配合 Hub 0.9.21 的 `voice_control_v1` 能力，活跃的直接派单通话任务可以在确认后追加指令或停止，连续免提对话仍按原方式继续，不会自动被改成追加；旧版 Hub 下这些控制会优雅隐藏。 / Explicit steer and stop in voice calls: with Hub 0.9.21 `voice_control_v1` support, active direct-dispatched call tasks offer explicit steer and confirm-stop controls while continuous hands-free conversation stays unchanged; older Hubs hide these controls cleanly.\n- 升级说明：本版为纯客户端更新，可直接升级，无需更新 Hub、CLI 或节点。 / Upgrade note: this is a client-only update and can be installed directly without updating Hub, CLI or nodes.\n\nWhat's new in 0.2.818:\n- 桌面聊天顶栏更简洁。点「用量」查看可用额度、本轮上下文、会话累计及近 24 小时或 7 天的用量。筛选和语音通话仍能直接点，统计加载完成时消息不会下跳。 / The desktop chat header is cleaner. Open Usage to check available quota, context, session totals and usage over 24 hours or 7 days. Filters and calls stay within reach, and messages stay put as usage loads.\n- 在协同作战台打开「组织近期大目标」，可切换查看组织与部门的目标和重点方向。有编辑权限的成员可以直接更新目标。 / Open Organization goals in the collaboration workspace to switch between organization and department priorities. Members with edit access can update goals there.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
   "downloads": [
     {
-      "name": "ANet_0.2.819_aarch64.dmg",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.819/ANet_0.2.819_aarch64.dmg",
-      "size": 37800556
+      "name": "ANet_0.2.820_aarch64.dmg",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.820/ANet_0.2.820_aarch64.dmg",
+      "size": 37771156
     },
     {
-      "name": "ANet_0.2.819_x64-setup.exe",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.819/ANet_0.2.819_x64-setup.exe",
-      "size": 38312721,
-      "digest": "sha256:4bf8adb7d0a9fe6d0322ed31f00eccf7cbd241776006a0f3a8e447758540a38b"
+      "name": "ANet_0.2.820_x64-setup.exe",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.820/ANet_0.2.820_x64-setup.exe",
+      "size": 38282712,
+      "digest": "sha256:cd45cefa3dcfef962035351511fa71e0d127ad7feab64174095b38deacb6e8ee"
     },
     {
-      "name": "ANet_0.2.819_x64_en-US.msi",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.819/ANet_0.2.819_x64_en-US.msi",
-      "size": 52555776,
-      "digest": "sha256:cf5058fefd4c8c932da9781317646ca21cd1af51b505d80c2c21d48deccd8e47"
+      "name": "ANet_0.2.820_x64_en-US.msi",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.820/ANet_0.2.820_x64_en-US.msi",
+      "size": 52559872,
+      "digest": "sha256:ad7da5f22dce6d53b1f306b67415e772f21f4dd4f091b76202b02a0abbbb5a6e"
     },
     {
-      "name": "Agent.Network_0.2.819_android-universal.apk",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.819/Agent.Network_0.2.819_android-universal.apk",
-      "size": 96725352,
-      "digest": "sha256:57ba06afae2a6ca1d8d56792d8fdc03982e4459e470d0c39ab1c14ce1aa028d7"
+      "name": "Agent.Network_0.2.820_android-universal.apk",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.820/Agent.Network_0.2.820_android-universal.apk",
+      "size": 96752284,
+      "digest": "sha256:a8721f77e1a30d68511bf0d69859edd03241284a0ec4aa653bf66b4132d07d96"
     }
   ]
 }
