@@ -224,6 +224,7 @@ import { stampTaskAuthOrigin, type TaskAuthOrigin } from "./task-auth-origin.js"
 import { diagnoseTask } from "./task-diagnostic.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
 import { buildTaskTree, findVisibleParentTask } from "./task-tree.js";
+import { isRootHumanOriginator, recallTaskTree } from "./task-tree-control.js";
 import { recallTaskRecord } from "./task-recall.js";
 import { attachTaskQueues, cancelWaiting, reportTaskQueue, retireUnclaimedQueues } from "./task-queue-receipt.js";
 import { bumpTaskToFront, nextFrontRankForTarget } from "./task-queue-front.js";
@@ -8722,11 +8723,15 @@ return Bun.serve({
         const sql = addAgentTimelineScope("SELECT * FROM tasks WHERE task_id=?1", params, restScope,
           { from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id" });
         const source = db.get<QueueSource>(sql, ...params);
-        if (!source || !source.network_id || (actor.networkId
-          ? actor.networkId !== source.network_id || !source.from_node_id ||
-            nodeIdentity(actor.tokenId, actor.networkId)?.nodeId !== source.from_node_id
-          : !actor.userId || !!source.from_node_id || actor.username !== source.from_name)) return deny();
-        replacement = prepareReplacement(source, raw, replaceQueue[2] === "transfer");
+        if (!source || !source.network_id) return deny();
+        const directSender = actor.networkId
+          ? actor.networkId === source.network_id && !!source.from_node_id
+            && nodeIdentity(actor.tokenId, actor.networkId)?.nodeId === source.from_node_id
+          : !!actor.userId && !source.from_node_id && actor.username === source.from_name;
+        const rootHumanDelegated = !directSender && !actor.networkId && !!actor.userId
+          && isRootHumanOriginator(db, source, actor.username);
+        if (!directSender && !rootHumanDelegated) return deny();
+        replacement = prepareReplacement(source, raw, replaceQueue[2] === "transfer", { rootHumanDelegated });
         if (!replacement) return changed();
         raw = replacement.body;
       }
@@ -8906,8 +8911,9 @@ return Bun.serve({
         return reject(withCors(req, Response.json({ ok: false, error: "voice_target_changed" }, { status: 409 })));
       }
       const actualTo = restActualTo(target, taskNetId);
-      if (replacement && (targetNodeId !== replacement.target || fromNodeId !== replacement.original.from_node_id ||
-          fromSession !== replacement.original.from_name || target.state !== "online")) return changed();
+      if (replacement && (targetNodeId !== replacement.target || target.state !== "online" ||
+          (!replacement.rootHumanDelegated && (fromNodeId !== replacement.original.from_node_id ||
+            fromSession !== replacement.original.from_name)))) return changed();
       // #221 — fold top-level `attachments` into `meta.attachments` so
       // the REST and MCP send_task transports produce identical
       // tasks.meta_json shape downstream. Top-level wins over any
@@ -11178,7 +11184,8 @@ return Bun.serve({
           restAuth.userId,
         ));
         const isSender = !!callerUsername && String(task.from_name ?? "") === callerUsername;
-        if (!isSender && !isAdmin && !isNetOwner) {
+        const isRootOriginator = !!callerUsername && isRootHumanOriginator(db, task, callerUsername);
+        if (!isSender && !isRootOriginator && !isAdmin && !isNetOwner) {
           return withCors(req, Response.json({ ok: false, error: "recall_sender_only" }, { status: 403 }));
         }
         actor = callerUsername || "admin";
@@ -11189,9 +11196,11 @@ return Bun.serve({
         if (typeof payload?.receipt_id !== "string" || !payload.receipt_id || !taskNetId) {
           return withCors(req, Response.json({ ok: false, error: "receipt_id_required" }, { status: 400 }));
         }
-        if (!restAuth?.userId || (restAuth.networkId ? !task.from_node_id ||
-            nodeIdentity(restAuth.tokenId, restAuth.networkId)?.nodeId !== task.from_node_id :
-            !!task.from_node_id || restAuth.username !== task.from_name)) {
+        const canQueueCancel = restAuth?.userId && (restAuth.networkId
+          ? !!task.from_node_id && nodeIdentity(restAuth.tokenId, restAuth.networkId)?.nodeId === task.from_node_id
+          : (!task.from_node_id && restAuth.username === task.from_name)
+            || isRootHumanOriginator(db, task, restAuth.username));
+        if (!canQueueCancel) {
           return withCors(req, Response.json({ ok: false, error: "recall_sender_only" }, { status: 403 }));
         }
         revision = payload.receipt_id;
@@ -11210,6 +11219,50 @@ return Bun.serve({
       }
       evictTaskStageMemory(taskNetId, taskId);
       return withCors(req, Response.json(outcome));
+    }
+
+    // ── REST: whole-tree recall (#6915) ──
+    const taskTreeRecallMatch = url.pathname.match(/^\/api\/tasks?\/([^/]+)\/tree\/recall$/);
+    if (taskTreeRecallMatch && req.method === "POST") {
+      if (!restAuth?.userId || restAuth.networkId) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied" }, { status: 403 }));
+      }
+      let taskId: string;
+      try { taskId = decodeURIComponent(taskTreeRecallMatch[1] ?? ""); } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_task_id" }, { status: 400 }));
+      }
+      if (!taskId || taskId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_task_id" }, { status: 400 }));
+      }
+      const params: any[] = [taskId];
+      let sql = `SELECT ${TASK_REST_SELECT} FROM tasks WHERE task_id = ?1`;
+      sql = addAgentTimelineScope(sql, params, restScope, { from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id" });
+      sql += " LIMIT 1";
+      const root = db.get<any>(sql, ...params);
+      if (!root) {
+        return withCors(req, Response.json({ ok: false, error: "task_not_found", task_id: taskId }, { status: 404 }));
+      }
+      const taskNetId = typeof root.network_id === "string" && root.network_id ? root.network_id : singleNetworkId(restScope);
+      if (!canRestWriteNetwork(restAuth, taskNetId, isAdmin)) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied" }, { status: 403 }));
+      }
+      const role = taskNetId ? restCallerNetworkRole(restAuth, taskNetId) : null;
+      const isNetOwner = !!(taskNetId && db.get<any>(
+        "SELECT 1 FROM networks WHERE network_id = ?1 AND owner_id = ?2",
+        taskNetId, restAuth.userId,
+      ));
+      const isRootSender = !root.from_node_id && Boolean(restAuth.username) && String(root.from_name ?? "") === restAuth.username;
+      const isNetOwnerOrAdmin = isAdmin || isNetOwner || role === "owner" || role === "admin";
+      if (!isRootSender && !isNetOwnerOrAdmin) {
+        return withCors(req, Response.json({ ok: false, error: "recall_sender_only" }, { status: 403 }));
+      }
+      const result = recallTaskTree(db, {
+        scope: restScope,
+        root,
+        actor: restAuth.username || "admin",
+        onRecalled: (id, netId) => evictTaskStageMemory(netId, id),
+      });
+      return withCors(req, Response.json(result));
     }
 
     // ── REST: task tree aggregation (#6911) ──

@@ -11,27 +11,64 @@ export type QueueSource = Parameters<typeof eligibleQueueTask>[0] & {
 export type QueueReplacement = {
   closed?: QueueSnapshot;
   original: QueueSource; revision: string; target: string; transfer: boolean;
+  rootHumanDelegated?: boolean;
   body: { alias: string; network_id: string; task: string; priority: string; ttl_seconds: number;
+    parent_task_id?: string;
     meta: { client_request_id: string; source?: string } };
 };
 
+const delegatedSafeMeta = new Set(["auth_origin", "sender_is_node_owner", "source", "client_request_id", "parent_source", "write_scopes"]);
+const delegatedSafeSources = new Set(["dashboard-chat", "command-bar", "studio"]);
+const sensitiveContentRe = /(?:\/api\/files\/|\[Agent Network local attachments\]|-----BEGIN (?:\w+ )?PRIVATE KEY-----|Bearer\s+\S+|(?:api[_-]?key|token|password|secret|密钥|密码)\s*[:=：]\s*\S+)/i;
+
+function requestEligibleForReplacement(t: QueueSource, rootHumanDelegated: boolean): boolean {
+  if (!rootHumanDelegated) return plainRequest(t);
+  if (!t.content?.trim() || t.requires_response !== "reply" || /^\s*\//.test(t.content)) return false;
+  if (!t.meta_json) return true;
+  try {
+    const m = JSON.parse(t.meta_json);
+    return !!m && typeof m === "object" && !Array.isArray(m)
+      && (!m.source || delegatedSafeSources.has(String(m.source)))
+      && Object.keys(m).every(k => delegatedSafeMeta.has(k));
+  } catch { return false; }
+}
+
+function recipientChangeableForReplacement(t: QueueSource, rootHumanDelegated: boolean): boolean {
+  if (!rootHumanDelegated) return mayChangeRecipient(t);
+  return !!t.content && !sensitiveContentRe.test(t.content);
+}
+
+function waitingTransferableForReplacement(t: QueueSource, q: QueueSnapshot, rootHumanDelegated: boolean): boolean {
+  if (!rootHumanDelegated) return canTransferWaiting(t, q);
+  return eligibleQueueTask(t) && !!t.to_node_id
+    && q.guarded === true && !!q.receipt_id && q.phase === "attention" && !q.outcome
+    && Date.parse(q.deadline_at) > Date.now() && queueTaskExpiry(t) - Date.now() >= 1000
+    && requestEligibleForReplacement(t, true) && recipientChangeableForReplacement(t, true);
+}
+
 /** A public receipt ID is a revision, never a credential. The caller must already
  * be authorized to read the original, and pass the normal send path below. */
-export function prepareReplacement(t: QueueSource, input: unknown, transfer: boolean): QueueReplacement | null {
+export function prepareReplacement(
+  t: QueueSource,
+  input: unknown,
+  transfer: boolean,
+  opts?: { rootHumanDelegated?: boolean },
+): QueueReplacement | null {
+  const delegated = opts?.rootHumanDelegated === true;
   if (db.transactionalFeaturesRefusal || !t.network_id || !t.to_node_id || !input || typeof input !== "object") return null;
   const x = input as Record<string, unknown>;
   if (Object.keys(x).some(k => k !== "receipt_id" && k !== "confirm" && !(transfer && k === "target_node_id"))
     || x.confirm !== true || typeof x.receipt_id !== "string" || !x.receipt_id) return null;
   const slot = currentSlot(t);
-  if (!slot || slot.q.receipt_id !== x.receipt_id || !eligibleQueueTask(t) || !plainRequest(t)) return null;
+  if (!slot || slot.q.receipt_id !== x.receipt_id || !eligibleQueueTask(t) || !requestEligibleForReplacement(t, delegated)) return null;
   if (t.status === "failed") {
     if (slot.q.phase !== "not_started" || ![3, 5].includes(slot.s.phase_no)) return null;
-  } else if (!transfer || slot.s.phase_no !== 2 || !canTransferWaiting(t, slot.q)) return null;
+  } else if (!transfer || slot.s.phase_no !== 2 || !waitingTransferableForReplacement(t, slot.q, delegated)) return null;
   const remaining = Math.floor((queueTaskExpiry(t) - Date.now()) / 1000);
   if (!Number.isFinite(remaining) || remaining < 1) return null;
   const target = transfer ? x.target_node_id : t.to_node_id;
   if (typeof target !== "string" || !target || target.length > 200 ||
-    (transfer && (target === t.to_node_id || !mayChangeRecipient(t)))) return null;
+    (transfer && (target === t.to_node_id || !recipientChangeableForReplacement(t, delegated)))) return null;
   const recipient = db.get<{ alias: string }>("SELECT alias FROM sessions WHERE network_id=?1 AND node_id=?2", t.network_id, target);
   if (!recipient?.alias) return null;
   const meta = t.meta_json ? JSON.parse(t.meta_json) : null;
@@ -39,9 +76,10 @@ export function prepareReplacement(t: QueueSource, input: unknown, transfer: boo
     typeof meta.client_request_id === "string" && /^dreq_[a-f0-9]{32}$/.test(meta.client_request_id);
   // Reusing the revision makes a retransmitted confirmation idempotent even after
   // the HTTP response is lost. It cannot address a different recipient.
-  return { original: t, revision: x.receipt_id, target, transfer, body: {
+  return { original: t, revision: x.receipt_id, target, transfer, ...(delegated ? { rootHumanDelegated: true } : {}), body: {
     alias: recipient.alias, network_id: t.network_id, task: t.content, priority: t.priority,
     ttl_seconds: Math.min(86400, remaining),
+    ...(t.parent_task_id ? { parent_task_id: t.parent_task_id } : {}),
     meta: { client_request_id: "dreq_" + x.receipt_id.replaceAll("-", ""),
       ...(interactive ? { source: "dashboard-chat" } : {}) },
   } };
@@ -50,9 +88,10 @@ export function prepareReplacement(t: QueueSource, input: unknown, transfer: boo
 /** Run inside the same transaction as creation of the replacement task and its inbox row. */
 export function takeReplacement(plan: QueueReplacement): boolean {
   const prev = plan.original;
+  const delegated = plan.rootHumanDelegated === true;
   const lock = db.dialect === "postgres" ? " FOR UPDATE" : "";
   const t = db.get<QueueSource>("SELECT * FROM tasks WHERE task_id=?1 AND network_id=?2" + lock, prev.task_id, prev.network_id);
-  if (!t || t.status !== prev.status || !eligibleQueueTask(t) || !plainRequest(t) ||
+  if (!t || t.status !== prev.status || !eligibleQueueTask(t) || !requestEligibleForReplacement(t, delegated) ||
       t.content !== prev.content || t.priority !== prev.priority || t.from_name !== prev.from_name ||
       t.from_node_id !== prev.from_node_id || t.to_node_id !== prev.to_node_id || t.meta_json !== prev.meta_json ||
       t.expires_at !== prev.expires_at || queueTaskExpiry(t) - Date.now() < 1000) return false;
@@ -60,7 +99,7 @@ export function takeReplacement(plan: QueueReplacement): boolean {
   if (!slot || slot.q.receipt_id !== plan.revision) return false;
   const waiting = t.status !== "failed";
   if (waiting) {
-    if (!plan.transfer || slot.s.phase_no !== 2 || !canTransferWaiting(t, slot.q) || !pendingQueueDelivery(t, slot.s)) return false;
+    if (!plan.transfer || slot.s.phase_no !== 2 || !waitingTransferableForReplacement(t, slot.q, delegated) || !pendingQueueDelivery(t, slot.s)) return false;
   } else if (slot.s.phase_no !== 3 || slot.q.phase !== "not_started") return false;
   const receiver = db.get<{ status: string }>(
     "SELECT status FROM sessions WHERE node_id = ?1 AND network_id = ?2 AND alias = ?3" + lock,

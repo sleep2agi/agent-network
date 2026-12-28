@@ -183,10 +183,7 @@ export function buildTaskTree(
 
   for (let depth = 1; depth <= maxDepth && frontier.length > 0; depth++) {
     const remaining = maxNodes - collected.length;
-    if (remaining <= 0) {
-      truncated = true;
-      break;
-    }
+    if (remaining <= 0) break;
     const params: unknown[] = [...frontier];
     const inClause = frontier.map((_, i) => `?${i + 1}`).join(", ");
     let sql = `SELECT ${TASK_REST_SELECT} FROM tasks WHERE parent_task_id IN (${inClause})`;
