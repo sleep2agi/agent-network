@@ -452,6 +452,11 @@ import {
   type StartGrantBinding,
 } from "./runtime/multi-session-studio";
 import { collectWorkerTurn, isParallelSettings, parallelAttachmentInputs, parallelSnapshot, sessionTarget, supportsParallelWorkspace, type ParallelInputs } from "./runtime/parallel-sessions";
+import {
+  augmentMultiSessionSnapshotForTimedOutTurn,
+  matchesTimedOutInterruptTarget,
+  resolveCodexTimeoutOccupancy,
+} from "./runtime/codex-app-server/timeout-occupancy";
 import type { ResolveResult } from "./runtime/fetch-attachment";
 import { shouldSkipTerminalTask } from "./runtime/terminal-task-guard";
 import {
@@ -2987,7 +2992,7 @@ const register = async () => {
     model: (RUNTIME === "grok" ? grokEffectiveModel : RUNTIME === "opencode" ? opencodeEffectiveModel : RUNTIME === "antigravity" ? agyEffectiveModel : undefined) || MODEL || undefined,
     network_id: NETWORK_ID || undefined,
     host: getHostTelemetry(),
-    process_telemetry: getProcessTelemetry(),
+    process_telemetry: { ...getProcessTelemetry(), in_flight_count: Math.max(getInFlightCount(), activeCodexTimedOutTurn() ? 1 : 0) },
     external_schedules: readExternalSchedulesSnapshot(configFilePath, undefined, {
       ownerControlEnabled: OWNER_SCHEDULE_CONTROL_ENABLED,
       ownerNodeId: NODE_ID || undefined,
@@ -3317,6 +3322,11 @@ const isExternalSecretServer = (): boolean =>
   (RUNTIME === "opencode" && Boolean(fileConfig.opencodeSharedServerUrl || (fileConfig as any).opencodeBorrowedV1))
   || (RUNTIME === "codex-app-server" && Boolean((fileConfig as { codexAppServerUrl?: string }).codexAppServerUrl || process.env.ANET_CODEX_APP_SERVER_URL));
 
+const activeCodexTimedOutTurn = () =>
+  RUNTIME === "codex-app-server"
+    ? (codexAppServerSessionManager.current()?.bridge.getTimedOutActiveTurn() ?? null)
+    : null;
+
 const reportStatus = async (rawStatus: string, rawTask?: string) => {
   // #667 — idle with nothing running writes the warning, or omits task.
   // Register, not this path, sends "" once to clear a leftover warning.
@@ -3326,22 +3336,32 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
   // this text.
   // Snapshot before awaiting liveAlias: a second identical message may start meanwhile.
   const current = activeTurnReports.at(-1);
-  const activeTaskId = rawStatus === "working" && rawTask === current?.task ? current?.taskId : null;
-  const hintedTask = projectDirTask(rawStatus, rawTask);
+  // #6948 — Never report fake idle / in_flight=0 while a timed-out codex-app-server turn still occupies Slot 1.
+  const timedOutCodexTurn = activeCodexTimedOutTurn();
+  const occupied = resolveCodexTimeoutOccupancy({
+    rawStatus,
+    rawTask,
+    rawInFlight: getInFlightCount(),
+    timedOutTurn: timedOutCodexTurn,
+  });
+  const activeTaskId = occupied.occupiedByTimedOutTurn
+    ? (occupied.status === "working" && rawTask === current?.task ? current?.taskId : occupied.taskId)
+    : (rawStatus === "working" && rawTask === current?.task ? current?.taskId : null);
+  const hintedTask = projectDirTask(occupied.status, occupied.task);
   lastReportedStatus = { status: rawStatus, task: rawTask };
   const alias = await liveAlias();
   const health = currentNodeHealth();
   // #448 —— 登录态 revoked/expired 的节点不能接活:idle 报成 error 并写明「本节点 CODEX_HOME 要重新登录」。
   const gated = health
-    ? gateStatusOnModelAuth(rawStatus, hintedTask, health.model_auth, NODE_CODEX_HOME)
-    : { status: rawStatus, task: hintedTask };
+    ? gateStatusOnModelAuth(occupied.status, hintedTask, health.model_auth, NODE_CODEX_HOME)
+    : { status: occupied.status, task: hintedTask };
   // #672 — caller text and in-flight reports keep sessions.task. The hint
   // is published only once the task is no longer running (idle, no caller text).
   const { status, task: baseTask } = claudeAuthStatusReport({
     status: gated.status,
     task: gated.task,
-    callerTask: rawTask,
-    inFlight: getInFlightCount(),
+    callerTask: occupied.task,
+    inFlight: occupied.inFlight,
     loginDead: claudeLoginDead,
   });
   const activeMissingSecretKeys = [...missingRespawnSecretKeys].filter((k) => !process.env[k]).sort();
@@ -3354,7 +3374,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
   const unavailableModels = unavailableModelsForSkippedProviders(opencodeSkippedProviders, opencodeEffectiveModel || MODEL);
   // #5867: Keep exact missing secret key names OUT of sessions.task (visible to normal members/viewers);
   // surface a key-name-free status message here and publish exact names only in admin-gated config_snapshot.
-  const task = !baseTask && status === "idle" && getInFlightCount() === 0
+  const task = !baseTask && status === "idle" && occupied.inFlight === 0
     ? (activeMissingSecretKeys.length > 0 || unavailableModels.length > 0
       ? (unavailableModels.length > 0
         ? (hasRevokedMissingKey && !hasNeverSetMissingKey
@@ -3400,7 +3420,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     // Hubs ignore this optional top-level flag. No extra timer or network call.
     ...(rawStatus !== "offline" && sseSelfHeal.shouldReportRetry() ? { sse_retry: true } : {}),
     os_user: collectOsUser() ?? undefined,
-    ...(activeTaskId && task === rawTask ? { task_id: activeTaskId } : {}),
+    ...(activeTaskId && (task === rawTask || occupied.occupiedByTimedOutTurn) ? { task_id: activeTaskId } : {}),
     // #1510 —— 每次上报都重新报一次 transport(Hub 侧「每份 report 重新测一次」的要求)。
     // 我是怎么连到 Hub 的(loopback / https / plain)：Hub 的传输闸门靠这一格判
     // 「能不能把密钥转发给这个节点」；没它，闸门没有判据(现网 369 个会话全为空)。
@@ -3430,7 +3450,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     channels: JSON.stringify(channelSpecs),
     network_id: NETWORK_ID || undefined,
     host: getHostTelemetry(),
-    process_telemetry: getProcessTelemetry(),
+    process_telemetry: { ...getProcessTelemetry(), in_flight_count: occupied.inFlight },
     external_schedules: readExternalSchedulesSnapshot(configFilePath, undefined, {
       ownerControlEnabled: OWNER_SCHEDULE_CONTROL_ENABLED,
       ownerNodeId: NODE_ID || undefined,
@@ -3485,8 +3505,11 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // #5125 续 —— 上报本节点的工作目录（Hub 的 fork 向导要显示「与源节点共用目录」）。
       // 放快照顶层而不是 flags：flags 参与 config content-match，加键会让旧 Hub 的比对漂移。
       ...workdirSnapshotField(process.cwd()),
-      multi_session: parallelSnapshot(resolveMultiSessionConfig(fileConfig.flags),
-        supportsParallelRuntime(), parallelWorkspaceReady(), nodeMultiSessionStudio?.studio, RUNTIME),
+      multi_session: augmentMultiSessionSnapshotForTimedOutTurn(
+        parallelSnapshot(resolveMultiSessionConfig(fileConfig.flags),
+          supportsParallelRuntime(), parallelWorkspaceReady(), nodeMultiSessionStudio?.studio, RUNTIME),
+        timedOutCodexTurn,
+      ),
       // #6140 —— 数字员工托管档案（有 ANET_MANAGED_PROFILE 块时才上报；无托管块时完全省略该键）
       ...managedProfileSnapshotField(managedProfileReader.read()),
       // CLI 在等选项（只读观测，不改行为）
@@ -4816,6 +4839,25 @@ async function ensureCodexAppServerSession(): Promise<
       }
       codexQuotaMonitor?.applyNotification(params);
     });
+    // #6948 — Keep Hub status honest during timed-out turns, surface resumed activity, and clear on completion.
+    let lastTimedOutResumeReportAt = 0;
+    opened.bridge.on("timed_out_turn_marked", (ev: { taskId?: string; turnId?: string }) => {
+      lastTimedOutResumeReportAt = 0;
+      warn(`[codex-app-server] turn timed out but still active task=${ev?.taskId ?? "?"} turn=${ev?.turnId ?? "?"}; keeping occupied status`);
+      void reportStatus("working").catch(() => {});
+    });
+    opened.bridge.on("timed_out_turn_resumed", (ev: { taskId?: string; turnId?: string; kind?: string }) => {
+      const now = Date.now();
+      if (now - lastTimedOutResumeReportAt < 15_000) return;
+      lastTimedOutResumeReportAt = now;
+      log(`[codex-app-server] timed-out turn resumed activity task=${ev?.taskId ?? "?"} turn=${ev?.turnId ?? "?"} kind=${ev?.kind ?? "progress"}`);
+      void reportStatus("working").catch(() => {});
+    });
+    opened.bridge.on("timed_out_turn_finished", (ev: { taskId?: string; turnId?: string; status?: string }) => {
+      lastTimedOutResumeReportAt = 0;
+      log(`[codex-app-server] timed-out turn finished task=${ev?.taskId ?? "?"} turn=${ev?.turnId ?? "?"} status=${ev?.status ?? "completed"}; slot unlocked`);
+      if (activeTurnReports.length === 0) void reportStatus("idle").catch(() => {});
+    });
     // #461 —— 共存拓扑没有 exit 事件(app-server 不是我们的子进程):ws 被对端断开(1006)就当它可能没了。
     opened.client.on("close", (ev: { code?: number }) => {
       if (codexWatchdogStopping || codexHotReloadGuard.isIntentionalStop(opened)) return;
@@ -4838,7 +4880,7 @@ async function ensureCodexAppServerSession(): Promise<
 if (isCodexHubProviderRuntime() && fileConfig.role !== "host_supervisor") {
   codexProviderReloader = createCodexProviderReloader({
     canHotReload: () => isCodexEmbeddedControllableAppServer(),
-    isBusy: () => activeTurnReports.length > 0 || Boolean(activeTurnTask),
+    isBusy: () => activeTurnReports.length > 0 || Boolean(activeTurnTask) || Boolean(activeCodexTimedOutTurn()),
     getHubProvider: () => codexHubProviderState,
     getEffectiveModel: () => currentCodexEffectiveModel(),
     clearCatalogCache: () => {
@@ -10240,7 +10282,23 @@ async function executeTurnInterrupt(
     const owner = target && [...activeStopTurns].find(row => row.taskId === target);
     const entry = target && [...activeStudioDeliveryControllers.values()].find(row => row.taskId === target);
     const missing = { ok: false, interrupted: false, reason: "no_active_turn" };
-    if (!entry || !owner || entry.controller.signal.aborted) return missing;
+    if (!entry || !owner || entry.controller.signal.aborted) {
+      // #6948 — Slot 1 JS delivery may have exited on response timeout while codex-app-server turn still runs.
+      if (RUNTIME === "codex-app-server") {
+        const session = codexAppServerSessionManager.current();
+        const timedOut = session?.bridge.getTimedOutActiveTurn() ?? null;
+        if (session && matchesTimedOutInterruptTarget(timedOut, selector)) {
+          const end = session.steerController?.beginInterrupt(timedOut.turnId);
+          let stopped = false;
+          try {
+            const result = await session.bridge.interruptActiveTurn(timedOut.turnId);
+            stopped = result.interrupted === true;
+            return result;
+          } finally { end?.(stopped); }
+        }
+      }
+      return missing;
+    }
     const primary = slots.find(row => row.slot === 1)?.taskId === target;
     if (primary && RUNTIME === "codex-app-server") {
       const session = codexAppServerSessionManager.current();
