@@ -67,7 +67,9 @@ import { ensureNetworkRulesOnce, readNetworkRules, writeNetworkRules } from "./n
 import { deriveTeamRulesView } from "./team-rules-status.js";
 import { recentNodeIdentityConflicts } from "./node-identity-conflict.js";
 import { DAEMON_RECONNECT_GRACE_MS, daemonUnreachable } from "./daemon-reachability.js";
-import { createSSEStream, createNetworkObserverStream, createUserEventStream, pushEvent, pushNetworkObserverEvent, getSSEStats, PRINTABLE_OBSERVER_KEY_PREFIX, closeUserStreamsInNetwork, getUserPresence, onUserPresenceChange, pushUserEventToNetwork, taskStreamTimes, taskStreamVersion } from "./push.js";
+import { createSSEStream, createNetworkObserverStream, createUserEventStream, pushEvent, pushNetworkObserverEvent, getSSEStats, PRINTABLE_OBSERVER_KEY_PREFIX, closeUserStreamsInNetwork, getUserPresence, onUserPresenceChange, pushUserEventToNetwork, taskStreamTimes, taskStreamVersion, tryReserveNetworkSseSlot } from "./push.js";
+import { checkAndConsumeDailyTaskQuota, checkAndConsumeStorageQuota, checkNetworkNotFrozen, checkStorageQuotaPreview, ensureTenantQuotaSchema, getNetworkCloudQuotaSummary, getTierQuotaLimits, isTenantQuotasEnabled, publicQuotaErrorBody, resolveNetworkTier } from "./tenant-quotas.js";
+import { cloudTenantRateMonitor, handleAdminCloudRequest, recordTenantQuotaDenial } from "./tenant-rest.js";
 import { enterMcpInflight, leaveMcpInflight, getMcpInflightStats } from "./mcp-inflight.js";
 import { eventLoopStats, startEventLoopLagMonitor } from "./event-loop-lag.js";
 import { aliasBaselineRefreshState, refreshAliasBaseline } from "./alias-baseline.js";
@@ -2589,6 +2591,26 @@ function patrolDeliveredStaleTasks(): void {
 // would swallow a legitimate `0`. Same for hostname.
 export function bootServer(opts?: { port?: number; hostname?: string; voiceRealtimeStreamPost?: RealtimeStreamPost }): ReturnType<typeof Bun.serve> {
 ensureSessionRequestsTable(db);   // #4821 只读 session 请求通道（daemon 拉、Hub 存结果）
+ensureTenantQuotaSchema(db);      // #6952 幂等建空表（默认关零行为变化）
+const guardNetworkSse = (req: Request, networkId: string | null | undefined): { ok: true; release?: () => void } | { ok: false; response: Response } => {
+  if (!networkId || !isTenantQuotasEnabled()) return { ok: true };
+  const freeze = checkNetworkNotFrozen(db, networkId);
+  if (!freeze.ok) return { ok: false, response: withCors(req, Response.json(publicQuotaErrorBody(freeze), { status: 403 })) };
+  const tier = resolveNetworkTier(db, networkId);
+  const limit = getTierQuotaLimits(tier).sse_limit;
+  const slot = tryReserveNetworkSseSlot(networkId, limit);
+  if (!slot.ok) {
+    cloudTenantRateMonitor.recordQuotaHit("sse_connections");
+    return {
+      ok: false,
+      response: withCors(req, Response.json({
+        ok: false, error: "quota_exceeded", quota: "sse_connections", quota_kind: "sse_connections",
+        limit, used: slot.active, tier, upgrade_hint: "anet_plan_pro",
+      }, { status: 429 })),
+    };
+  }
+  return { ok: true, release: slot.release };
+};
 const nodeSessionControl = createNodeSessionControlRelay();
 const voiceControl = createVoiceControlRelay();
 let boundLocalPort = opts?.port ?? PORT;
@@ -2782,6 +2804,8 @@ const served = Bun.serve({
       }
       const streamDenied = restNodeDenied(req, authCtx, "SSE /events/network/:id", (id) => streamVerdict(id, "network"));
       if (streamDenied) return streamDenied;
+      const obsSse = guardNetworkSse(req, observedNetId);
+      if (!obsSse.ok) return obsSse.response;
       // 多用户 Agent 权限:受限成员收到自己是一端的路由事件,以及授权 Agent 时间线上的事件
       // (#563:与 /api/tasks 的 addAgentTimelineScope 同一判据 —— 一端是看得见的 Agent,另一端是
       // 看得见的 Agent 或不是本网络任何 Agent;另一端是看不见的 Agent 的事件不推)。
@@ -2805,6 +2829,8 @@ const served = Bun.serve({
         return createNetworkObserverStream(observedNetId, {
           subscriberUserId: authCtx.userId,
           eventTransform: createSseModelRedactor(observedNetId, modelVisibilityCallerFromAuth(authCtx)),
+          onClose: obsSse.release,
+          signal: req.signal,
           eventFilter: (event) => {
             if (event.from === me || event.to === me) return true;
             if (collides) return false;
@@ -2820,6 +2846,8 @@ const served = Bun.serve({
       return createNetworkObserverStream(observedNetId, {
         subscriberUserId: authCtx.userId,
         eventTransform: createSseModelRedactor(observedNetId, modelVisibilityCallerFromAuth(authCtx)),
+        onClose: obsSse.release,
+        signal: req.signal,
       });
     }
 
@@ -2846,10 +2874,14 @@ const served = Bun.serve({
       if (!role) {
         return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       }
+      const userSse = guardNetworkSse(req, networkId);
+      if (!userSse.ok) return userSse.response;
       return withCors(
         req,
         createUserEventStream(networkId, authCtx.userId, decisionHandshake(networkId, authCtx.userId), {
           eventTransform: createSseModelRedactor(networkId, { humanUserId: authCtx.userId }),
+          onClose: userSse.release,
+          signal: req.signal,
         }),
       );
     }
@@ -2874,7 +2906,9 @@ const served = Bun.serve({
           );
           if (!session) return withCors(req, Response.json({ ok: false, error: "session not in requested network" }, { status: 403 }));
         }
-        return createSSEStream(sessionName, scopedNetId);
+        const sse = guardNetworkSse(req, scopedNetId);
+        if (!sse.ok) return sse.response;
+        return createSSEStream(sessionName, scopedNetId, { onClose: sse.release, signal: req.signal });
       }
 
       // ── Path 2: ntok_ (network-bound agent token) — pre-#247 behavior preserved ──
@@ -2909,11 +2943,15 @@ const served = Bun.serve({
           && resolvedCaller.nodeId === streamNodeId
           && resolvedCaller.networkId === scopedNetId
         ) {
+          const sse = guardNetworkSse(req, scopedNetId);
+          if (!sse.ok) return sse.response;
           const info = nodeSubscriberInfo(req, server, authCtx.tokenId, sessionName, scopedNetId);
           if (!info.nodeId) info.nodeId = resolvedCaller.nodeId;
-          return createSSEStream(sessionName, scopedNetId, { node: info });
+          return createSSEStream(sessionName, scopedNetId, { node: info, onClose: sse.release, signal: req.signal });
         }
-        return createSSEStream(sessionName, scopedNetId);
+        const sse = guardNetworkSse(req, scopedNetId);
+        if (!sse.ok) return sse.response;
+        return createSSEStream(sessionName, scopedNetId, { onClose: sse.release, signal: req.signal });
       }
 
       // ── Path 3 (#247): utok_ (user token, dashboard SSE path) — 4 gates ──
@@ -2963,7 +3001,9 @@ const served = Bun.serve({
             error: "channel not allowed: must be your username or an existing agent in your network"
           }, { status: 403 }));
         }
-        return createSSEStream(sessionName, scopedNetId);
+        const sse = guardNetworkSse(req, scopedNetId);
+        if (!sse.ok) return sse.response;
+        return createSSEStream(sessionName, scopedNetId, { onClose: sse.release, signal: req.signal });
       }
       // 多用户 Agent 权限:Agent 频道推的是**所有人**发给这个 Agent 的任务原文,
       // 受限成员即使被授权了这个 Agent 也不能订阅(他只该看到自己与它的往来,走自己的用户名频道)。
@@ -2984,7 +3024,9 @@ const served = Bun.serve({
           error: "channel not allowed: must be your username or an existing agent in your network"
         }, { status: 403 }));
       }
-      return createSSEStream(sessionName, scopedNetId);
+      const sse = guardNetworkSse(req, scopedNetId);
+      if (!sse.ok) return sse.response;
+      return createSSEStream(sessionName, scopedNetId, { onClose: sse.release, signal: req.signal });
     }
 
     // ── V3: License endpoints ──
@@ -3141,7 +3183,13 @@ const served = Bun.serve({
         : { kind: "user" };
       const show_model_info = getUserShowModelInfo(resolved.user.user_id);
       const default_network_id = resolveDefaultNetworkId(networks, resolved.networkId);
-      return withCors(req, Response.json({ ok: true, user: resolved.user, networks, current_network: resolved.networkId, default_network_id, credential, show_model_info }));
+      const rawCloudQuota = isTenantQuotasEnabled() && default_network_id
+        ? getNetworkCloudQuotaSummary(db, default_network_id)
+        : null;
+      const cloud_quota = rawCloudQuota
+        ? (isHubAdminCredential(resolved) ? rawCloudQuota : { ...rawCloudQuota, freeze_reason: null })
+        : undefined;
+      return withCors(req, Response.json({ ok: true, user: resolved.user, networks, current_network: resolved.networkId, default_network_id, credential, show_model_info, ...(cloud_quota ? { cloud_quota } : {}) }));
     }
 
     // #6655 (parent #6653 PR2) — Human user preferences (default show_model_info: true).
@@ -3409,7 +3457,8 @@ const served = Bun.serve({
         if (!body.network_id || !body.node_name) return withCors(req, Response.json({ ok: false, error: "network_id and node_name required" }, { status: 400 }));
         const result = createNetworkTokenForNode(resolved.user.user_id, body.network_id, body.node_name, body.node_id);
         if (result.ok) logAudit(resolved.user.user_id, resolved.user.username, "node_token_created", "network", body.network_id, body.node_name);
-        return withCors(req, Response.json(result, { status: result.ok ? 200 : 400 }));
+        const status = result.ok ? 200 : (result.error === "quota_exceeded" || result.error === "network_frozen" ? 403 : 400);
+        return withCors(req, Response.json(result, { status }));
       } catch (e: any) {
         return withCors(req, Response.json({ ok: false, error: e.message }, { status: 400 }));
       }
@@ -3590,7 +3639,8 @@ const served = Bun.serve({
       try {
         const body = await req.json() as any;
         const result = createNetwork(resolved.user.user_id, body.name, body.description);
-        return withCors(req, Response.json(result, { status: result.ok ? 200 : 400 }));
+        const status = result.ok ? 200 : (result.error === "quota_exceeded" || result.error === "network_frozen" ? 403 : 400);
+        return withCors(req, Response.json(result, { status }));
       } catch (e: any) {
         return withCors(req, Response.json({ ok: false, error: e.message }, { status: 400 }));
       }
@@ -4496,6 +4546,11 @@ const served = Bun.serve({
     if (url.pathname === "/api/plan" || url.pathname.startsWith("/api/plan/") || url.pathname === "/api/admin/plan" || url.pathname.startsWith("/api/admin/plan/")) {
       const planToken = requestToken(req, { allowQueryToken: false });
       return withCors(req, await handlePlanRestRequest({ req, url, rawToken: planToken }));
+    }
+
+    if (url.pathname === "/api/admin/cloud" || url.pathname.startsWith("/api/admin/cloud/")) {
+      const cloudAdminToken = requestToken(req, { allowQueryToken: false });
+      return withCors(req, await handleAdminCloudRequest({ req, url, rawToken: cloudAdminToken, db, resolveToken, isHubAdminCredential }));
     }
 
     // ── V3: Admin APIs (require auth) ──
@@ -7988,6 +8043,13 @@ const served = Bun.serve({
       if (!canRestWriteNetworkAsHuman(authCtx, uploadNetId, principal.kind === "admin-utok")) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied" }, { status: 403 }));
       }
+      if (uploadNetId && isTenantQuotasEnabled()) {
+        const preview = checkStorageQuotaPreview(db, { networkId: uploadNetId, bytes: Number(body.size) || 0 });
+        if (!preview.ok) {
+          recordTenantQuotaDenial(preview);
+          return withCors(req, Response.json(publicQuotaErrorBody(preview), { status: 403 }));
+        }
+      }
 
       // If no external storage is enabled for this network, instruct the client to use local /api/upload.
       if (!uploadNetId) {
@@ -8195,6 +8257,11 @@ const served = Bun.serve({
         if (!completed.ok) {
           return withCors(req, Response.json({ ok: false, error: completed.error, message: completed.message }, { status: completed.status }));
         }
+        if (isTenantQuotasEnabled()) {
+          const quota = checkAndConsumeStorageQuota(db, { networkId: entry.network_id, bytes: Number(entry.size) || 0 });
+          if (!quota.ok) { recordTenantQuotaDenial(quota); return withCors(req, Response.json(publicQuotaErrorBody(quota), { status: 403 })); }
+          cloudTenantRateMonitor.recordWrite(entry.network_id);
+        }
 
         const updated = { ...entry, status: "ready", uploaded_at: new Date().toISOString() };
         try {
@@ -8381,6 +8448,13 @@ const served = Bun.serve({
       if (!canRestWriteNetworkAsHuman(authCtx, uploadNetId, principal.kind === "admin-utok")) {
         return earlyReject(Response.json({ ok: false, error: "permission_denied" }, { status: 403 }));
       }
+      if (uploadNetId && isTenantQuotasEnabled()) {
+        const pre = checkStorageQuotaPreview(db, { networkId: uploadNetId, bytes: 0 });
+        if (!pre.ok) {
+          recordTenantQuotaDenial(pre);
+          return earlyReject(Response.json(publicQuotaErrorBody(pre), { status: 403 }));
+        }
+      }
 
       const contentType = req.headers.get("Content-Type") ?? "";
       if (!/^multipart\/form-data/i.test(contentType)) {
@@ -8413,6 +8487,14 @@ const served = Bun.serve({
           { ok: false, error: "payload_too_large", message: `Upload exceeds the ${MAX_UPLOAD_BYTES} byte limit`, limit_bytes: MAX_UPLOAD_BYTES, observed_bytes: file.size },
           { status: 413 },
         ));
+      }
+      if (uploadNetId && isTenantQuotasEnabled()) {
+        const storageQuota = checkAndConsumeStorageQuota(db, { networkId: uploadNetId, bytes: file.size });
+        if (!storageQuota.ok) {
+          recordTenantQuotaDenial(storageQuota);
+          return withCors(req, Response.json(publicQuotaErrorBody(storageQuota), { status: 403 }));
+        }
+        cloudTenantRateMonitor.recordWrite(uploadNetId);
       }
 
       const fileId = generateFileId();
@@ -9199,6 +9281,15 @@ const served = Bun.serve({
           persistent: persistentNeverConsumedExpiries(db, targetAlias, taskNetId ?? null),
         });
         if (!gate.ok) return reject(withCors(req, Response.json(gate, { status: 409 })));
+      }
+      // #6952 — Track 2 PR3 cloud daily task quota & network freeze guard (default OFF).
+      if (taskNetId && isTenantQuotasEnabled()) {
+        const taskQuota = checkAndConsumeDailyTaskQuota(db, { networkId: taskNetId });
+        if (!taskQuota.ok) {
+          recordTenantQuotaDenial(taskQuota);
+          return reject(withCors(req, Response.json(publicQuotaErrorBody(taskQuota), { status: 403 })));
+        }
+        cloudTenantRateMonitor.recordWrite(taskNetId);
       }
       // #500 step 2 — what is already queued on the target, read BEFORE this task is written (advice only, never blocks).
       const queueInfo = dispatchQueueInfo(targetAlias, taskNetId, target.session?.status, ttlSeconds);

@@ -22,7 +22,7 @@ export type TenantQuotaCheckResult =
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 const VALID_TIERS = new Set<string>(["free", "pro", "team"]);
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/g;
 const TIER_RANK: Record<TenantTier, number> = { free: 0, pro: 1, team: 2 };
 
 const DEFAULT_TIER_LIMITS: Record<TenantTier, Omit<TenantQuotaLimits, "tier">> = {
@@ -106,7 +106,12 @@ function envPositiveInt(env: NodeJS.ProcessEnv, key: string, fallback: number): 
   const raw = env[key]?.trim();
   if (!raw) return fallback;
   const parsed = Number(raw);
-  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
+  return Number.isFinite(parsed) && Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function safeNonNegInt(value: unknown, fallback: number, min = 0): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.floor(value));
 }
 
 export function normalizeTenantTier(raw: unknown): TenantTier | null {
@@ -198,6 +203,26 @@ function exceeded(quota_kind: TenantQuotaKind, limit: number, used: number, tier
   return { ok: false, error: "quota_exceeded", quota_kind, limit, used, tier, upgrade_hint: "anet_plan_pro" };
 }
 
+export function publicQuotaErrorBody(
+  res: Extract<TenantQuotaCheckResult, { ok: false }>,
+): Record<string, unknown> {
+  if (res.error === "network_frozen") return { ok: false, error: "network_frozen" };
+  return {
+    ok: false,
+    error: "quota_exceeded",
+    quota: res.quota_kind,
+    quota_kind: res.quota_kind,
+    limit: res.limit,
+    used: res.used,
+    tier: res.tier,
+    upgrade_hint: res.upgrade_hint,
+  };
+}
+
+export function quotaHttpStatus(res: Extract<TenantQuotaCheckResult, { ok: false }>): 403 | 429 {
+  return res.error === "quota_exceeded" && res.quota_kind === "sse_connections" ? 429 : 403;
+}
+
 export function checkNetworkNotFrozen(
   adapter: DbAdapter,
   networkId: string,
@@ -214,10 +239,12 @@ export function checkNetworkCreationQuota(
   input: { userId: string; env?: NodeJS.ProcessEnv },
 ): TenantQuotaCheckResult {
   const env = input.env ?? process.env;
+  if (!isTenantQuotasEnabled(env)) {
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).networks_limit, used: 0, enforced: false };
+  }
   const tier = resolveUserHighestTier(adapter, input.userId);
   const limits = getTierQuotaLimits(tier, env);
   const used = Number(adapter.get<{ cnt: number }>(TENANT_QUOTA_SQL.countOwnedNetworks, input.userId)?.cnt ?? 0);
-  if (!isTenantQuotasEnabled(env)) return { ok: true, tier, limit: limits.networks_limit, used, enforced: false };
   if (used + 1 > limits.networks_limit) return exceeded("networks", limits.networks_limit, used, tier);
   return { ok: true, tier, limit: limits.networks_limit, used, enforced: true };
 }
@@ -227,11 +254,13 @@ export function checkNodeQuota(
   input: { networkId: string; env?: NodeJS.ProcessEnv },
 ): TenantQuotaCheckResult {
   const env = input.env ?? process.env;
-  const tier = resolveNetworkTier(adapter, input.networkId);
-  const limits = getTierQuotaLimits(tier, env);
-  if (!isTenantQuotasEnabled(env)) return { ok: true, tier, limit: limits.nodes_limit, used: 0, enforced: false };
+  if (!isTenantQuotasEnabled(env)) {
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).nodes_limit, used: 0, enforced: false };
+  }
   const freeze = checkNetworkNotFrozen(adapter, input.networkId, env);
   if (!freeze.ok) return freeze;
+  const tier = resolveNetworkTier(adapter, input.networkId);
+  const limits = getTierQuotaLimits(tier, env);
   const used = Number(adapter.get<{ cnt: number }>(TENANT_QUOTA_SQL.countActiveNodes, input.networkId)?.cnt ?? 0);
   if (used + 1 > limits.nodes_limit) return exceeded("nodes", limits.nodes_limit, used, tier);
   return { ok: true, tier, limit: limits.nodes_limit, used, enforced: true };
@@ -242,12 +271,14 @@ export function checkSseConnectionQuota(
   input: { networkId: string; activeConnections: number; env?: NodeJS.ProcessEnv },
 ): TenantQuotaCheckResult {
   const env = input.env ?? process.env;
-  const tier = resolveNetworkTier(adapter, input.networkId);
-  const limits = getTierQuotaLimits(tier, env);
-  const used = Math.max(0, Math.floor(input.activeConnections));
-  if (!isTenantQuotasEnabled(env)) return { ok: true, tier, limit: limits.sse_limit, used, enforced: false };
+  const used = safeNonNegInt(input.activeConnections, 0, 0);
+  if (!isTenantQuotasEnabled(env)) {
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).sse_limit, used, enforced: false };
+  }
   const freeze = checkNetworkNotFrozen(adapter, input.networkId, env);
   if (!freeze.ok) return freeze;
+  const tier = resolveNetworkTier(adapter, input.networkId);
+  const limits = getTierQuotaLimits(tier, env);
   if (used + 1 > limits.sse_limit) return exceeded("sse_connections", limits.sse_limit, used, tier);
   return { ok: true, tier, limit: limits.sse_limit, used, enforced: true };
 }
@@ -257,10 +288,9 @@ export function checkAndConsumeDailyTaskQuota(
   input: { networkId: string; increment?: number; now?: Date; env?: NodeJS.ProcessEnv },
 ): TenantQuotaCheckResult {
   const env = input.env ?? process.env;
-  const inc = Math.max(1, Math.floor(input.increment ?? 1));
+  const inc = safeNonNegInt(input.increment, 1, 1);
   if (!isTenantQuotasEnabled(env)) {
-    const tier = resolveNetworkTier(adapter, input.networkId);
-    return { ok: true, tier, limit: getTierQuotaLimits(tier, env).tasks_daily_limit, used: 0, enforced: false };
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).tasks_daily_limit, used: 0, enforced: false };
   }
   const now = input.now ?? new Date();
   const day = utcDayKey(now);
@@ -278,15 +308,33 @@ export function checkAndConsumeDailyTaskQuota(
   });
 }
 
+export function checkStorageQuotaPreview(
+  adapter: DbAdapter,
+  input: { networkId: string; bytes: number; env?: NodeJS.ProcessEnv },
+): TenantQuotaCheckResult {
+  const env = input.env ?? process.env;
+  const bytes = safeNonNegInt(input.bytes, 0, 0);
+  if (!isTenantQuotasEnabled(env)) {
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).storage_limit_bytes, used: 0, enforced: false };
+  }
+  const freeze = checkNetworkNotFrozen(adapter, input.networkId, env);
+  if (!freeze.ok) return freeze;
+  const tier = resolveNetworkTier(adapter, input.networkId);
+  const limits = getTierQuotaLimits(tier, env);
+  const row = adapter.get<{ total_bytes: number }>(TENANT_QUOTA_SQL.sumStorageBytes, input.networkId);
+  const used = Number(row?.total_bytes ?? 0);
+  if (used + bytes > limits.storage_limit_bytes) return exceeded("storage_bytes", limits.storage_limit_bytes, used, tier);
+  return { ok: true, tier, limit: limits.storage_limit_bytes, used, enforced: true };
+}
+
 export function checkAndConsumeStorageQuota(
   adapter: DbAdapter,
   input: { networkId: string; bytes: number; now?: Date; env?: NodeJS.ProcessEnv },
 ): TenantQuotaCheckResult {
   const env = input.env ?? process.env;
-  const bytes = Math.max(0, Math.floor(input.bytes));
+  const bytes = safeNonNegInt(input.bytes, 0, 0);
   if (!isTenantQuotasEnabled(env)) {
-    const tier = resolveNetworkTier(adapter, input.networkId);
-    return { ok: true, tier, limit: getTierQuotaLimits(tier, env).storage_limit_bytes, used: 0, enforced: false };
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).storage_limit_bytes, used: 0, enforced: false };
   }
   const now = input.now ?? new Date();
   const day = utcDayKey(now);

@@ -63,6 +63,8 @@ import { noteModelAuthHealth } from "./model-auth-notify.js";
 import { COMPACT_ALIAS_LIMIT, parseAliasFilter } from "./alias-filter.js";
 import { createHash } from "node:crypto";
 import { activeNodeTokenIds, revokeNodeTokens } from "./node-token-identity.js";
+import { checkAndConsumeDailyTaskQuota, checkNodeQuota, isTenantQuotasEnabled, publicQuotaErrorBody } from "./tenant-quotas.js";
+import { cloudTenantRateMonitor, recordTenantQuotaDenial } from "./tenant-rest.js";
 import { observeToolsCallRejections } from "./mcp-rejection-log.js";
 import { db, uuidv4, logTaskEvent, chainReplyToParent, hashToken, generateId, generateNetworkToken, syncScheduledRunForTask } from "./db.js";
 import { pgUtcTimestamptz } from "./db-adapter.js";
@@ -2760,6 +2762,15 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         }
       }
       const resolvedActualTo = actualTo(target, effectiveNetId);
+      // #6952 — Track 2 PR3 cloud daily task quota & network freeze guard (default OFF).
+      if (effectiveNetId && isTenantQuotasEnabled()) {
+        const quota = checkAndConsumeDailyTaskQuota(db, { networkId: effectiveNetId });
+        if (!quota.ok) {
+          recordTenantQuotaDenial(quota);
+          return { content: [{ type: "text" as const, text: JSON.stringify(publicQuotaErrorBody(quota)) }] };
+        }
+        cloudTenantRateMonitor.recordWrite(effectiveNetId);
+      }
       // #500 step 2 — what is already queued on the target, read BEFORE this task is written (advice only, never blocks).
       const queueInfo = dispatchQueueInfo(targetAlias, effectiveNetId, target.session?.status, ttl_seconds || 3600);
       // 事务：inbox + tasks 双写 + 触碰目标 session 的 task/updated_at（让
@@ -6089,6 +6100,14 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const callerRole = callerNetworkRole(effectiveNetId);
         if (callerRole !== "admin" && callerRole !== "owner") {
           return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "insufficient_role_for_create_node", required_role: "admin", caller_role: callerRole }) }] };
+        }
+      }
+      // #6952 — Track 2 PR3 cloud node quota & network freeze guard (default OFF).
+      if (effectiveNetId && isTenantQuotasEnabled()) {
+        const quota = checkNodeQuota(db, { networkId: effectiveNetId });
+        if (!quota.ok) {
+          recordTenantQuotaDenial(quota);
+          return { content: [{ type: "text" as const, text: JSON.stringify(publicQuotaErrorBody(quota)) }] };
         }
       }
 
