@@ -14,13 +14,15 @@ cp .env.example .env
 # Edit .env with strong random values (e.g. `openssl rand -hex 24`) — never commit .env.
 # Note: use an alphanumeric/hex POSTGRES_PASSWORD, or URL-encode special characters (`@`, `:`, `%`, `/`, `#`) in DATABASE_URL.
 # Keep COMMHUB_PG_EXPERIMENTAL=1 (required by PostgreSQL transactional features / Plan)
-# and COMMHUB_TRUSTED_PROXY_IPS aligned with the internal Caddy bridge CIDR.
+# and COMMHUB_TRUSTED_PROXY_IPS / RELAY_TRUSTED_PROXY_IPS aligned with the internal Caddy bridge CIDR.
+# Set RELAY_SIGNING_SECRET and COMMHUB_TUNNEL_SECRET to the same strong random hex value (no hardcoded defaults).
+# Optional Google OAuth (`GOOGLE_OAUTH_*`) and Phone SMS OTP (`SMS_PROVIDER` / `SMS_WEBHOOK_*` / `ALIYUN_SMS_*`) remain disabled fail-closed when left empty.
 # Set DNS_PROVIDER=vercel (default for anet.sh) or cloudflare with your DNS_API_TOKEN.
 chmod 600 .env
 docker compose up -d --build
 ```
 
-All three application images (`Dockerfile.hub`, `Dockerfile.relay`, and `Dockerfile.caddy` with both `vercel` and `cloudflare` DNS-01 plugins) are built reproducibly from pinned base tags (`oven/bun:1.3.14`, `caddy:2.8.4-builder`, `caddy:2.8.4-alpine`).
+All three application images (`Dockerfile.hub`, `Dockerfile.relay`, and `Dockerfile.caddy` with pinned `caddy-dns/vercel@v0.0.2` and `caddy-dns/cloudflare@v0.1.0` DNS-01 plugins) are built reproducibly from pinned base tags (`oven/bun:1.3.14`, `caddy:2.8.4-builder`, `caddy:2.8.4-alpine`) and lockfile-backed dependency installs (`server/package-lock.json` via `--frozen-lockfile`). The `relay-server` mounts a persistent `relay_data` volume at `/var/lib/anet-relay` (`RELAY_REGISTRY_PATH=/var/lib/anet-relay/registry.json`) so Pro fixed subdomain ownership and 30-day anti-squatting cooling windows survive container restarts.
 
 Verify health locally on the host:
 
@@ -63,7 +65,7 @@ Because state lives solely in PostgreSQL 16 + uploads volume and TLS is managed 
    docker compose build
    docker compose up -d postgres
    ```
-3. Pre-sync historical uploads (`rsync -az` from `<SOURCE_SG_IP>` to `<TARGET_HK_IP>`).
+3. Pre-sync historical uploads and `relay_data` (`registry.json`) via `rsync -az` from `<SOURCE_SG_IP>` to `<TARGET_HK_IP>`.
 
 ### T-5m: Freeze Writes, Final `pg_dump`, Restore on HK
 1. On Singapore (`<SOURCE_SG_IP>`), stop write traffic while keeping PostgreSQL running:

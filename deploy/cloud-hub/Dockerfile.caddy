@@ -1,9 +1,9 @@
-# Caddy 2.8.4 with Vercel & Cloudflare DNS-01 plugins for automatic wildcard *.h.anet.sh TLS.
+# Caddy 2.8.4 with pinned Vercel & Cloudflare DNS-01 plugins (libdns v0.2 compatible) for wildcard *.h.anet.sh TLS.
 FROM caddy:2.8.4-builder AS builder
 
 RUN xcaddy build \
-    --with github.com/caddy-dns/vercel \
-    --with github.com/caddy-dns/cloudflare
+    --with github.com/caddy-dns/vercel@v0.0.2 \
+    --with github.com/caddy-dns/cloudflare@v0.1.0
 
 FROM caddy:2.8.4-alpine
 
