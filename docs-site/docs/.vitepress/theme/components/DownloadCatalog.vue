@@ -59,6 +59,8 @@ const catalog = shallowRef<Catalog>(frontmatter.value.downloadCatalog)
 const refreshFailed = ref(false)
 const currentPlatform = ref('')
 const isIos = computed(() => currentPlatform.value === 'ios')
+const isPhone = computed(() => isIos.value || currentPlatform.value === 'android')
+const isLinux = computed(() => currentPlatform.value === 'linux')
 const selectedOs = ref<DesktopOs>('macos')
 
 const t = (cn: string, en: string) => zh.value ? cn : en
@@ -319,7 +321,11 @@ const arch = (a: Asset) => {
   return a.architecture
 }
 const size = (a: Asset) => a.bytes ? Math.max(0.1, Math.round(a.bytes / 100000) / 10) + ' MB' : ''
-const version = (a: Asset) => 'v' + (a.version || catalog.value.version)
+// Android releases can advance independently of the desktop catalog.
+const version = (a: Asset) => {
+  if (a.kind === 'apk' && !a.version) return ''
+  return 'v' + (a.version || catalog.value.version)
+}
 const meta = (a: Asset) => [version(a), arch(a), fileType(a), size(a)].filter(Boolean).join(' · ')
 
 // Preserve the catalog order (EXE before MSI). Never promote an audit archive or a test build.
@@ -331,6 +337,7 @@ const systems = computed(() => labels.value.map(system => {
 const available = computed(() => systems.value.filter(s => s.main))
 const unavailable = computed(() => systems.value.filter(s => !s.main))
 const recommended = computed(() => available.value.find(s => s.id === currentPlatform.value))
+const selfHosting = computed(() => withBase(t('/deploy/clean-server', '/en/deploy/clean-server')))
 const verifier = ref<InstanceType<typeof WindowsFileCheck>>()
 const checkable = computed(() => catalog.value.platforms.find(s => s.id === 'windows')?.assets.filter(a =>
   a.role === 'install' && a.version === catalog.value.version && ['nsis', 'msi'].includes(a.kind)
@@ -388,18 +395,28 @@ onMounted(() => {
       <div class="wrap intro">
         <div class="pitch">
           <div v-if="isIos" class="release"><span>iPhone / iPad</span> iOS / iPadOS 16.4+</div>
+          <div v-else-if="currentPlatform === 'android'" class="release">
+            <span>Android</span> {{ recommended ? version(recommended.main) : '' }}
+          </div>
+          <div v-else-if="isLinux" class="release"><span>Linux</span> anet CLI</div>
           <a v-else class="release" :href="catalog.releaseUrl || githubReleases">
-            <span>{{ t('桌面版', 'Desktop') }}</span>
+            <span>{{ recommended?.name || t('桌面版', 'Desktop') }}</span>
             v{{ catalog.version }}
             <time v-if="catalog.publishedAt" :datetime="catalog.publishedAt">{{ catalog.publishedAt.slice(0, 10) }}</time> ↗
           </a>
           <h1>{{ t('下载', 'Download') }} <span>Agent Network</span></h1>
-          <p v-if="isIos">{{ t('用手机或平板给电脑上的 Agent 派任务，随时查看进度和结果。', 'Send tasks to agents on your computers and follow their progress from your iPhone or iPad.') }}</p>
+          <p v-if="isPhone">{{ t('用手机或平板派任务，随时查看进度，结果回到同一段对话。', 'Send a task from your phone or tablet. Follow progress and get results in the same chat.') }}</p>
+          <p v-else-if="isLinux">{{ t('用 anet 命令行工具在 Linux 上部署 Hub，或把这台机器接入已有团队。', 'Use the anet CLI to host a Hub on Linux or connect this machine to your team.') }}</p>
           <p v-else>{{ t('在电脑上连接编程助手，出门用手机派任务、看结果。首次试用无需域名或云主机。', 'Connect coding agents on desktop and follow up from your phone. No domain or cloud server required for local trials.') }}</p>
           <div class="action" role="status" aria-live="polite">
             <div v-if="isIos" class="download-recommendation">
               <a class="primary" :href="iosStoreUrl">{{ t('在 App Store 获取', 'View in the App Store') }} ↗</a>
               <p>{{ iosNote }}</p>
+            </div>
+            <div v-else-if="isLinux" class="download-recommendation">
+              <a class="primary" :href="guide('install')">{{ t('在 Linux 安装 CLI', 'Install the CLI on Linux') }} →</a>
+              <p v-if="!recommended">{{ t('本次发布暂无 Linux 桌面安装包。', 'No Linux desktop installer in this release.') }}</p>
+              <a v-else href="#linux">{{ t('查看 Linux 安装包', 'View Linux packages') }} · {{ meta(recommended.main) }}</a>
             </div>
             <div v-else-if="recommended" class="row">
               <div class="download-recommendation">
@@ -416,23 +433,33 @@ onMounted(() => {
                 {{ t('换 GitHub 下载', 'China mirror') }} ↗
               </a>
             </div>
-            <template v-else>
-              <a v-if="currentPlatform === 'linux'" class="primary" :href="guide('install')">
-                {{ t('在 Linux 安装 CLI', 'Install the CLI on Linux') }} →
-              </a>
-              <a v-else class="primary" href="#platforms">{{ t('选择系统', 'Choose a platform') }} ↓</a>
-              <p v-if="currentPlatform === 'linux'">{{ t('本次发布暂无 Linux 桌面安装包。', 'No Linux desktop installer in this release.') }}</p>
-            </template>
+            <a v-else-if="currentPlatform === 'android'" class="primary" :href="withBase(t('/tour', '/en/tour'))">
+              {{ t('暂无 APK，免登录体验', 'No APK available. Try without signing in') }} →
+            </a>
+            <a v-else class="primary" href="#platforms">{{ t('选择系统', 'Choose a platform') }} ↓</a>
           </div>
 
-          <div v-if="isIos || currentPlatform === 'android'" class="onboarding-split">
+          <div v-if="isPhone" class="onboarding-split">
+            <a v-if="isIos" class="try-tour" :href="withBase(t('/tour', '/en/tour'))">
+              {{ t('所在地区无法下载？免登录试派一单', 'Unavailable in your region? Try a task without signing in') }} →
+            </a>
             <a class="onboarding-card" :href="guide('getting-started') + '#connect-client'">
-              <strong>{{ t('安装后，发出第一条任务', 'Send your first task') }} <span>→</span></strong>
-              <small>{{ t('用手机连接电脑。查看 Wi-Fi、模拟器和团队 Hub 地址填法。', 'Connect to your computer. Find the right URL for Wi-Fi, an emulator or a team Hub.') }}</small>
+              <strong>{{ t('安装后，连接 Hub 发任务', 'After installation, connect to your Hub') }} <span>→</span></strong>
+              <small>{{ t('填入手机可访问的 Hub 地址，用同一账号登录，选择团队网络，给在线节点发任务。', 'Enter a Hub URL reachable from your phone. Sign in with the same account, choose your network and send a task to an online node.') }}</small>
             </a>
             <p class="onboarding-alt">
               {{ t('还没有 Hub？', 'Need a Hub?') }}
               <a :href="guide('getting-started') + '#ai-driver'">{{ t('让 Agent 帮你部署 →', 'Ask an agent to set it up →') }}</a>
+            </p>
+          </div>
+          <div v-else-if="isLinux" class="onboarding-split">
+            <a class="onboarding-card" :href="selfHosting">
+              <strong>{{ t('在 Linux 上自托管 Hub', 'Host a Hub on Linux') }} <span>→</span></strong>
+              <small>{{ t('启动 Hub，创建第一个节点，验证它能收到任务。', 'Start the Hub, create a node and check that it can receive tasks.') }}</small>
+            </a>
+            <p class="onboarding-alt">
+              <a :href="guide('getting-started') + '#join'">{{ t('登录已有团队', 'Join an existing team') }} →</a>
+              <a :href="guide('getting-started') + '#connect-node'">{{ t('把这台机器接为节点', 'Connect this machine as a node') }} →</a>
             </p>
           </div>
           <div v-else class="onboarding-split" data-onboarding-paths :aria-label="t('下载完成后的上手方式', 'Choose how to start after download')">
@@ -486,7 +513,7 @@ onMounted(() => {
               </div>
             </div>
             <div class="specs">
-              <span>{{ version(s.main) }}</span>
+              <span v-if="version(s.main)">{{ version(s.main) }}</span>
               <span v-if="s.id !== 'macos' && arch(s.main)">{{ arch(s.main) }}</span>
               <span v-if="size(s.main)">{{ size(s.main) }}</span>
             </div>
@@ -600,14 +627,16 @@ onMounted(() => {
             <summary>iPhone / iPad</summary>
             <p>{{ t('在 App Store 搜索「ANet - Agent Network」，轻点「获取」。打开后，输入电脑上使用的 Hub 地址，用同一账号登录。', 'Search the App Store for “ANet - Agent Network” and tap Get. Open the app and sign in with the same Hub address and account you use on your computer.') }}</p>
           </details>
-          <details>
+          <details v-if="!isPhone && !isLinux">
             <summary>{{ t('第一次打开应用', 'First time opening the app') }}</summary>
             <p>{{ t('在电脑上选择「本地工作区」即可使用内置 Hub，无需域名或云主机。加入已有团队，请用团队提供的 Hub 地址和账号登录。', 'Choose Local workspace on desktop to use the built-in Hub — no domain or cloud server required. For an existing team, sign in with the Hub address and account provided by your team.') }}</p>
           </details>
         </section>
         <section class="next">
           <h2>{{ t('接下来', 'Next steps') }}</h2>
-          <a :href="guide('getting-started') + '#desktop'">{{ t('仅在这台电脑试用（本机上手）', 'Try on this computer only (local quick start)') }} <span>→</span></a>
+          <a v-if="isPhone" :href="guide('getting-started') + '#connect-client'">{{ t('连接手机或平板', 'Connect a phone or tablet') }} <span>→</span></a>
+          <a v-else-if="isLinux" :href="selfHosting">{{ t('自托管指南', 'Self-hosting guide') }} <span>→</span></a>
+          <a v-else :href="guide('getting-started') + '#desktop'">{{ t('仅在这台电脑试用（本机上手）', 'Try on this computer only (local quick start)') }} <span>→</span></a>
           <a :href="guide('getting-started') + '#join'">{{ t('连接团队（已有 Hub）', 'Connect to a team (existing Hub)') }} <span>→</span></a>
           <a :href="guide('getting-started') + '#ai-driver'">{{ t('交给 Agent 代部署 Hub（AI Driver）', 'Let an agent deploy a Hub (AI Driver)') }} <span>→</span></a>
           <a :href="guide('desktop-app')">{{ t('客户端使用指南', 'Desktop and mobile guide') }} <span>→</span></a>
@@ -622,9 +651,9 @@ onMounted(() => {
 
 <style scoped>
 .downloads {
-  --muted: var(--vp-c-text-2);
+  --muted: #414c5d;
   --edge: var(--vp-c-divider);
-  --link: var(--vp-c-brand-1);
+  --link: #114da9;
   --surface: var(--vp-c-bg-alt);
   --blueprint: #ecf3ff;
   --grid: #3776ed25;
@@ -633,6 +662,8 @@ onMounted(() => {
 }
 .dark .downloads {
   --blueprint: #101f36;
+  --link: #92bdff;
+  --muted: #bac6d8;
   --grid: #a4cbff26;
   --surface: #18202e;
 }
@@ -665,7 +696,16 @@ h1 span { white-space: nowrap; word-spacing: .04em; }
 .pitch > p { max-width: 30em; color: var(--muted); font-size: 16px; line-height: 1.65; text-wrap: pretty; }
 .action { margin-top: 22px; min-height: 76px; font-size: 14px; }
 .action p { margin-top: 10px; font-size: 14px; color: var(--muted); }
-.verify-file { color: var(--link); font: inherit; min-height: 30px; padding: 0; cursor: pointer; }
+.verify-file { color: var(--link); font: inherit; padding: 0; cursor: pointer; }
+.verify-file, .alternatives a, .heading a, .missing :is(button, a), .tool-links a,
+.matrix-foot a, .onboarding-alt a, .try-tour, .download-recommendation > a:not(.primary), a.release {
+  display: inline-flex;
+  align-items: center;
+  min-width: 44px;
+  min-height: 44px;
+  max-width: 100%;
+}
+.try-tour { font-size: 14px; margin-bottom: 10px; }
 .action .verify-file { margin-inline-start: 8px; }
 .verify-file:hover, .verify-file:focus-visible { text-decoration: underline; }
 .row, .primary, .get { display: flex; align-items: center; }
@@ -752,12 +792,15 @@ h1 span { white-space: nowrap; word-spacing: .04em; }
   overflow-wrap: anywhere;
 }
 .onboarding-alt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 12px;
   margin-top: 10px;
   font-size: 13px;
   line-height: 1.5;
   color: var(--muted);
 }
-.onboarding-alt a { margin-left: 4px; }
 
 .preview {
   position: relative;
@@ -788,8 +831,9 @@ h2 { font-weight: 670; font-size: 23px; letter-spacing: -.02em; line-height: 1.4
 .system { display: flex; align-items: center; gap: 18px; }
 .brand { width: 30px; height: 30px; flex-shrink: 0; }
 .apple, .windows, .android { fill: currentColor; stroke: none; }
-.windows { color: #1683ed; }
-.android { color: #139962; width: 36px; margin-inline: -3px; }
+.windows { color: var(--link); }
+.android { color: #087451; width: 36px; margin-inline: -3px; }
+.dark .android { color: #70dbb7; }
 h3 { font-size: 18px; line-height: 1.5; font-weight: 650; }
 .system p, .specs, .missing, details p { font-size: 14px; line-height: 1.7; color: var(--muted); }
 .specs { display: flex; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
@@ -819,7 +863,7 @@ h3 { font-size: 18px; line-height: 1.5; font-weight: 650; }
 .os-tab input { position: absolute; width: 1px; height: 1px; opacity: 0; }
 .os-tab span {
   display: block;
-  padding: 6px 17px;
+  padding: 11px 17px;
   border-radius: 8px;
   text-align: center;
   color: var(--muted);
@@ -915,7 +959,7 @@ details p { padding-block: 12px; }
 @media (max-width: 700px) {
   .runtime-matrix { margin-top: 34px; }
   .os-tabs { width: 100%; }
-  .os-tab span { padding: 9px 6px; }
+  .os-tab span { padding-inline: 6px; }
   .os-summary { margin: 12px 0 16px; }
   .tool summary {
     grid-template-columns: minmax(0, 1fr) auto;
@@ -949,7 +993,7 @@ details p { padding-block: 12px; }
   .system p, .specs, .missing { font-size: 13px; }
   h1 { font-size: clamp(28px, 8vw, 38px); margin-block: 12px; }
   .action .row { gap: 2px 14px; }
-  .action .row > a:not(.primary) { min-height: 40px; }
+  .action .row > a:not(.primary) { min-height: 44px; }
 }
 @media (max-width: 375px) {
   .packages article { padding: 14px 12px; grid-template-areas: 'system system' 'meta meta' 'links links'; }

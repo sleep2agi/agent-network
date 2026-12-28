@@ -71,7 +71,13 @@ try {
     assert.equal(await page.locator('#linux a').count(), 0);
     assert.equal(await page.locator('#android a[href*="github.com"]').count(), 0);
     assert.equal(await page.locator('.download-cli a').count(), 1);
-    assert.ok(await page.locator('time').textContent() === '2026-10-11');
+    if (platform === 'android') {
+      const apk = catalog.platforms.find(p => p.id === 'android').assets[0];
+      assert.equal(await page.locator('time').count(), 0);
+      assert.equal((await page.locator('#download .release').innerText()).trim().replace(/\s+/g, ' '), `Android v${apk.version}`);
+    } else {
+      assert.ok(await page.locator('time').textContent() === '2026-10-11');
+    }
     if (platform === 'windows') {
       const open = page.locator('.download-recommendation .verify-file');
       await open.click();
