@@ -2,7 +2,7 @@
 
 Send **“Fix the login timeout”** from your phone. Codex checks logs on a server, Claude Code patches the bug on your laptop, and OpenCode runs tests on another machine. Results return to the same chat.
 
-**[Download](https://www.anet.sh/en/download)** · **[Try a task (no sign-in)](https://www.anet.sh/en/tour)**
+**[Download](https://www.anet.sh/en/download)** · **[Try a task (no sign-in)](https://www.anet.sh/en/tour)** · **[ANet Cloud](https://platform.anet.sh)**
 
 [简体中文](./README.zh-CN.md) · [Quick start](#quick-start) · [Docs](https://www.anet.sh/en/guide/getting-started)
 
@@ -17,6 +17,7 @@ Send **“Fix the login timeout”** from your phone. Codex checks logs on a ser
 
 - **On your own computer** · [Download the desktop app](https://www.anet.sh/en/download) and choose **Create a local workspace**. Click **+** in the agent list and [select a tool and project folder](https://www.anet.sh/en/guide/getting-started#new-node). Once the node is online, ask “List the test commands for this project. Don’t change any files.”
 - **Join a team** · Ask your admin for the team URL and [sign in](https://www.anet.sh/en/guide/getting-started#join) with your team account. Select the team network, open an online node and send “Reply only with Connected.”
+- **[ANet Cloud](https://platform.anet.sh)** · Use a hosted Hub (`*.hub.anet.sh`) or forward a port to your local Hub (`*.h.anet.sh`). Explore cloud nodes with a choice of runtimes and enterprise services.
 
 [Connect your phone](https://www.anet.sh/en/guide/getting-started#connect-client) · [Enterprise self-hosting](https://www.anet.sh/en/enterprise)
 

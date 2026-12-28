@@ -122,6 +122,7 @@ export default withMermaid(defineConfig({
         nav: [
           { text: '在线体验', link: '/tour' },
           { text: '下载', link: '/download' },
+          { text: '云平台', link: 'https://platform.anet.sh' },
           { text: '文档', link: '/guide/getting-started', activeMatch: '^/(guide|deploy|concepts|troubleshooting)' },
           { text: 'API', link: '/api/mcp-tools', activeMatch: '^/api/' },
           { text: '企业私有化', link: '/enterprise' },
@@ -222,6 +223,7 @@ export default withMermaid(defineConfig({
         nav: [
           { text: 'Interactive Tour', link: '/en/tour' },
           { text: 'Download', link: '/en/download' },
+          { text: 'Cloud', link: 'https://platform.anet.sh' },
           { text: 'Docs', link: '/en/guide/getting-started', activeMatch: '^/en/(guide|deploy|concepts|troubleshooting)' },
           { text: 'API', link: '/en/api/mcp-tools', activeMatch: '^/en/api/' },
           { text: 'Enterprise', link: '/en/enterprise' },

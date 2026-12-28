@@ -2,7 +2,7 @@
 
 用手机发一句**「修复登录超时」**。Codex 在服务器上查日志，Claude Code 在笔记本上改代码，OpenCode 在另一台电脑上跑测试。结果回到原对话。
 
-**[下载客户端](https://www.anet.sh/download)** · **[免登录试派一单](https://www.anet.sh/tour)**
+**[下载客户端](https://www.anet.sh/download)** · **[免登录试派一单](https://www.anet.sh/tour)** · **[ANet 云平台](https://platform.anet.sh)**
 
 [English](./README.md) · [快速上手](#快速上手) · [文档](https://www.anet.sh/guide/getting-started)
 
@@ -17,6 +17,7 @@
 
 - **在自己的电脑上试** · [下载桌面客户端](https://www.anet.sh/download)，选择「创建本地工作区」。在 Agent 列表点「＋」，[选择工具和项目文件夹](https://www.anet.sh/guide/getting-started#new-node)。等节点上线后，发「列出这个项目的测试命令，先不要改代码」。
 - **加入已有团队** · 向管理员获取团队地址，用团队账号[登录](https://www.anet.sh/guide/getting-started#join)。选择团队网络，打开在线节点，发「请只回复已连接」。
+- **[ANet 云平台](https://platform.anet.sh)** · 使用托管云 Hub（`*.hub.anet.sh`），或为本地 Hub 设置端口映射（`*.h.anet.sh`）。还可选择支持多种运行时的云节点，或了解企业服务。
 
 [连接手机](https://www.anet.sh/guide/getting-started#connect-client) · [企业自托管方案](https://www.anet.sh/enterprise)
 
