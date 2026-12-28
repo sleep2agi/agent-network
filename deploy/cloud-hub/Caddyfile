@@ -1,0 +1,72 @@
+# Zero-lock-in Caddy reverse proxy for cloud.anet.sh + relay.anet.sh + *.h.anet.sh
+# Guarantees zero-buffer SSE streaming (flush_interval -1), long-lived WSS tunnels,
+# and wildcard DNS-01 HTTPS without any cloud-provider load balancer dependency.
+
+{
+	email {$ACME_EMAIL}
+}
+
+# 1. Managed Cloud Hub (HTTP/1.1 + MCP + SSE + WebSocket)
+{$CLOUD_HUB_DOMAIN:cloud.anet.sh} {
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	reverse_proxy commhub-server:3000 {
+		flush_interval -1
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		transport http {
+			read_timeout 0
+			write_timeout 0
+		}
+	}
+}
+
+# 2. Outbound WSS Tunnel Ingress (local Desktop Hubs connect here)
+{$RELAY_CONTROL_DOMAIN:relay.anet.sh} {
+	header {
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+
+	@tunnel_ingress path /_tunnel/connect /_relay/health
+	reverse_proxy @tunnel_ingress relay-server:8787 {
+		flush_interval -1
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		transport http {
+			read_timeout 0
+			write_timeout 0
+		}
+	}
+
+	respond 404
+}
+
+# 3. Wildcard Local-Hub Subdomains (*.h.anet.sh) — DNS-01 automatic HTTPS
+*.{$RELAY_BASE_DOMAIN:h.anet.sh} {
+	# Swap DNS provider plugin freely (e.g. cloudflare / alidns / route53) with zero app changes.
+	tls {
+		dns cloudflare {env.DNS_API_TOKEN}
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	reverse_proxy relay-server:8787 {
+		flush_interval -1
+		header_up Host {http.request.host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		transport http {
+			read_timeout 0
+			write_timeout 0
+		}
+	}
+}

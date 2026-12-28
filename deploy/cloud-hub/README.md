@@ -1,0 +1,84 @@
+# ANet Cloud Hub & Relay — Zero-Lock-In Deployment Suite (`deploy/cloud-hub/`)
+
+Standard Docker Compose deployment for `cloud.anet.sh` (managed multi-tenant Hub) + `relay.anet.sh` / `*.h.anet.sh` (outbound WSS reverse-tunnel relay).
+
+- **Zero cloud-vendor lock-in**: runs identically on AWS Singapore, Alibaba Cloud Hong Kong, AWS Hong Kong, or any Linux Docker host (no RDS, ALB, EKS, or proprietary logging agents).
+- **SSE & WebSocket ready**: Caddy enforces `flush_interval -1` and infinite stream timeouts (`read_timeout 0` / `write_timeout 0`).
+- **Privacy & security**: PostgreSQL stays strictly on the internal Docker bridge network; `tenant-metrics.ts` anonymizes `network_id` and never exports usernames, message bodies, tokens, or credentials.
+
+## 1. Initial Bootstrap (Any Linux Docker Host)
+
+```bash
+cd deploy/cloud-hub
+cp .env.example .env
+# Edit .env with strong random values (openssl rand -hex 32) — never commit .env
+chmod 600 .env
+docker compose up -d
+```
+
+Verify health locally on the host:
+
+```bash
+docker compose exec commhub-server bun -e 'console.log(await (await fetch("http://127.0.0.1:3000/api/hub/capabilities")).json())'
+docker compose exec relay-server bun -e 'console.log(await (await fetch("http://127.0.0.1:8787/_relay/health")).json())'
+```
+
+## 2. Daily PostgreSQL Backups & Restore Verification
+
+Install a daily cron entry (03:15 UTC):
+
+```cron
+15 3 * * * /srv/agent-network/deploy/cloud-hub/backup-pg.sh >> /var/log/anet-pg-backup.log 2>&1
+```
+
+Manual backup & checksum verification:
+
+```bash
+chmod +x ./backup-pg.sh
+./backup-pg.sh
+sha256sum -c /var/backups/anet-cloud-hub/commhub-*.sql.gz.sha256
+```
+
+Restore into a clean PostgreSQL 16 container:
+
+```bash
+gunzip -c /var/backups/anet-cloud-hub/commhub-<STAMP>.sql.gz \
+  | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U commhub -d commhub
+```
+
+## 3. 5-Minute Region Cutover Runbook (AWS Singapore → Hong Kong)
+
+Because state lives solely in PostgreSQL 16 + uploads volume and TLS is managed by Caddy DNS-01, migrating from Singapore (`<SOURCE_SG_IP>`) to Hong Kong (`<TARGET_HK_IP>`, e.g. Alibaba Cloud HK or AWS HK) requires **~5 minutes of cutover window**:
+
+### T-24h: Prepare DNS & Warm Target Host
+1. Lower DNS A-record TTL to **`TTL=60s`** for `cloud.anet.sh`, `relay.anet.sh`, and `*.h.anet.sh`.
+2. Provision the target Hong Kong Linux Docker host, clone the pinned commit, copy `.env` (`chmod 600`), and pre-pull images:
+   ```bash
+   docker compose pull
+   docker compose up -d postgres
+   ```
+3. Pre-sync historical uploads (`rsync -az` from `<SOURCE_SG_IP>` to `<TARGET_HK_IP>`).
+
+### T-5m: Freeze Writes, Final `pg_dump`, Restore on HK
+1. On Singapore (`<SOURCE_SG_IP>`), stop write traffic while keeping PostgreSQL running:
+   ```bash
+   docker compose stop commhub-server relay-server
+   ./backup-pg.sh
+   ```
+2. Copy the verified dump + `.sha256` to Hong Kong (`<TARGET_HK_IP>`) and run final incremental uploads `rsync`:
+   ```bash
+   scp /var/backups/anet-cloud-hub/commhub-<STAMP>.sql.gz* ops@<TARGET_HK_IP>:/var/backups/anet-cloud-hub/
+   ```
+3. On Hong Kong (`<TARGET_HK_IP>`), verify checksum, restore via `pg_dump` SQL stream (or `pg_restore` for custom-format archives), and boot all services:
+   ```bash
+   sha256sum -c /var/backups/anet-cloud-hub/commhub-<STAMP>.sql.gz.sha256
+   gunzip -c /var/backups/anet-cloud-hub/commhub-<STAMP>.sql.gz \
+     | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U commhub -d commhub
+   docker compose up -d
+   ```
+4. Smoke-check `GET /api/hub/capabilities` and `GET /_relay/health` on Hong Kong before switching DNS.
+
+### T-0: Flip DNS (`TTL=60s`) & Verify
+1. Update DNS A records for `cloud.anet.sh`, `relay.anet.sh`, and `*.h.anet.sh` from `<SOURCE_SG_IP>` to `<TARGET_HK_IP>`.
+2. Local Desktop Hubs automatically reconnect to `relay.anet.sh` with monotonically increasing `conn_epoch` (zero-zombie takeover).
+3. Keep `<SOURCE_SG_IP>` stopped (read-only archive) for 24 hours as an instant rollback point, then restore DNS TTL to `300s`.
