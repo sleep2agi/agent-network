@@ -3182,3 +3182,5 @@ export function ensureHubSubscriptionAccountSchema(
   targetDb.exec(HUB_SUBSCRIPTION_ACCOUNTS_SCHEMA_SQL);
 }
 ensureHubSubscriptionAccountSchema(db);
+import { PLAN_SCHEMA_DDL } from "./plan-schema";
+db.exec(PLAN_SCHEMA_DDL);
