@@ -46,6 +46,7 @@ import { auditDepartment, createDepartment, deleteDepartment, listDepartments, s
 import { getOrgGoal, listOrgGoals, orgGoalHistory, putOrgGoal } from "./org-goals.js";
 import { clearNodeFromCommandConfig, getNetworkCommanderConfig, putNetworkCommanderConfig } from "./command-config.js";
 import { handleCommandEntry } from "./command-entry.js";
+import { createTunnelClientManager, isLoopbackTunnelControlRequest } from "./tunnel-client.js";
 import { getMemberGoal, listMemberGoals, putMemberGoal } from "./member-goals.js";
 import { activeBinding, createdDaemon } from "./node-daemon-bindings.js";
 import { countInFlightTasks } from "./node-in-flight-tasks.js";
@@ -1584,6 +1585,8 @@ const CORS_ORIGINS = (() => {
   return parseCorsOrigins(raw);
 })();
 
+let activeTunnelOriginGetter: () => string | null = () => null;
+
 function corsHeaders(req: Request): Record<string, string> {
   const origin = req.headers.get("Origin") || "";
   // CORS allowlist is driven entirely by COMMHUB_CORS_ORIGINS env (comma-separated).
@@ -1593,7 +1596,8 @@ function corsHeaders(req: Request): Record<string, string> {
   // 比较的是**规范化后的 origin**，回写给浏览器的也是规范化后的值。
   // （回写原始字符串会让「带默认端口」的请求拿到一个与自身不符的 allow-origin。）
   const normalized = normalizeOrigin(origin);
-  const allowed = normalized && CORS_ORIGINS.includes(normalized) ? normalized : "";
+  const tunnelOrigin = activeTunnelOriginGetter();
+  const allowed = normalized && (CORS_ORIGINS.includes(normalized) || (tunnelOrigin !== null && normalized === tunnelOrigin)) ? normalized : "";
   return {
     "Access-Control-Allow-Origin": allowed,
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
@@ -2587,9 +2591,12 @@ export function bootServer(opts?: { port?: number; hostname?: string; voiceRealt
 ensureSessionRequestsTable(db);   // #4821 只读 session 请求通道（daemon 拉、Hub 存结果）
 const nodeSessionControl = createNodeSessionControlRelay();
 const voiceControl = createVoiceControlRelay();
+let boundLocalPort = opts?.port ?? PORT;
+const tunnelClient = createTunnelClientManager({ db, getLocalPort: () => boundLocalPort });
+activeTunnelOriginGetter = () => tunnelClient.getActiveOrigin();
 const sessionSourceTransport = createSessionSourceTransport({ enabled: process.env.COMMHUB_SOURCE_FORK_PREVIEW === "1",
   directoryEnabled: process.env.COMMHUB_SOURCE_DIRECTORY_PREVIEW === "1", projectEnabled: process.env.COMMHUB_PROJECT_NEW_SESSION_PREVIEW === "1" });
-return Bun.serve({
+const served = Bun.serve({
   port: opts?.port ?? PORT,
   hostname: opts?.hostname ?? HOST,
   idleTimeout: 255, // max value: keep SSE connections alive (seconds)
@@ -2989,6 +2996,54 @@ return Bun.serve({
     // 现已移除；命中时按未知路径处理（404），不再保留兼容壳。
     if (url.pathname === "/api/hub/capabilities" && req.method === "GET") {
       return withCors(req, Response.json(getHubCapabilities({ registrationClosed: registrationClosed() }), { headers: { "Cache-Control": "no-store" } }));
+    }
+
+    // ── Track 1 PR2 (#6936 / #6925): 120s QR pairing redeem (public) & loopback-only local tunnel control ──
+    if (url.pathname === "/api/auth/pair/redeem" && req.method === "POST") {
+      const noStore = (body: unknown, status = 200) => withCors(req, Response.json(body, { status, headers: { "Cache-Control": "private, no-store" } }));
+      let body: Record<string, unknown>;
+      try { body = await req.json() as Record<string, unknown>; } catch { return noStore({ ok: false, error: "invalid JSON" }, 400); }
+      const st = tunnelClient.getStatus();
+      const res = tunnelClient.pairStore.redeem({
+        pairCode: body?.pair_code, clientLabel: body?.client_label, clientKind: body?.client_kind,
+        clientIp: getLoginClientIp(req, server?.requestIP?.(req)?.address ?? null), userAgent: req.headers.get("user-agent"),
+        tunnelEnabled: st.enabled, currentSlug: st.slug, issueToken: issueUserToken,
+      });
+      return noStore(res.body, res.status);
+    }
+    if (url.pathname.startsWith("/api/local/tunnel/")) {
+      const noStore = (body: unknown, status = 200) => withCors(req, Response.json(body, { status, headers: { "Cache-Control": "private, no-store" } }));
+      if (!isLoopbackTunnelControlRequest(req, server?.requestIP?.(req)?.address ?? null)) return noStore({ ok: false, error: "local_tunnel_control_loopback_only" }, 403);
+      const token = requestToken(req, { allowQueryToken: false });
+      const resolved = token ? resolveToken(token) : null;
+      if (!resolved) return noStore({ ok: false, error: "auth required" }, 401);
+      if (!token.startsWith("utok_") || resolved.networkId || !isHumanToken(resolved.tokenId)) return noStore({ ok: false, error: "user_token_required" }, 403);
+      const owned = db.get<{ network_id: string }>("SELECT network_id FROM network_members WHERE user_id = ?1 AND role = 'owner' ORDER BY joined_at ASC LIMIT 1", resolved.user.user_id);
+      if (!owned && !isHubAdminCredential(resolved)) return noStore({ ok: false, error: "permission_denied" }, 403);
+      if (url.pathname === "/api/local/tunnel/status" && req.method === "GET") return noStore(tunnelClient.getStatus());
+      if (url.pathname === "/api/local/tunnel/enable" && req.method === "POST") {
+        let body: Record<string, unknown> = {};
+        try { const txt = await req.text(); if (txt.trim()) body = JSON.parse(txt); } catch { return noStore({ ok: false, error: "invalid JSON" }, 400); }
+        const r = tunnelClient.enable({
+          relay_url: typeof body.relay_url === "string" ? body.relay_url : undefined,
+          requested_slug: typeof body.requested_slug === "string" ? body.requested_slug : undefined,
+          relay_token: typeof body.relay_token === "string" ? body.relay_token : undefined,
+        });
+        return r.ok ? noStore(r.status) : noStore({ ok: false, error: r.error }, 400);
+      }
+      if (url.pathname === "/api/local/tunnel/disable" && req.method === "POST") return noStore(tunnelClient.disable());
+      if (url.pathname === "/api/local/tunnel/rotate-slug" && req.method === "POST") return noStore(tunnelClient.rotateSlug());
+      if (url.pathname === "/api/local/tunnel/pair-code" && req.method === "POST") {
+        const st = tunnelClient.getStatus();
+        if (!st.enabled || !st.slug) return noStore({ ok: false, error: "tunnel_not_enabled" }, 409);
+        let body: Record<string, unknown> = {};
+        try { const txt = await req.text(); if (txt.trim()) body = JSON.parse(txt); } catch { return noStore({ ok: false, error: "invalid JSON" }, 400); }
+        const netId = owned?.network_id ?? db.get<{ network_id: string }>("SELECT network_id FROM network_members WHERE user_id = ?1 ORDER BY joined_at ASC LIMIT 1", resolved.user.user_id)?.network_id ?? "";
+        if (!netId) return noStore({ ok: false, error: "network_not_found" }, 404);
+        const issued = tunnelClient.pairStore.issue({ userId: resolved.user.user_id, username: resolved.user.username, displayName: resolved.user.display_name || resolved.user.username, networkId: netId, slug: st.slug, ttlSeconds: typeof body.ttl_seconds === "number" ? body.ttl_seconds : undefined });
+        return issued.ok ? noStore(issued) : noStore({ ok: false, error: issued.error }, 400);
+      }
+      return noStore({ ok: false, error: "not_found" }, 404);
     }
 
     // ── V3: Auth endpoints (public) ──
@@ -12450,6 +12505,8 @@ Security: ${SECURITY_LABEL}
     },
   },
 });
+boundLocalPort = served.port ?? boundLocalPort;
+return served;
 } // end bootServer
 
 // ── Explicit startup (#438 corrective / 通信龙派单) ──────────────────
