@@ -10,6 +10,7 @@ export function isAuthenticatedHumanInboxRow(row: { type: string; meta_json: unk
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
   const meta = parsed as Record<string, unknown>;
   return meta.auth_origin === "user" && (meta.voice_call === true
+    || meta.command_mode === "orchestrate_v1"
     || (meta.source === "dashboard-chat"
       && typeof meta.client_request_id === "string" && /^dreq_[a-f0-9]{32}$/.test(meta.client_request_id)));
 }
