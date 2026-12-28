@@ -4,6 +4,7 @@ import { inboxLeaseSchema } from "./inbox-consumer-lease";
 import { sessionSourceGrantSchema } from "./session-source-grant";
 import { sessionSourceAdmissionSchema, sessionSourceExecutionSchema, sessionSourceDeliverySchema, sessionSourceTransportSchema, sessionProjectCreateSchema, migrateProjectOperationJournal } from "./session-source-admission-store";
 import { sessionSourceCreateGuards } from "./session-source-create";
+import { PLAN_SCHEMA_DDL } from "./plan-schema";
 
 export const db: DbAdapter = withStatementHook(createAdapter());
 db.exec(sessionSourceGrantSchema);
@@ -13,6 +14,7 @@ db.exec(sessionSourceDeliverySchema);
 db.exec(sessionSourceTransportSchema);
 db.exec(sessionProjectCreateSchema);
 migrateProjectOperationJournal(db);
+db.exec(PLAN_SCHEMA_DDL);
 
 // #590 additive journal. Keep intent tombstones: deleting one permits the
 // same user intent to create a second child after an uncertain outcome.
