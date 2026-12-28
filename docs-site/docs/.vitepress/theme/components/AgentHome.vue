@@ -33,7 +33,7 @@ const url = (path: string) => tr('', '/en') + path
 const repo = 'https://github.com/sleep2agi/agent-network'
 const title = computed(() => {
   const text: string = frontmatter.value.hero.text
-  const word = tr('Agent', 'multi-agent')
+  const word = tr('Agent', 'Agents')
   const start = text.indexOf(word)
   return start < 0 ? [text, '', ''] : [text.slice(0, start), word, text.slice(start + word.length)]
 })
@@ -125,16 +125,16 @@ function togglePlayback() {
 onUnmounted(stop)
 const tab = ref(0)
 const handoff = computed(() => [
-  { name: 'Codex', host: 'Linux', task: tr('定位问题', 'Diagnose'),
-    result: tr('发现重试次数过多，已把日志交给 Claude Code。', 'Found too many retries. Sent the logs to Claude Code.') },
+  { name: 'Codex', host: 'Linux', task: tr('查日志', 'Check logs'),
+    result: tr('从日志发现重试过多，已交给 Claude Code。', 'Logs show too many retries. Sent to Claude Code.') },
   { name: 'Claude Code', host: 'Mac mini', task: tr('修复代码', 'Patch'),
-    result: tr('已限制重试次数，请 AGY 检查登录页面。', 'Capped the retries and asked AGY to check the sign-in page.') },
+    result: tr('已限制重试次数，请 AGY 检查登录页面。', 'Capped retries. AGY will check the sign-in page.') },
   { name: 'Antigravity', host: 'MacBook', task: tr('检查页面', 'Review UI'),
-    result: tr('登录页面恢复正常，请 OpenCode 跑回归测试。', 'Sign-in works in the browser. Passed the fix to OpenCode for testing.') },
+    result: tr('已确认登录正常，请 OpenCode 跑回归测试。', 'Verified sign-in. Sent the fix to OpenCode for testing.') },
   { name: 'OpenCode', host: 'Windows', task: tr('回归测试', 'Test'),
-    result: tr('登录测试全部通过，已将结果发给 Grok。', 'All login tests passed. Sent the results to Grok.') },
+    result: tr('登录测试全部通过，已将结果发给 Grok。', 'Login tests passed. Sent results to Grok.') },
   { name: 'Grok', host: 'Linux', task: tr('整理报告', 'Report'),
-    result: tr('已汇总改动和测试结果，修复分支等你审阅。', 'The patch and test report are ready for your review.') },
+    result: tr('已把修复分支和测试报告发回原对话。', 'Posted the branch and test report in the original chat.') },
 ] as const)
 const lastStep = computed(() => step.value === handoff.value.length - 1)
 const shots = computed(() => [
@@ -165,15 +165,10 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
           <h1 :aria-label="frontmatter.hero.text">{{ title[0] }}<span>{{ title[1] }}</span><em>{{ title[2] }}</em></h1>
           <p>{{ frontmatter.hero.tagline }}</p>
           <div class="choices">
-            <a class="solid" :href="url('/download')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>{{ tr('下载客户端', 'Download app') }}</a>
-            <a class="outline" :href="url('/tour')" aria-describedby="tour-cta-hint"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4 20 12 6 20Z"/></svg>{{ tr('在线模拟体验', 'Interactive Tour') }}</a>
+            <a class="solid" :href="url('/tour')" aria-describedby="tour-cta-hint"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4 20 12 6 20Z"/></svg>{{ tr('免登录试派一单', 'Try a task') }}</a>
+            <a class="outline" :href="url('/download')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>{{ tr('下载客户端', 'Download app') }}</a>
           </div>
           <p id="tour-cta-hint" class="tour-hint">{{ tr('免登录 · 4 步发出第一条任务', 'No sign-in · Send your first task in 4 steps') }}</p>
-          <div class="more">
-            <a :href="url('/guide/getting-started')">{{ tr('新手指南', 'Get started') }} <span aria-hidden="true">→</span></a>
-            <a :href="url('/deploy/cloud-hub')">{{ tr('部署 Hub', 'Deploy Hub') }} <span aria-hidden="true">→</span></a>
-            <a :href="url('/enterprise')">{{ tr('企业私有化', 'Enterprise') }} <span aria-hidden="true">→</span></a>
-          </div>
         </div>
         <div class="scenario">
           <div class="map" role="group" :aria-label="tr('手机和电脑通过 Hub 连接各个节点，选择节点查看示例', 'Phone and desktop connect to agent nodes through the Hub. Select a node to see its step.')">
@@ -191,7 +186,10 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
               <small>{{ tr('任务示例', 'Example') }}</small>
               <b>{{ tr('修复登录超时', 'Fix the login timeout') }}</b>
             </div>
-            <p aria-live="polite" aria-atomic="true"><strong>{{ handoff[step].name }}</strong> {{ handoff[step].result }}</p>
+            <p aria-live="polite" aria-atomic="true">
+              <strong>{{ handoff[step].name }}</strong> · {{ handoff[step].host }} · {{ handoff[step].task }}
+              <span>{{ handoff[step].result }}</span>
+            </p>
             <div class="player">
               <span class="progress" aria-hidden="true">{{ String(step+1).padStart(2,'0') }} <span>/ {{ String(handoff.length).padStart(2,'0') }}</span></span>
               <button :aria-label="lastStep ? tr('回到第一步','First step') : tr('查看下一步','Next step')" @click="select((step+1)%handoff.length)">
@@ -233,6 +231,13 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
           <p v-show="preview===task.key" :id="'task-'+task.key" class="preview" tabindex="0" role="status">{{ task.prompt }}</p>
         </article>
       </div>
+      <nav class="pitch" :aria-label="tr('更多搭建方式', 'Setup resources')">
+        <div class="more">
+          <a :href="url('/guide/getting-started')">{{ tr('新手指南', 'Get started') }} <span aria-hidden="true">→</span></a>
+          <a :href="url('/deploy/cloud-hub')">{{ tr('部署 Hub', 'Deploy Hub') }} <span aria-hidden="true">→</span></a>
+          <a :href="url('/enterprise')">{{ tr('企业私有化', 'Enterprise') }} <span aria-hidden="true">→</span></a>
+        </div>
+      </nav>
     </section>
     <nav class="wrap engines" :aria-label="tr('运行时指南','Runtime guides')">
         <a class="supported" :href="url('/guide/support-matrix')">{{ tr('支持的运行时','Supported runtimes') }} ↗</a>
@@ -406,10 +411,9 @@ const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
 .signature { font-size:14px; color:var(--muted); width:fit-content; gap:10px; line-height:1.6; }
 .signature i { width:1px; height:12px; background:var(--rail); margin-inline:3px; }
 .signature span { color: var(--ink); width:18px; height:18px; }
-h1 { margin: 26px 0 22px; font-size:clamp(42px,4.55vw,64px); font-weight:620; letter-spacing:-.04em; line-height:1.18; }
-h1 em { display:block; font-style:normal; }
+h1 { margin: 26px 0 22px; font-size:clamp(36px,3.6vw,54px); font-weight:620; letter-spacing:-.04em; line-height:1.18; text-wrap:balance; }
+h1 em { font-style:normal; }
 h1 span { font-family: Georgia, 'Times New Roman', serif; font-style:italic; font-weight: 500; font-size:1.03em; letter-spacing:-.055em; color:var(--blue); }
-.english h1 span { display: block; }
 .english h1 { font-size:clamp(38px,4vw,56px); letter-spacing:-.052em; line-height:1.08; }
 .pitch p,.split p,.tour>p { font-size:17px; color:var(--muted); line-height:1.78; text-wrap:pretty; }
 .pitch p { max-width:25.5em; text-wrap:balance; }
@@ -454,7 +458,8 @@ h1 span { font-family: Georgia, 'Times New Roman', serif; font-style:italic; fon
 @container (max-width:330px) {
   .english .receipt p { min-height:3lh; }
 }
-.receipt strong { color:var(--blue); margin-right:5px; font-weight:580; }
+.receipt strong { color:var(--blue); font-weight:580; }
+.receipt p > span { display:block; }
 .player { grid-area:1 / 2; gap:2px; }
 .progress { font:13px var(--vp-font-family-mono); margin-right:7px; }
 .progress span { color:var(--muted); }
@@ -598,12 +603,13 @@ summary { color:var(--blue); font-weight:550; cursor:pointer; padding-block:12px
   .host-links { font-size:14px; gap:10px 16px; }
   .screen img { border-radius:4px; }
   .wrap { width:calc(100% - 40px); }
-  .opening { padding:27px 0 29px; gap:26px; }
-  .english h1 { font-size:min(9.4vw,46px); }
-  .pitch p { font-size:15px; line-height:1.7; }
+  .opening { padding:16px 0 24px; gap:15px; }
+  h1 { margin:12px 0; font-size:min(8.3vw,46px); }
+  .english h1 { font-size:min(8.5vw,46px); }
+  .pitch p { font-size:15px; line-height:1.55; text-wrap:pretty; }
   .signature { font-size:13px; }
   .signature span { width:16px; height:16px; }
-  .choices { gap:10px; font-size:14px; }
+  .choices { margin-top:16px; gap:10px; font-size:14px; }
   .choices .solid,.choices .outline { min-height:45px; gap:7px; padding:0 15px; }
   .more { font-size:13px; gap:0 clamp(12px,4vw,19px); margin-top:6px; }
   .more a,.host-links a { display:inline-flex; gap:4px; align-items:center; min-height:44px; }
@@ -623,7 +629,8 @@ summary { color:var(--blue); font-weight:550; cursor:pointer; padding-block:12px
   .story { gap:1px 8px; }
   .story b { font-size:14px; }
   .story small { font-size:12px; }
-  .receipt p { font-size:13px; margin-top:3px; min-height:2lh; }
+  .receipt p { font-size:13px; margin-top:3px; min-height:2lh; line-height:1.5; }
+  .english .receipt p { min-height:3lh; }
 }
 @media (max-width:380px) {
   .more span { display:none; }
