@@ -91,6 +91,7 @@ export function createGoogleOAuthService(opts?: {
     const doFetch = input.fetcher ?? opts?.fetcher ?? fetch;
     const tokenRes = await doFetch(GOOGLE_OAUTH_TOKEN_URL, {
       method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+      signal: AbortSignal.timeout(10_000),
       body: new URLSearchParams({
         code: input.code, client_id: cfg.clientId, client_secret: cfg.clientSecret,
         redirect_uri: saved.redirectUri, grant_type: "authorization_code", code_verifier: saved.codeVerifier,
@@ -107,6 +108,7 @@ export function createGoogleOAuthService(opts?: {
       : await (async () => {
           const r = await doFetch(GOOGLE_OAUTH_TOKENINFO_URL, {
             method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+            signal: AbortSignal.timeout(10_000),
             body: new URLSearchParams({ id_token: idToken }).toString(),
           });
           return r.ok ? (await r.json().catch(() => null) as GoogleIdTokenClaims | null) : null;
@@ -114,7 +116,9 @@ export function createGoogleOAuthService(opts?: {
     if (!claims || typeof claims !== "object") return { ok: false, error: "invalid_id_token" };
     if (claims.aud !== cfg.clientId) return { ok: false, error: "invalid_id_token_audience" };
     if (!VALID_GOOGLE_ISSUERS.has(String(claims.iss ?? ""))) return { ok: false, error: "invalid_id_token_issuer" };
-    if (claims.exp !== undefined && (!Number.isFinite(Number(claims.exp)) || Number(claims.exp) * 1000 <= now)) return { ok: false, error: "id_token_expired" };
+    const expNum = claims.exp === undefined || claims.exp === null || claims.exp === "" ? NaN : Number(claims.exp);
+    if (!Number.isFinite(expNum) || expNum <= 0) return { ok: false, error: "invalid_id_token_exp" };
+    if (expNum * 1000 <= now) return { ok: false, error: "id_token_expired" };
     if (claims.email_verified !== true && claims.email_verified !== "true") return { ok: false, error: "email_not_verified" };
     const sub = typeof claims.sub === "string" ? claims.sub.trim() : "", email = typeof claims.email === "string" ? claims.email.trim().toLowerCase() : "";
     if (!sub) return { ok: false, error: "invalid_id_token_sub" };

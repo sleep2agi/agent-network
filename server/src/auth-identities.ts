@@ -87,16 +87,20 @@ export function createAuthCodeStore(opts?: { ttlMs?: number; maxEntries?: number
 }
 export type AuthCodeStore = ReturnType<typeof createAuthCodeStore>;
 
+export function resolveAllowedSmsRegions(env: Record<string, string | undefined> = process.env): string[] {
+  const custom = (env.SMS_ALLOWED_REGIONS ?? "").split(",").map((s) => s.trim()).filter((s) => /^\+[1-9]\d{0,2}$/.test(s));
+  return custom.length > 0 ? custom : [...DEFAULT_PHONE_OTP_REGIONS];
+}
+
 export function getAuthProvidersCapability(env: Record<string, string | undefined> = process.env): AuthProvidersCapability {
   const googleEnabled = Boolean(env.GOOGLE_OAUTH_CLIENT_ID?.trim() && env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() && env.GOOGLE_OAUTH_REDIRECT_URI?.trim());
   const phoneEnabled = Boolean(
     env.SMS_WEBHOOK_URL?.trim()
     || (env.ALIYUN_SMS_ACCESS_KEY_ID?.trim() && env.ALIYUN_SMS_ACCESS_KEY_SECRET?.trim() && env.ALIYUN_SMS_SIGN_NAME?.trim() && env.ALIYUN_SMS_TEMPLATE_CODE?.trim()),
   );
-  const custom = (env.SMS_ALLOWED_REGIONS ?? "").split(",").map((s) => s.trim()).filter((s) => /^\+[1-9]\d{0,2}$/.test(s));
   return {
     password: true,
     google: { enabled: googleEnabled, authorize_path: "/api/auth/google/start" },
-    phone_otp: { enabled: phoneEnabled, regions: custom.length > 0 ? custom : [...DEFAULT_PHONE_OTP_REGIONS] },
+    phone_otp: { enabled: phoneEnabled, regions: resolveAllowedSmsRegions(env) },
   };
 }

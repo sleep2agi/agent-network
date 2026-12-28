@@ -202,6 +202,7 @@ describe("auth-google OAuth 2.0 + PKCE (S256)", () => {
           return new Response(JSON.stringify({
             sub: "sub_post", email: "bob@example.com", email_verified: "true",
             aud: BASE_ENV.GOOGLE_OAUTH_CLIENT_ID, iss: "accounts.google.com",
+            exp: String(Math.floor((t0 + 60_000) / 1000)),
           }), { status: 200 });
         }
         return new Response(JSON.stringify({ id_token: "tok_via_post" }), { status: 200 });
@@ -227,10 +228,15 @@ describe("auth-google OAuth 2.0 + PKCE (S256)", () => {
       });
     }
 
+    const validExp = Math.floor((t0 + 60_000) / 1000);
     const cases: Array<[Record<string, unknown>, string]> = [
-      [{ sub: "s1", email: "a@b.com", email_verified: false, aud: BASE_ENV.GOOGLE_OAUTH_CLIENT_ID, iss: "https://accounts.google.com" }, "email_not_verified"],
-      [{ sub: "s1", email: "a@b.com", email_verified: true, aud: "wrong-client", iss: "https://accounts.google.com" }, "invalid_id_token_audience"],
-      [{ sub: "s1", email: "a@b.com", email_verified: true, aud: BASE_ENV.GOOGLE_OAUTH_CLIENT_ID, iss: "https://evil.example" }, "invalid_id_token_issuer"],
+      [{ sub: "s1", email: "a@b.com", email_verified: false, aud: BASE_ENV.GOOGLE_OAUTH_CLIENT_ID, iss: "https://accounts.google.com", exp: validExp }, "email_not_verified"],
+      [{ sub: "s1", email: "a@b.com", email_verified: true, aud: "wrong-client", iss: "https://accounts.google.com", exp: validExp }, "invalid_id_token_audience"],
+      [{ sub: "s1", email: "a@b.com", email_verified: true, aud: BASE_ENV.GOOGLE_OAUTH_CLIENT_ID, iss: "https://evil.example", exp: validExp }, "invalid_id_token_issuer"],
+      [{ sub: "s1", email: "a@b.com", email_verified: true, aud: BASE_ENV.GOOGLE_OAUTH_CLIENT_ID, iss: "accounts.google.com" }, "invalid_id_token_exp"],
+      [{ sub: "s1", email: "a@b.com", email_verified: true, aud: BASE_ENV.GOOGLE_OAUTH_CLIENT_ID, iss: "accounts.google.com", exp: Number.NaN }, "invalid_id_token_exp"],
+      [{ sub: "s1", email: "a@b.com", email_verified: true, aud: BASE_ENV.GOOGLE_OAUTH_CLIENT_ID, iss: "accounts.google.com", exp: "not-a-number" }, "invalid_id_token_exp"],
+      [{ sub: "s1", email: "a@b.com", email_verified: true, aud: BASE_ENV.GOOGLE_OAUTH_CLIENT_ID, iss: "accounts.google.com", exp: 0 }, "invalid_id_token_exp"],
       [{ sub: "s1", email: "a@b.com", email_verified: true, aud: BASE_ENV.GOOGLE_OAUTH_CLIENT_ID, iss: "accounts.google.com", exp: Math.floor((t0 - 1000) / 1000) }, "id_token_expired"],
     ];
     for (const [claims, expectedErr] of cases) {
@@ -247,14 +253,71 @@ describe("auth-google OAuth 2.0 + PKCE (S256)", () => {
 });
 
 describe("auth-phone-otp E.164 normalization, rate limits, brute-force breaker, and SMS drivers", () => {
-  test("strictly normalizes CN +86 and international E.164 numbers", () => {
+  test("strictly normalizes ITU-T 1/2/3-digit E.164 calling codes and rejects unrecognized prefixes", () => {
     expect(normalizeE164Phone("138 0000 1234")).toEqual({ ok: true, e164: "+8613800001234", countryCode: "+86", nationalNumber: "13800001234" });
     expect(normalizeE164Phone("+86-139-0000-5678")).toEqual({ ok: true, e164: "+8613900005678", countryCode: "+86", nationalNumber: "13900005678" });
     expect(normalizeE164Phone("415-555-0199", "+1")).toEqual({ ok: true, e164: "+14155550199", countryCode: "+1", nationalNumber: "4155550199" });
-    expect(normalizeE164Phone("+65 9123 4567", "+65")).toEqual({ ok: true, e164: "+6591234567", countryCode: "+65", nationalNumber: "91234567" });
-    for (const bad of ["", "12800001234", "+861380000123", "+8612800001234", "abc", "+0123456789", "+1234567"]) {
+    expect(normalizeE164Phone("+1 415 555 0199")).toEqual({ ok: true, e164: "+14155550199", countryCode: "+1", nationalNumber: "4155550199" });
+    // 2-digit and 3-digit calling codes parsed accurately even when default countryCode="+86"
+    expect(normalizeE164Phone("+65 9123 4567")).toEqual({ ok: true, e164: "+6591234567", countryCode: "+65", nationalNumber: "91234567" });
+    expect(normalizeE164Phone("+852 9123 4567")).toEqual({ ok: true, e164: "+85291234567", countryCode: "+852", nationalNumber: "91234567" });
+    expect(normalizeE164Phone("+886 912 345 678")).toEqual({ ok: true, e164: "+886912345678", countryCode: "+886", nationalNumber: "912345678" });
+    expect(normalizeE164Phone("+44 7700 900077")).toEqual({ ok: true, e164: "+447700900077", countryCode: "+44", nationalNumber: "7700900077" });
+    for (const bad of ["", "12800001234", "+861380000123", "+8612800001234", "abc", "+0123456789", "+1234567", "+89912345678", "+99912345678"]) {
       expect(normalizeE164Phone(bad)).toEqual({ ok: false, error: "invalid_phone" });
     }
+    expect(normalizeE164Phone("91234567", "+899")).toEqual({ ok: false, error: "invalid_phone" });
+  });
+
+  test("enforces SMS_ALLOWED_REGIONS allowlist, blocks concurrent sendCode races, and wraps/rolls back sender exceptions", async () => {
+    const t0 = 1_700_000_000_000;
+    let sends = 0;
+    let shouldThrow = false;
+    const slowSender: SmsSender = {
+      async sendOtp() {
+        sends += 1;
+        await Bun.sleep(25);
+        if (shouldThrow) throw new Error("upstream socket reset");
+        return { ok: true, messageId: `m_${sends}` };
+      },
+    };
+
+    // 1. Default region allowlist (+86, +1, +852, +65) blocks non-allowlisted international numbers (e.g. +44, +81)
+    const svc = createPhoneOtpService({ sender: slowSender });
+    expect(await svc.sendCode({ phone: "+44 7700 900077", clientIp: "203.0.113.20", now: t0 })).toEqual({
+      ok: false, status: 403, error: "region_not_allowed",
+    });
+    expect(await svc.sendCode({ phone: "+81 90 1234 5678", clientIp: "203.0.113.20", now: t0 })).toEqual({
+      ok: false, status: 403, error: "region_not_allowed",
+    });
+    expect(sends).toBe(0);
+
+    // Custom SMS_ALLOWED_REGIONS env allows +44 and rejects +1
+    const customSvc = createPhoneOtpService({ sender: slowSender, env: { SMS_ALLOWED_REGIONS: "+86, +44" } });
+    expect(await customSvc.sendCode({ phone: "+1 415 555 0199", clientIp: "203.0.113.21", now: t0 })).toEqual({
+      ok: false, status: 403, error: "region_not_allowed",
+    });
+    expect((await customSvc.sendCode({ phone: "+44 7700 900077", clientIp: "203.0.113.21", now: t0 })).ok).toBe(true);
+    expect(sends).toBe(1);
+
+    // 2. Concurrent sendCode for same phone at identical timestamp: only 1 succeeds, 2nd returns 429 rate_limited
+    const [r1, r2] = await Promise.all([
+      svc.sendCode({ phone: "+852 9123 4567", clientIp: "203.0.113.22", now: t0 }),
+      svc.sendCode({ phone: "+852 9123 4567", clientIp: "203.0.113.22", now: t0 }),
+    ]);
+    const okCount = [r1, r2].filter((r) => r.ok).length;
+    const rateLimited = [r1, r2].find((r) => !r.ok);
+    expect(okCount).toBe(1);
+    expect(rateLimited).toMatchObject({ ok: false, status: 429, error: "rate_limited" });
+    expect(sends).toBe(2);
+
+    // 3. Thrown exception from sender.sendOtp returns structured 502 and rolls back reserved slot for retry
+    shouldThrow = true;
+    const failed = await svc.sendCode({ phone: "+65 9123 4567", clientIp: "203.0.113.23", now: t0 });
+    expect(failed).toEqual({ ok: false, status: 502, error: "sms_delivery_failed" });
+    shouldThrow = false;
+    const retried = await svc.sendCode({ phone: "+65 9123 4567", clientIp: "203.0.113.23", now: t0 + 100 });
+    expect(retried.ok).toBe(true);
   });
 
   test("fail-closed unconfigured, 60s cooldown, hourly/IP 429, 5-attempt breaker, single-use verify, and zero plaintext OTP logs", async () => {
@@ -336,25 +399,29 @@ describe("auth-phone-otp E.164 normalization, rate limits, brute-force breaker, 
   });
 
   test("Webhook SMS sender & Aliyun Dysmsapi v3 ACS3-HMAC-SHA256 request signing", async () => {
-    // Webhook sender
+    // Webhook sender (verifies Bearer auth, payload, and explicit AbortSignal timeout)
     let webhookAuth = "";
     let webhookBody: any = null;
+    let webhookSignal: AbortSignal | null | undefined = null;
     const wh = createWebhookSmsSender({
       url: "https://sms.example.test/send",
       token: "wh_test_token",
       fetcher: (async (_u, init) => {
         webhookAuth = (init?.headers as Record<string, string>)?.authorization ?? "";
         webhookBody = JSON.parse(String(init?.body ?? "{}"));
+        webhookSignal = init?.signal;
         return new Response(JSON.stringify({ message_id: "wh_1" }), { status: 200 });
       }) as typeof fetch,
     });
     expect(await wh.sendOtp({ phoneE164: "+8613800001234", code: "123456", ttlMinutes: 5 })).toEqual({ ok: true, messageId: "wh_1" });
     expect(webhookAuth).toBe("Bearer wh_test_token");
     expect(webhookBody).toEqual({ phone: "+8613800001234", code: "123456", ttl_minutes: 5 });
+    expect(webhookSignal).toBeInstanceOf(AbortSignal);
 
-    // Aliyun Dysmsapi v3 ACS3-HMAC-SHA256 signature headers & query params
+    // Aliyun Dysmsapi v3 ACS3-HMAC-SHA256 signature headers, query params, and AbortSignal timeout
     let aliyunUrl = "";
     let aliyunHeaders: Record<string, string> = {};
+    let aliyunSignal: AbortSignal | null | undefined = null;
     const ali = createAliyunDysmsSender({
       accessKeyId: "LTAI_TEST_KEY",
       accessKeySecret: "TEST_SECRET_VALUE",
@@ -364,10 +431,12 @@ describe("auth-phone-otp E.164 normalization, rate limits, brute-force breaker, 
       fetcher: (async (url, init) => {
         aliyunUrl = String(url);
         aliyunHeaders = (init?.headers ?? {}) as Record<string, string>;
+        aliyunSignal = init?.signal;
         return new Response(JSON.stringify({ Code: "OK", BizId: "biz_42" }), { status: 200 });
       }) as typeof fetch,
     });
     expect(await ali.sendOtp({ phoneE164: "+8613800001234", code: "654321", ttlMinutes: 5 })).toEqual({ ok: true, messageId: "biz_42" });
+    expect(aliyunSignal).toBeInstanceOf(AbortSignal);
     expect(aliyunUrl).toContain("https://dysmsapi.aliyuncs.com/?");
     expect(aliyunUrl).toContain("PhoneNumbers=13800001234");
     expect(aliyunUrl).toContain("SignName=ANet");
