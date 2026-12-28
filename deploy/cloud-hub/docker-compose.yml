@@ -40,6 +40,20 @@ services:
       ANET_PLAN_ENABLED: "${ANET_PLAN_ENABLED:-0}"
       ANET_PLAN_PUBLIC_BASE_URL: "${ANET_PLAN_PUBLIC_BASE_URL:-https://plan.anet.sh/v1}"
       TENANT_METRICS_ANON_SALT: "${TENANT_METRICS_ANON_SALT:?set TENANT_METRICS_ANON_SALT in .env}"
+      # Read by server/src/tunnel-client.ts; set to match RELAY_SIGNING_SECRET in .env (zero hardcoded default).
+      COMMHUB_TUNNEL_SECRET: "${COMMHUB_TUNNEL_SECRET:-}"
+      # Optional external auth providers (disabled fail-closed when empty).
+      GOOGLE_OAUTH_CLIENT_ID: "${GOOGLE_OAUTH_CLIENT_ID:-}"
+      GOOGLE_OAUTH_CLIENT_SECRET: "${GOOGLE_OAUTH_CLIENT_SECRET:-}"
+      GOOGLE_OAUTH_REDIRECT_URI: "${GOOGLE_OAUTH_REDIRECT_URI:-}"
+      GOOGLE_OAUTH_ALLOWED_ORIGINS: "${GOOGLE_OAUTH_ALLOWED_ORIGINS:-}"
+      SMS_ALLOWED_REGIONS: "${SMS_ALLOWED_REGIONS:-}"
+      SMS_WEBHOOK_URL: "${SMS_WEBHOOK_URL:-}"
+      SMS_WEBHOOK_TOKEN: "${SMS_WEBHOOK_TOKEN:-}"
+      ALIYUN_SMS_ACCESS_KEY_ID: "${ALIYUN_SMS_ACCESS_KEY_ID:-}"
+      ALIYUN_SMS_ACCESS_KEY_SECRET: "${ALIYUN_SMS_ACCESS_KEY_SECRET:-}"
+      ALIYUN_SMS_SIGN_NAME: "${ALIYUN_SMS_SIGN_NAME:-}"
+      ALIYUN_SMS_TEMPLATE_CODE: "${ALIYUN_SMS_TEMPLATE_CODE:-}"
       # Use an alphanumeric/hex POSTGRES_PASSWORD (e.g. `openssl rand -hex 24`) or URL-encode special chars in DATABASE_URL.
       DATABASE_URL: "postgres://${POSTGRES_USER:-commhub}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-commhub}"
       COMMHUB_UPLOADS_DIR: "/data/uploads"
@@ -59,10 +73,14 @@ services:
       context: ../..
       dockerfile: deploy/cloud-hub/Dockerfile.relay
     restart: unless-stopped
+    volumes:
+      - relay_data:/var/lib/anet-relay
     environment:
       RELAY_HOST: "0.0.0.0"
       RELAY_PORT: "8787"
       RELAY_BASE_DOMAIN: "${RELAY_BASE_DOMAIN:-h.anet.sh}"
+      RELAY_REGISTRY_PATH: "${RELAY_REGISTRY_PATH:-/var/lib/anet-relay/registry.json}"
+      RELAY_TRUSTED_PROXY_IPS: "${RELAY_TRUSTED_PROXY_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12}"
       RELAY_SIGNING_SECRET: "${RELAY_SIGNING_SECRET:?set RELAY_SIGNING_SECRET in .env}"
     healthcheck:
       test: ["CMD-SHELL", "bun -e 'const r = await fetch(\"http://127.0.0.1:8787/_relay/health\"); if (!r.ok) process.exit(1);'"]
@@ -104,6 +122,7 @@ services:
 volumes:
   pg_data:
   hub_uploads:
+  relay_data:
   caddy_data:
   caddy_config:
 
