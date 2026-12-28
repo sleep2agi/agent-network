@@ -114,6 +114,9 @@ type SSEClient = {
    *  node token bound to that alias). Dashboard monitors / master-token streams on
    *  the same key leave it unset and are never superseded or counted here. */
   node?: NodeSubscriberInfo;
+  /** #6952 — optional lifecycle callback (e.g., release per-network SSE quota slot). */
+  onClose?: () => void;
+  abortCleanup?: () => void;
 };
 
 /** #507 — what the Hub knows about one node-scoped SSE connection. No tokens. */
@@ -144,6 +147,25 @@ export type NodeIdentityConflict = {
 
 // 一个 session 可能有多个 SSE 连接（重连时短暂并存）
 const clients = new Map<string, SSEClient[]>();
+const networkSseSlots = new Map<string, number>();
+
+/** #6952 — Atomic per-network SSE slot reservation to prevent concurrent oversell. */
+export function tryReserveNetworkSseSlot(networkId: string, limit: number): { ok: true; active: number; release: () => void } | { ok: false; active: number } {
+  const active = networkSseSlots.get(networkId) ?? 0;
+  const cap = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 0;
+  if (active + 1 > cap) return { ok: false, active };
+  networkSseSlots.set(networkId, active + 1);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    const next = (networkSseSlots.get(networkId) ?? 1) - 1;
+    if (next <= 0) networkSseSlots.delete(networkId);
+    else networkSseSlots.set(networkId, next);
+  };
+  return { ok: true, active: active + 1, release };
+}
+export function getActiveNetworkSseCount(networkId: string): number { return networkSseSlots.get(networkId) ?? 0; }
 
 function ts(): string {
   return new Date().toTimeString().slice(0, 8);
@@ -240,6 +262,8 @@ function printableKey(key: string): string {
 function closeClient(client: SSEClient, reason: string): void {
   if (client.closed) return;
   client.closed = true;
+  if (client.abortCleanup) { client.abortCleanup(); client.abortCleanup = undefined; }
+  if (client.onClose) { const fn = client.onClose; client.onClose = undefined; try { fn(); } catch {} }
   if (client.keepaliveTimer) clearInterval(client.keepaliveTimer);
   try {
     client.controller.close();
@@ -368,12 +392,16 @@ function ensureLivenessSweep(): void {
 export function createSSEStream(
   sessionName: string,
   networkId?: string | null,
-  opts: { node?: Omit<NodeSubscriberInfo, "connectedAt"> } = {},
+  opts: { node?: Omit<NodeSubscriberInfo, "connectedAt">; onClose?: () => void; signal?: AbortSignal } = {},
 ): Response {
   return createStreamForKey(
     clientKey(sessionName, networkId),
     { type: "connected", session: sessionName, network_id: networkId ?? null },
-    opts.node ? { node: { ...opts.node, connectedAt: Date.now() } } : {},
+    {
+      ...(opts.node ? { node: { ...opts.node, connectedAt: Date.now() } } : {}),
+      ...(opts.onClose ? { onClose: opts.onClose } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    },
   );
 }
 
@@ -494,6 +522,8 @@ export function createNetworkObserverStream(
     subscriberUserId?: string;
     eventFilter?: (event: Record<string, unknown>) => boolean;
     eventTransform?: (event: Record<string, unknown>) => Record<string, unknown>;
+    onClose?: () => void;
+    signal?: AbortSignal;
   } = {},
 ): Response {
   return createStreamForKey(
@@ -509,12 +539,21 @@ export function createUserEventStream(
   networkId: string,
   userId: string,
   plugins: Record<string, unknown> = {},
-  opts: { eventTransform?: (event: Record<string, unknown>) => Record<string, unknown> } = {},
+  opts: {
+    eventTransform?: (event: Record<string, unknown>) => Record<string, unknown>;
+    onClose?: () => void;
+    signal?: AbortSignal;
+  } = {},
 ): Response {
   return createStreamForKey(
     userKey(networkId, userId),
     { ...plugins, type: "connected", user: true, network_id: networkId, user_id: userId },
-    { subscriberUserId: userId, ...(opts.eventTransform ? { eventTransform: opts.eventTransform } : {}) },
+    {
+      subscriberUserId: userId,
+      ...(opts.eventTransform ? { eventTransform: opts.eventTransform } : {}),
+      ...(opts.onClose ? { onClose: opts.onClose } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    },
   );
 }
 
@@ -526,6 +565,8 @@ function createStreamForKey(
     eventFilter?: (event: Record<string, unknown>) => boolean;
     eventTransform?: (event: Record<string, unknown>) => Record<string, unknown>;
     node?: NodeSubscriberInfo;
+    onClose?: () => void;
+    signal?: AbortSignal;
   } = {},
 ): Response {
   const encoder = new TextEncoder();
@@ -543,7 +584,20 @@ function createStreamForKey(
         ...(opts.eventFilter ? { eventFilter: opts.eventFilter } : {}),
         ...(opts.eventTransform ? { eventTransform: opts.eventTransform } : {}),
         ...(opts.node ? { node: opts.node } : {}),
+        ...(opts.onClose ? { onClose: opts.onClose } : {}),
       };
+      if (opts.signal) {
+        if (opts.signal.aborted) {
+          closeClient(client, "req-aborted-prestart");
+          return;
+        }
+        const onAbort = () => {
+          closeClient(client, "req-abort");
+          pruneClosed(key);
+        };
+        opts.signal.addEventListener("abort", onAbort, { once: true });
+        client.abortCleanup = () => opts.signal?.removeEventListener("abort", onAbort);
+      }
 
       const presenceUser = isUserStreamClient(client) ? client.subscriberUserId! : null;
       const wasOnline = presenceUser ? isUserOnline(presenceUser) : true;

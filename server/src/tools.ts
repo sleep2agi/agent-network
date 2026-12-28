@@ -63,6 +63,8 @@ import { noteModelAuthHealth } from "./model-auth-notify.js";
 import { COMPACT_ALIAS_LIMIT, parseAliasFilter } from "./alias-filter.js";
 import { createHash } from "node:crypto";
 import { activeNodeTokenIds, revokeNodeTokens } from "./node-token-identity.js";
+import { checkNodeQuota, consumeDailyTaskQuotaInTx, isTenantQuotasEnabled, publicQuotaErrorBody } from "./tenant-quotas.js";
+import { cloudTenantRateMonitor, recordTenantQuotaDenial, TenantQuotaError } from "./tenant-rest.js";
 import { observeToolsCallRejections } from "./mcp-rejection-log.js";
 import { db, uuidv4, logTaskEvent, chainReplyToParent, hashToken, generateId, generateNetworkToken, syncScheduledRunForTask } from "./db.js";
 import { pgUtcTimestamptz } from "./db-adapter.js";
@@ -2762,28 +2764,38 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const resolvedActualTo = actualTo(target, effectiveNetId);
       // #500 step 2 — what is already queued on the target, read BEFORE this task is written (advice only, never blocks).
       const queueInfo = dispatchQueueInfo(targetAlias, effectiveNetId, target.session?.status, ttl_seconds || 3600);
-      // 事务：inbox + tasks 双写 + 触碰目标 session 的 task/updated_at（让
-      // dashboard 在派任务一刻就反映出"任务已下发"，不再等 agent 的
-      // report_status 心跳；status 字段交给 agent，避免与 working/idle
-      // 报告冲突）。
-      db.transaction(() => {
-        db.run(
-          `INSERT INTO inbox (id, task_id, session_name, node_id, type, priority, content, context, from_session, requires_response, network_id, meta_json)
-           VALUES (?1, ?1, ?2, ?3, 'task', ?4, ?5, ?6, ?7, 'reply', ?8, ?9)`,
-          [id, targetAlias, targetNodeId, priority, task, context ?? null, from_session, effectiveNetId ?? null, metaJsonWithParent]
-        );
-        db.run(
-          `INSERT INTO tasks (task_id, from_node_id, from_name, to_node_id, to_name, priority, status, content, requires_response, created_at, delivered_at, expires_at, network_id, parent_task_id, meta_json)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'delivered', ?7, 'reply', datetime('now'), datetime('now'), datetime('now', ?8), ?9, ?10, ?11)`,
-          [id, fromNodeId, from_session, targetNodeId, targetAlias, priority, task, `+${ttl_seconds || 3600} seconds`, effectiveNetId ?? null, parentTaskId, metaJsonWithParent]
-        );
-        const touchParams: any[] = [sessionTaskPreview(task), targetAlias];
-        let touchSql = `UPDATE sessions SET task = ${sessionTaskOnDispatch("?1")}, updated_at = datetime('now') WHERE alias = ?2`;
-        touchSql = addScope(touchSql, touchParams, effectiveNetId);
-        db.run(touchSql, touchParams);
-        // #1548 —— 能派活的发送方不可能真的 blocked;此处出 blocked → idle。
-        if (!humanSender) releaseBlockedSession(from_session, effectiveNetId);
-      });
+      // 事务：inbox + tasks 双写 + #6952 云配额扣减同事务（任一写入失败自动回滚配额）+ 触碰目标 session 的 task/updated_at。
+      try {
+        db.transaction(() => {
+          if (effectiveNetId && isTenantQuotasEnabled()) {
+            const quota = consumeDailyTaskQuotaInTx(db, { networkId: effectiveNetId });
+            if (!quota.ok) throw new TenantQuotaError(publicQuotaErrorBody(quota), quota);
+          }
+          db.run(
+            `INSERT INTO inbox (id, task_id, session_name, node_id, type, priority, content, context, from_session, requires_response, network_id, meta_json)
+             VALUES (?1, ?1, ?2, ?3, 'task', ?4, ?5, ?6, ?7, 'reply', ?8, ?9)`,
+            [id, targetAlias, targetNodeId, priority, task, context ?? null, from_session, effectiveNetId ?? null, metaJsonWithParent]
+          );
+          db.run(
+            `INSERT INTO tasks (task_id, from_node_id, from_name, to_node_id, to_name, priority, status, content, requires_response, created_at, delivered_at, expires_at, network_id, parent_task_id, meta_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'delivered', ?7, 'reply', datetime('now'), datetime('now'), datetime('now', ?8), ?9, ?10, ?11)`,
+            [id, fromNodeId, from_session, targetNodeId, targetAlias, priority, task, `+${ttl_seconds || 3600} seconds`, effectiveNetId ?? null, parentTaskId, metaJsonWithParent]
+          );
+          const touchParams: any[] = [sessionTaskPreview(task), targetAlias];
+          let touchSql = `UPDATE sessions SET task = ${sessionTaskOnDispatch("?1")}, updated_at = datetime('now') WHERE alias = ?2`;
+          touchSql = addScope(touchSql, touchParams, effectiveNetId);
+          db.run(touchSql, touchParams);
+          // #1548 —— 能派活的发送方不可能真的 blocked;此处出 blocked → idle。
+          if (!humanSender) releaseBlockedSession(from_session, effectiveNetId);
+        });
+      } catch (err) {
+        if (err instanceof TenantQuotaError) {
+          if (err.quotaResult) recordTenantQuotaDenial(err.quotaResult);
+          return { content: [{ type: "text" as const, text: JSON.stringify(err.body) }] };
+        }
+        throw err;
+      }
+      if (effectiveNetId && isTenantQuotasEnabled()) cloudTenantRateMonitor.recordWrite(effectiveNetId);
       logTaskEvent(id, null, "delivered", from_session, parentTaskId ? `→ ${targetAlias} (parent=${parentTaskId.slice(0,8)})` : `→ ${targetAlias}`);
       // B 止血（口径 ①）：节点发出一条任务，同样是「该 alias 有产出」的证据（见 acked-unconfirmed.ts）。
       if (!humanSender) { try { markReply(from_session, effectiveNetId ?? null); } catch {} }
@@ -6089,6 +6101,14 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const callerRole = callerNetworkRole(effectiveNetId);
         if (callerRole !== "admin" && callerRole !== "owner") {
           return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "insufficient_role_for_create_node", required_role: "admin", caller_role: callerRole }) }] };
+        }
+      }
+      // #6952 — Track 2 PR3 cloud node quota & network freeze guard (default OFF).
+      if (effectiveNetId && isTenantQuotasEnabled()) {
+        const quota = checkNodeQuota(db, { networkId: effectiveNetId });
+        if (!quota.ok) {
+          recordTenantQuotaDenial(quota);
+          return { content: [{ type: "text" as const, text: JSON.stringify(publicQuotaErrorBody(quota)) }] };
         }
       }
 

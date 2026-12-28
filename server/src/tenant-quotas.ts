@@ -3,7 +3,7 @@
 // Leaf module: zero imports from server.ts / plan-*.ts; default OFF for self-hosted OSS Hubs.
 import type { DbAdapter } from "./db-adapter.js";
 
-export const TENANT_QUOTA_TABLE_NAMES = ["tenant_usage_daily", "tenant_controls"] as const;
+export const TENANT_QUOTA_TABLE_NAMES = ["tenant_usage_daily", "tenant_controls", "tenant_storage_reservations"] as const;
 export type TenantTier = "free" | "pro" | "team";
 export type TenantQuotaKind = "networks" | "nodes" | "tasks_daily" | "storage_bytes" | "sse_connections";
 
@@ -22,7 +22,7 @@ export type TenantQuotaCheckResult =
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 const VALID_TIERS = new Set<string>(["free", "pro", "team"]);
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/g;
 const TIER_RANK: Record<TenantTier, number> = { free: 0, pro: 1, team: 2 };
 
 const DEFAULT_TIER_LIMITS: Record<TenantTier, Omit<TenantQuotaLimits, "tier">> = {
@@ -50,6 +50,18 @@ CREATE TABLE IF NOT EXISTS tenant_controls (
   updated_by TEXT,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS tenant_storage_reservations (
+  file_id TEXT PRIMARY KEY,
+  network_id TEXT NOT NULL,
+  day_utc TEXT NOT NULL,
+  reserved_bytes INTEGER NOT NULL,
+  settled_bytes INTEGER,
+  status TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_storage_resv_net_status ON tenant_storage_reservations(network_id, status, expires_at);
 `;
 
 export const TENANT_QUOTA_SQL = {
@@ -88,6 +100,22 @@ export const TENANT_QUOTA_SQL = {
     ON CONFLICT(network_id, day_utc) DO UPDATE SET
       bytes_uploaded = tenant_usage_daily.bytes_uploaded + excluded.bytes_uploaded,
       updated_at = excluded.updated_at`,
+  refundDailyBytes: `UPDATE tenant_usage_daily
+    SET bytes_uploaded = CASE WHEN bytes_uploaded >= ?3 THEN bytes_uploaded - ?3 ELSE 0 END,
+        updated_at = ?4
+    WHERE network_id = ?1 AND day_utc = ?2`,
+  selectStorageReservation:
+    "SELECT file_id, network_id, day_utc, reserved_bytes, settled_bytes, status, expires_at FROM tenant_storage_reservations WHERE file_id = ?1 LIMIT 1",
+  insertStorageReservation: `INSERT INTO tenant_storage_reservations
+    (file_id, network_id, day_utc, reserved_bytes, settled_bytes, status, expires_at, updated_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+  transitionStorageReservation: `UPDATE tenant_storage_reservations
+    SET status = ?2, settled_bytes = ?3, updated_at = ?4
+    WHERE file_id = ?1 AND status = ?5`,
+  selectExpiredReservationsForNet:
+    "SELECT file_id, network_id, day_utc, reserved_bytes FROM tenant_storage_reservations WHERE network_id = ?1 AND status = 'reserved' AND expires_at <= ?2",
+  selectAllExpiredReservations:
+    "SELECT file_id, network_id, day_utc, reserved_bytes FROM tenant_storage_reservations WHERE status = 'reserved' AND expires_at <= ?1",
 } as const;
 
 export function ensureTenantQuotaSchema(adapter: DbAdapter): void {
@@ -106,7 +134,12 @@ function envPositiveInt(env: NodeJS.ProcessEnv, key: string, fallback: number): 
   const raw = env[key]?.trim();
   if (!raw) return fallback;
   const parsed = Number(raw);
-  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
+  return Number.isFinite(parsed) && Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function safeNonNegInt(value: unknown, fallback: number, min = 0): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.floor(value));
 }
 
 export function normalizeTenantTier(raw: unknown): TenantTier | null {
@@ -198,6 +231,26 @@ function exceeded(quota_kind: TenantQuotaKind, limit: number, used: number, tier
   return { ok: false, error: "quota_exceeded", quota_kind, limit, used, tier, upgrade_hint: "anet_plan_pro" };
 }
 
+export function publicQuotaErrorBody(
+  res: Extract<TenantQuotaCheckResult, { ok: false }>,
+): Record<string, unknown> {
+  if (res.error === "network_frozen") return { ok: false, error: "network_frozen" };
+  return {
+    ok: false,
+    error: "quota_exceeded",
+    quota: res.quota_kind,
+    quota_kind: res.quota_kind,
+    limit: res.limit,
+    used: res.used,
+    tier: res.tier,
+    upgrade_hint: res.upgrade_hint,
+  };
+}
+
+export function quotaHttpStatus(res: Extract<TenantQuotaCheckResult, { ok: false }>): 403 | 429 {
+  return res.error === "quota_exceeded" && res.quota_kind === "sse_connections" ? 429 : 403;
+}
+
 export function checkNetworkNotFrozen(
   adapter: DbAdapter,
   networkId: string,
@@ -214,10 +267,12 @@ export function checkNetworkCreationQuota(
   input: { userId: string; env?: NodeJS.ProcessEnv },
 ): TenantQuotaCheckResult {
   const env = input.env ?? process.env;
+  if (!isTenantQuotasEnabled(env)) {
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).networks_limit, used: 0, enforced: false };
+  }
   const tier = resolveUserHighestTier(adapter, input.userId);
   const limits = getTierQuotaLimits(tier, env);
   const used = Number(adapter.get<{ cnt: number }>(TENANT_QUOTA_SQL.countOwnedNetworks, input.userId)?.cnt ?? 0);
-  if (!isTenantQuotasEnabled(env)) return { ok: true, tier, limit: limits.networks_limit, used, enforced: false };
   if (used + 1 > limits.networks_limit) return exceeded("networks", limits.networks_limit, used, tier);
   return { ok: true, tier, limit: limits.networks_limit, used, enforced: true };
 }
@@ -227,11 +282,13 @@ export function checkNodeQuota(
   input: { networkId: string; env?: NodeJS.ProcessEnv },
 ): TenantQuotaCheckResult {
   const env = input.env ?? process.env;
-  const tier = resolveNetworkTier(adapter, input.networkId);
-  const limits = getTierQuotaLimits(tier, env);
-  if (!isTenantQuotasEnabled(env)) return { ok: true, tier, limit: limits.nodes_limit, used: 0, enforced: false };
+  if (!isTenantQuotasEnabled(env)) {
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).nodes_limit, used: 0, enforced: false };
+  }
   const freeze = checkNetworkNotFrozen(adapter, input.networkId, env);
   if (!freeze.ok) return freeze;
+  const tier = resolveNetworkTier(adapter, input.networkId);
+  const limits = getTierQuotaLimits(tier, env);
   const used = Number(adapter.get<{ cnt: number }>(TENANT_QUOTA_SQL.countActiveNodes, input.networkId)?.cnt ?? 0);
   if (used + 1 > limits.nodes_limit) return exceeded("nodes", limits.nodes_limit, used, tier);
   return { ok: true, tier, limit: limits.nodes_limit, used, enforced: true };
@@ -242,14 +299,39 @@ export function checkSseConnectionQuota(
   input: { networkId: string; activeConnections: number; env?: NodeJS.ProcessEnv },
 ): TenantQuotaCheckResult {
   const env = input.env ?? process.env;
-  const tier = resolveNetworkTier(adapter, input.networkId);
-  const limits = getTierQuotaLimits(tier, env);
-  const used = Math.max(0, Math.floor(input.activeConnections));
-  if (!isTenantQuotasEnabled(env)) return { ok: true, tier, limit: limits.sse_limit, used, enforced: false };
+  const used = safeNonNegInt(input.activeConnections, 0, 0);
+  if (!isTenantQuotasEnabled(env)) {
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).sse_limit, used, enforced: false };
+  }
   const freeze = checkNetworkNotFrozen(adapter, input.networkId, env);
   if (!freeze.ok) return freeze;
+  const tier = resolveNetworkTier(adapter, input.networkId);
+  const limits = getTierQuotaLimits(tier, env);
   if (used + 1 > limits.sse_limit) return exceeded("sse_connections", limits.sse_limit, used, tier);
   return { ok: true, tier, limit: limits.sse_limit, used, enforced: true };
+}
+
+export function consumeDailyTaskQuotaInTx(
+  adapter: DbAdapter,
+  input: { networkId: string; increment?: number; now?: Date; env?: NodeJS.ProcessEnv },
+): TenantQuotaCheckResult {
+  const env = input.env ?? process.env;
+  const inc = safeNonNegInt(input.increment, 1, 1);
+  if (!isTenantQuotasEnabled(env)) {
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).tasks_daily_limit, used: 0, enforced: false };
+  }
+  const now = input.now ?? new Date();
+  const day = utcDayKey(now);
+  const nowIso = now.toISOString();
+  const freeze = checkNetworkNotFrozen(adapter, input.networkId, env);
+  if (!freeze.ok) return freeze;
+  const tier = resolveNetworkTier(adapter, input.networkId);
+  const limits = getTierQuotaLimits(tier, env);
+  const row = adapter.get<{ tasks_count: number }>(TENANT_QUOTA_SQL.selectDailyUsage, input.networkId, day);
+  const used = Number(row?.tasks_count ?? 0);
+  if (used + inc > limits.tasks_daily_limit) return exceeded("tasks_daily", limits.tasks_daily_limit, used, tier);
+  adapter.run(TENANT_QUOTA_SQL.upsertDailyTasks, [input.networkId, day, inc, nowIso]);
+  return { ok: true as const, tier, limit: limits.tasks_daily_limit, used: used + inc, enforced: true };
 }
 
 export function checkAndConsumeDailyTaskQuota(
@@ -257,24 +339,67 @@ export function checkAndConsumeDailyTaskQuota(
   input: { networkId: string; increment?: number; now?: Date; env?: NodeJS.ProcessEnv },
 ): TenantQuotaCheckResult {
   const env = input.env ?? process.env;
-  const inc = Math.max(1, Math.floor(input.increment ?? 1));
   if (!isTenantQuotasEnabled(env)) {
-    const tier = resolveNetworkTier(adapter, input.networkId);
-    return { ok: true, tier, limit: getTierQuotaLimits(tier, env).tasks_daily_limit, used: 0, enforced: false };
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).tasks_daily_limit, used: 0, enforced: false };
   }
+  return adapter.transaction(() => consumeDailyTaskQuotaInTx(adapter, input));
+}
+
+function releaseExpiredReservationsInTx(adapter: DbAdapter, networkId: string | null, nowIso: string): number {
+  const rows = networkId
+    ? adapter.all<{ file_id: string; network_id: string; day_utc: string; reserved_bytes: number }>(TENANT_QUOTA_SQL.selectExpiredReservationsForNet, networkId, nowIso)
+    : adapter.all<{ file_id: string; network_id: string; day_utc: string; reserved_bytes: number }>(TENANT_QUOTA_SQL.selectAllExpiredReservations, nowIso);
+  let released = 0;
+  for (const r of rows) {
+    const upd = adapter.run(TENANT_QUOTA_SQL.transitionStorageReservation, [r.file_id, "expired", null, nowIso, "reserved"]);
+    if (upd.changes > 0) {
+      const b = safeNonNegInt(Number(r.reserved_bytes), 0, 0);
+      if (b > 0) adapter.run(TENANT_QUOTA_SQL.refundDailyBytes, [r.network_id, r.day_utc, b, nowIso]);
+      released += 1;
+    }
+  }
+  return released;
+}
+
+export function releaseExpiredStorageReservations(
+  adapter: DbAdapter,
+  opts: { networkId?: string; now?: Date } = {},
+): number {
+  const nowIso = (opts.now ?? new Date()).toISOString();
+  return adapter.transaction(() => releaseExpiredReservationsInTx(adapter, opts.networkId ?? null, nowIso));
+}
+
+export function refundStorageQuota(
+  adapter: DbAdapter,
+  input: { networkId: string; bytes: number; dayUtc?: string; now?: Date },
+): void {
+  const bytes = safeNonNegInt(input.bytes, 0, 0);
+  if (bytes <= 0) return;
   const now = input.now ?? new Date();
-  const day = utcDayKey(now);
-  const nowIso = now.toISOString();
+  const day = input.dayUtc || utcDayKey(now);
+  adapter.run(TENANT_QUOTA_SQL.refundDailyBytes, [input.networkId, day, bytes, now.toISOString()]);
+}
+
+export function checkStorageQuotaPreview(
+  adapter: DbAdapter,
+  input: { networkId: string; bytes: number; now?: Date; env?: NodeJS.ProcessEnv },
+): TenantQuotaCheckResult {
+  const env = input.env ?? process.env;
+  const bytes = safeNonNegInt(input.bytes, 0, 0);
+  if (!isTenantQuotasEnabled(env)) {
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).storage_limit_bytes, used: 0, enforced: false };
+  }
+  const nowIso = (input.now ?? new Date()).toISOString();
   return adapter.transaction(() => {
+    releaseExpiredReservationsInTx(adapter, input.networkId, nowIso);
     const freeze = checkNetworkNotFrozen(adapter, input.networkId, env);
     if (!freeze.ok) return freeze;
     const tier = resolveNetworkTier(adapter, input.networkId);
     const limits = getTierQuotaLimits(tier, env);
-    const row = adapter.get<{ tasks_count: number }>(TENANT_QUOTA_SQL.selectDailyUsage, input.networkId, day);
-    const used = Number(row?.tasks_count ?? 0);
-    if (used + inc > limits.tasks_daily_limit) return exceeded("tasks_daily", limits.tasks_daily_limit, used, tier);
-    adapter.run(TENANT_QUOTA_SQL.upsertDailyTasks, [input.networkId, day, inc, nowIso]);
-    return { ok: true as const, tier, limit: limits.tasks_daily_limit, used: used + inc, enforced: true };
+    const row = adapter.get<{ total_bytes: number }>(TENANT_QUOTA_SQL.sumStorageBytes, input.networkId);
+    const used = Number(row?.total_bytes ?? 0);
+    if (used + bytes > limits.storage_limit_bytes) return exceeded("storage_bytes", limits.storage_limit_bytes, used, tier);
+    return { ok: true as const, tier, limit: limits.storage_limit_bytes, used, enforced: true };
   });
 }
 
@@ -283,15 +408,15 @@ export function checkAndConsumeStorageQuota(
   input: { networkId: string; bytes: number; now?: Date; env?: NodeJS.ProcessEnv },
 ): TenantQuotaCheckResult {
   const env = input.env ?? process.env;
-  const bytes = Math.max(0, Math.floor(input.bytes));
+  const bytes = safeNonNegInt(input.bytes, 0, 0);
   if (!isTenantQuotasEnabled(env)) {
-    const tier = resolveNetworkTier(adapter, input.networkId);
-    return { ok: true, tier, limit: getTierQuotaLimits(tier, env).storage_limit_bytes, used: 0, enforced: false };
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).storage_limit_bytes, used: 0, enforced: false };
   }
   const now = input.now ?? new Date();
   const day = utcDayKey(now);
   const nowIso = now.toISOString();
   return adapter.transaction(() => {
+    releaseExpiredReservationsInTx(adapter, input.networkId, nowIso);
     const freeze = checkNetworkNotFrozen(adapter, input.networkId, env);
     if (!freeze.ok) return freeze;
     const tier = resolveNetworkTier(adapter, input.networkId);
@@ -301,6 +426,105 @@ export function checkAndConsumeStorageQuota(
     if (used + bytes > limits.storage_limit_bytes) return exceeded("storage_bytes", limits.storage_limit_bytes, used, tier);
     if (bytes > 0) adapter.run(TENANT_QUOTA_SQL.upsertDailyBytes, [input.networkId, day, bytes, nowIso]);
     return { ok: true as const, tier, limit: limits.storage_limit_bytes, used: used + bytes, enforced: true };
+  });
+}
+
+export function reserveStorageQuota(
+  adapter: DbAdapter,
+  input: { fileId: string; networkId: string; bytes: number; ttlMs?: number; now?: Date; env?: NodeJS.ProcessEnv },
+): TenantQuotaCheckResult {
+  const env = input.env ?? process.env;
+  const bytes = safeNonNegInt(input.bytes, 0, 0);
+  if (!isTenantQuotasEnabled(env)) {
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).storage_limit_bytes, used: 0, enforced: false };
+  }
+  const now = input.now ?? new Date();
+  const day = utcDayKey(now);
+  const nowIso = now.toISOString();
+  const ttlMs = safeNonNegInt(input.ttlMs, 15 * 60_000, 1_000);
+  const expiresIso = new Date(now.getTime() + ttlMs).toISOString();
+  return adapter.transaction(() => {
+    releaseExpiredReservationsInTx(adapter, input.networkId, nowIso);
+    const freeze = checkNetworkNotFrozen(adapter, input.networkId, env);
+    if (!freeze.ok) return freeze;
+    const tier = resolveNetworkTier(adapter, input.networkId);
+    const limits = getTierQuotaLimits(tier, env);
+    const existing = adapter.get<{ reserved_bytes: number; status: string }>(TENANT_QUOTA_SQL.selectStorageReservation, input.fileId);
+    const used = Number(adapter.get<{ total_bytes: number }>(TENANT_QUOTA_SQL.sumStorageBytes, input.networkId)?.total_bytes ?? 0);
+    if (existing) return { ok: true as const, tier, limit: limits.storage_limit_bytes, used, enforced: true };
+    if (used + bytes > limits.storage_limit_bytes) return exceeded("storage_bytes", limits.storage_limit_bytes, used, tier);
+    if (bytes > 0) adapter.run(TENANT_QUOTA_SQL.upsertDailyBytes, [input.networkId, day, bytes, nowIso]);
+    adapter.run(TENANT_QUOTA_SQL.insertStorageReservation, [input.fileId, input.networkId, day, bytes, null, "reserved", expiresIso, nowIso]);
+    return { ok: true as const, tier, limit: limits.storage_limit_bytes, used: used + bytes, enforced: true };
+  });
+}
+
+export function releaseStorageReservation(
+  adapter: DbAdapter,
+  input: { fileId: string; status?: "cancelled" | "expired"; now?: Date },
+): boolean {
+  const nowIso = (input.now ?? new Date()).toISOString();
+  const nextStatus = input.status ?? "cancelled";
+  return adapter.transaction(() => {
+    const row = adapter.get<{ network_id: string; day_utc: string; reserved_bytes: number; status: string }>(
+      TENANT_QUOTA_SQL.selectStorageReservation, input.fileId,
+    );
+    if (!row || row.status !== "reserved") return false;
+    const upd = adapter.run(TENANT_QUOTA_SQL.transitionStorageReservation, [input.fileId, nextStatus, null, nowIso, "reserved"]);
+    if (upd.changes <= 0) return false;
+    const b = safeNonNegInt(Number(row.reserved_bytes), 0, 0);
+    if (b > 0) adapter.run(TENANT_QUOTA_SQL.refundDailyBytes, [row.network_id, row.day_utc, b, nowIso]);
+    return true;
+  });
+}
+
+export function settleStorageReservation(
+  adapter: DbAdapter,
+  input: { fileId: string; networkId: string; actualBytes: number; now?: Date; env?: NodeJS.ProcessEnv },
+): TenantQuotaCheckResult & { idempotent?: boolean } {
+  const env = input.env ?? process.env;
+  const actualBytes = safeNonNegInt(input.actualBytes, 0, 0);
+  if (!isTenantQuotasEnabled(env)) {
+    return { ok: true, tier: "free", limit: getTierQuotaLimits("free", env).storage_limit_bytes, used: 0, enforced: false };
+  }
+  const now = input.now ?? new Date();
+  const day = utcDayKey(now);
+  const nowIso = now.toISOString();
+  return adapter.transaction(() => {
+    const row = adapter.get<{ network_id: string; day_utc: string; reserved_bytes: number; status: string }>(
+      TENANT_QUOTA_SQL.selectStorageReservation, input.fileId,
+    );
+    const tier = resolveNetworkTier(adapter, input.networkId);
+    const limits = getTierQuotaLimits(tier, env);
+    if (row?.status === "settled") {
+      const used = Number(adapter.get<{ total_bytes: number }>(TENANT_QUOTA_SQL.sumStorageBytes, input.networkId)?.total_bytes ?? 0);
+      return { ok: true as const, tier, limit: limits.storage_limit_bytes, used, enforced: true, idempotent: true };
+    }
+    const freeze = checkNetworkNotFrozen(adapter, input.networkId, env);
+    if (!freeze.ok) return freeze;
+    const used = Number(adapter.get<{ total_bytes: number }>(TENANT_QUOTA_SQL.sumStorageBytes, input.networkId)?.total_bytes ?? 0);
+    if (row?.status === "reserved") {
+      const reserved = safeNonNegInt(Number(row.reserved_bytes), 0, 0);
+      const delta = actualBytes - reserved;
+      if (delta > 0 && used + delta > limits.storage_limit_bytes) {
+        return exceeded("storage_bytes", limits.storage_limit_bytes, used, tier);
+      }
+      const upd = adapter.run(TENANT_QUOTA_SQL.transitionStorageReservation, [input.fileId, "settled", actualBytes, nowIso, "reserved"]);
+      if (upd.changes <= 0) return { ok: true as const, tier, limit: limits.storage_limit_bytes, used, enforced: true, idempotent: true };
+      if (delta > 0) adapter.run(TENANT_QUOTA_SQL.upsertDailyBytes, [input.networkId, row.day_utc, delta, nowIso]);
+      else if (delta < 0) adapter.run(TENANT_QUOTA_SQL.refundDailyBytes, [input.networkId, row.day_utc, -delta, nowIso]);
+      return { ok: true as const, tier, limit: limits.storage_limit_bytes, used: Math.max(0, used + delta), enforced: true };
+    }
+    // No active reservation (legacy pending or previously expired/cancelled): charge full actualBytes & mark settled idempotently.
+    if (used + actualBytes > limits.storage_limit_bytes) return exceeded("storage_bytes", limits.storage_limit_bytes, used, tier);
+    if (row) {
+      const upd = adapter.run(TENANT_QUOTA_SQL.transitionStorageReservation, [input.fileId, "settled", actualBytes, nowIso, row.status]);
+      if (upd.changes <= 0) return { ok: true as const, tier, limit: limits.storage_limit_bytes, used, enforced: true, idempotent: true };
+    } else {
+      adapter.run(TENANT_QUOTA_SQL.insertStorageReservation, [input.fileId, input.networkId, day, actualBytes, actualBytes, "settled", nowIso, nowIso]);
+    }
+    if (actualBytes > 0) adapter.run(TENANT_QUOTA_SQL.upsertDailyBytes, [input.networkId, day, actualBytes, nowIso]);
+    return { ok: true as const, tier, limit: limits.storage_limit_bytes, used: used + actualBytes, enforced: true };
   });
 }
 

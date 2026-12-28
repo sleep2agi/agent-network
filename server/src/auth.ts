@@ -4,7 +4,7 @@
 import { db, generateId, hashPassword, verifyPassword, hashToken, generateToken, generateUserToken, generateNetworkToken, uuidv4 } from "./db.js"; import { deleteDepartmentsForNetwork, deleteMemberGoal, groupTx, removeMemberFromChatGroups } from "./departments.js"; // #419: also ensures network_members.department_id exists (same line on purpose: docs pin auth.ts line numbers)
 import { WEAK_PASSWORDS } from "./password-dict.js"; import { passwordNetworkTokens, type KeptNetworkToken } from "./password-network-tokens.js";
 import { checkNodeTokenClaim, legacyNodeHolder } from "./node-token-ownership.js";
-import { NETWORK_REST_COLUMNS, NETWORK_REST_SELECT, sqlColumns } from "./rest-projections.js";
+import { NETWORK_REST_COLUMNS, NETWORK_REST_SELECT, sqlColumns } from "./rest-projections.js"; import { checkNetworkCreationQuota, isTenantQuotasEnabled, publicQuotaErrorBody } from "./tenant-quotas.js"; import { assertNodeTokenTenantQuota, recordTenantQuotaDenial, TenantQuotaError } from "./tenant-rest.js";
 import { deleteAgentGrants, isAgentRestricted } from "./agent-access.js"; import { deleteTaskGrantsForMember, newMemberTaskAccess, type TaskAccessMode } from "./task-access.js"; // 一行两个 import:文档钉着 auth.ts 的行号
 
 // Round-6 A1 hardening — dummy hash for username-enumeration timing
@@ -267,17 +267,13 @@ export function createNetworkTokenForNode(userId: string, networkId: string, nod
     db.transaction(() => {
       nodeId = checkNodeTokenClaim(userId, networkId, nodeName, nodeId);
       if (nodeId) {
-        const existing = db.get<{ network_id: string | null; owner_user_id: string | null; alias: string | null }>(
-          "SELECT network_id, owner_user_id, alias FROM nodes WHERE node_id = ?1",
-          nodeId,
-        );
+        const existing = db.get<{ network_id: string | null; owner_user_id: string | null; alias: string | null }>("SELECT network_id, owner_user_id, alias FROM nodes WHERE node_id = ?1", nodeId);
         if (existing?.network_id && existing.network_id !== networkId) throw new Error("cross_network_node");
         if (existing?.alias && existing.alias !== nodeName) throw new Error("node_owner_mismatch");
-        // Existing pre-RFC-036 rows have no trustworthy owner anchor. A token
-        // refresh must not turn knowledge of a legacy node_id into ownership.
-        // A same-holder refresh binds the token, without filling the row owner.
+        // Existing pre-RFC-036 rows have no trustworthy owner anchor; require legacy holder check.
         if (existing && !existing.owner_user_id && !legacyNodeHolder(userId, networkId, nodeName, nodeId)) throw new Error("node_owner_unclaimed");
         if (existing?.owner_user_id && existing.owner_user_id !== userId) throw new Error("node_owner_mismatch");
+        assertNodeTokenTenantQuota(db, networkId, !existing);
         db.run(
           `INSERT INTO nodes (node_id, node_name, alias, network_id, owner_user_id, updated_at)
            VALUES (?1, ?2, ?2, ?3, ?4, datetime('now'))
@@ -296,6 +292,9 @@ export function createNetworkTokenForNode(userId: string, networkId: string, nod
             [userId, nodeId, JSON.stringify({ node_id: nodeId, network_id: networkId }), networkId],
           );
         }
+      } else {
+        const hasAliasNode = !!db.get("SELECT 1 FROM nodes WHERE network_id = ?1 AND alias = ?2 AND COALESCE(lifecycle_state, 'active') != 'deleted' LIMIT 1", networkId, nodeName);
+        assertNodeTokenTenantQuota(db, networkId, !hasAliasNode);
       }
       db.run(
         "INSERT INTO api_tokens (token_id, token_hash, user_id, network_id, name, scope, bound_node_id, node_identity_epoch) VALUES (?1, ?2, ?3, ?4, ?5, 'network', ?6, 2)",
@@ -303,6 +302,7 @@ export function createNetworkTokenForNode(userId: string, networkId: string, nod
       );
     });
   } catch (error: any) {
+    if (error instanceof TenantQuotaError) return error.body as any;
     const code = String(error?.message || "node_token_create_failed");
     if (code === "cross_network_node" || code === "node_owner_unclaimed" || code === "node_owner_mismatch") return { ok: false, error: code };
     throw error;
@@ -492,36 +492,46 @@ export function maxNetworksPerUser(): number {
 }
 
 export function createNetwork(userId: string, name: string, description?: string) {
-  // 上限检查（#2980）：admin 无限，其余按 COMMHUB_MAX_NETWORKS_PER_USER（默认 2）
-  const user = db.get<any>("SELECT role FROM users WHERE user_id = ?1", userId);
-  const ownedCount = db.get<{ cnt: number }>("SELECT COUNT(*) as cnt FROM networks WHERE owner_id = ?1", userId);
-  if (user?.role !== "admin") {
-    const max = maxNetworksPerUser();
-    if ((ownedCount?.cnt || 0) >= max) {
-      // 文案要能自解释：不出现「套餐」，并说出怎么改。
-      return {
-        ok: false,
-        error: `quota exceeded: max ${max} networks per user on this hub `
-          + `(set COMMHUB_MAX_NETWORKS_PER_USER to change it)`,
-      };
+  return db.transaction(() => {
+    // 上限检查（#2980 / #6952）：admin 无限；云配额开启时走 tiered 配额防并发超卖，否则按 COMMHUB_MAX_NETWORKS_PER_USER（默认 2）
+    const user = db.get<any>("SELECT role FROM users WHERE user_id = ?1", userId);
+    if (user?.role !== "admin") {
+      if (isTenantQuotasEnabled()) {
+        const q = checkNetworkCreationQuota(db, { userId });
+        if (!q.ok) {
+          recordTenantQuotaDenial(q);
+          return publicQuotaErrorBody(q) as any;
+        }
+      } else {
+        const ownedCount = db.get<{ cnt: number }>("SELECT COUNT(*) as cnt FROM networks WHERE owner_id = ?1", userId);
+        const max = maxNetworksPerUser();
+        if ((ownedCount?.cnt || 0) >= max) {
+          // 文案要能自解释：不出现「套餐」，并说出怎么改。
+          return {
+            ok: false,
+            error: `quota exceeded: max ${max} networks per user on this hub `
+              + `(set COMMHUB_MAX_NETWORKS_PER_USER to change it)`,
+          };
+        }
+      }
     }
-  }
 
-  const existing = db.get<any>(
-    "SELECT network_id FROM networks WHERE owner_id = ?1 AND network_name = ?2",
-    userId, name);
-  if (existing) return { ok: false, error: "network name already exists" };
+    const existing = db.get<any>(
+      "SELECT network_id FROM networks WHERE owner_id = ?1 AND network_name = ?2",
+      userId, name);
+    if (existing) return { ok: false, error: "network name already exists" };
 
-  const networkId = generateId("net");
-  db.run(
-    "INSERT INTO networks (network_id, network_name, owner_id, description) VALUES (?1, ?2, ?3, ?4)",
-    [networkId, name, userId, description || null]
-  );
-  db.run(
-    "INSERT INTO network_members (network_id, user_id, role) VALUES (?1, ?2, 'owner')",
-    [networkId, userId]
-  );
-  return { ok: true, network_id: networkId, network_name: name };
+    const networkId = generateId("net");
+    db.run(
+      "INSERT INTO networks (network_id, network_name, owner_id, description) VALUES (?1, ?2, ?3, ?4)",
+      [networkId, name, userId, description || null]
+    );
+    db.run(
+      "INSERT INTO network_members (network_id, user_id, role) VALUES (?1, ?2, 'owner')",
+      [networkId, userId]
+    );
+    return { ok: true, network_id: networkId, network_name: name };
+  });
 }
 
 export function listTokens(userId: string) {
