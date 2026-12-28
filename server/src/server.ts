@@ -328,6 +328,7 @@ import { createSessionSourceTransport } from "./session-source-transport.js";
 import { recordDeliveredStaleEvents } from "./task-lifecycle-watcher.js";
 import { SIDE_THREAD_FEATURE_FLAG, SideThreadCoordinator, SideThreadPortRegistry, SideThreadStore, type SideThreadActor, type SideThreadAttachmentRef, type SideThreadExecutionPort } from "./side-thread.js";
 import { handleSideThreadHttpRequest } from "./side-thread-http.js";
+import { handlePlanRestRequest } from "./plan-rest.js";
 import { createProductionSideThreadTransport } from "./side-thread-production.js";
 import { parseHubTimestamp } from "./hub-timestamp";
 import { logTaskRejection } from "./task-rejection-log.js";
@@ -4399,6 +4400,11 @@ return Bun.serve({
       logAudit(resolved.user.user_id, resolved.user.username, "admin_user_created", "user", result.user.user_id,
         JSON.stringify({ username: result.user.username, membership: result.membership }), clientIP, result.membership?.network_id);
       return withCors(req, Response.json({ ok: true, user: result.user, personal_network_id: result.network_id, membership: result.membership }));
+    }
+
+    if (url.pathname === "/api/plan" || url.pathname.startsWith("/api/plan/") || url.pathname === "/api/admin/plan" || url.pathname.startsWith("/api/admin/plan/")) {
+      const planToken = requestToken(req, { allowQueryToken: false });
+      return withCors(req, await handlePlanRestRequest({ req, url, rawToken: planToken }));
     }
 
     // ── V3: Admin APIs (require auth) ──
