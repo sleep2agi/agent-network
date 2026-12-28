@@ -405,9 +405,67 @@ describe("#6762 REST /api/networks/:id/org-goals CRUD, inheritance & auth", () =
     expect(putRes.status).toBe(200);
     expect(db.get("SELECT 1 AS x FROM network_org_goals WHERE network_id = ?1 AND scope_id = ?2", NET, tempId)).toBeTruthy();
 
+    const path = `/api/networks/${NET}/org-goals/${tempId}`;
+    const history = `${path}/history`;
+    for (const body of [{ goal: " 第二版 " }, { doc: "正文🎯" }, { doc: "正文🌱" },
+      { goal: "第二版", doc: "正文🌱" }, { goal: null, doc: null }, { doc: "" }]) {
+      expect((await httpJson(ownerTok, "PUT", path, body)).status).toBe(200);
+    }
+    for (const tok of [memberTok, viewerHeadTok, nodeTok]) {
+      const page = await httpJson(tok, "GET", history);
+      expect(page.status).toBe(200);
+      expect(page.cacheControl).toBe("no-store");
+      expect(page.body).toMatchObject({ network_id: NET, scope_id: tempId, limit: 20, offset: 0, next_offset: null });
+      const rows = page.body.history;
+      expect(rows.map((r: any) => [r.action, r.before_goal, r.after_goal, r.before_doc_len, r.after_doc_len])).toEqual([
+        ["clear", "第二版", null, 3, 0], ["update", "第二版", "第二版", 3, 3],
+        ["update", "第二版", "第二版", 5, 3], ["update", "待清理目标", "第二版", 5, 5],
+        ["create", null, "待清理目标", 0, 5],
+      ]);
+      for (const row of rows) {
+        expect(row).toMatchObject({ actor_user_id: ownerId, scope_id: tempId, network_id: NET });
+        expect(row.created_at).toBeTruthy();
+        expect(row.doc).toBeUndefined();
+      }
+      expect(JSON.stringify(rows)).not.toContain("正文");
+      const first = (await httpJson(tok, "GET", history + "?limit=2")).body;
+      expect(first.history).toEqual(rows.slice(0, 2));
+      expect(first.next_offset).toBe(2);
+      const last = (await httpJson(tok, "GET", history + `?limit=100&offset=${first.next_offset}`)).body;
+      expect(last.limit).toBe(50);
+      expect(last.history).toEqual(rows.slice(2));
+      expect(last.next_offset).toBeNull();
+    }
+    for (const tok of [null, foreignTok, foreignNodeTok]) {
+      const denied = await httpJson(tok, "GET", history);
+      expect(denied.status).toBe(tok ? 403 : 401);
+      expect(denied.cacheControl).toBe("no-store");
+      expect(denied.body.history).toBeUndefined();
+    }
+    for (const invalid of ["__root__", "missing", "%ZZ"]) {
+      expect((await httpJson(ownerTok, "GET", `/api/networks/${NET}/org-goals/${invalid}/history`)).status).toBe(404);
+    }
+    expect((await httpJson(ownerTok, "PUT", history, { goal: "no" })).status).toBe(405);
+
     const del = deleteDepartment(NET, tempId);
     expect(del.ok).toBe(true);
     expect(db.get("SELECT 1 AS x FROM network_org_goals WHERE network_id = ?1 AND scope_id = ?2", NET, tempId)).toBeFalsy();
+    expect((await httpJson(ownerTok, "GET", history)).status).toBe(404);
+    expect(db.all("SELECT id FROM network_org_goals_audit WHERE network_id=?1 AND scope_id=?2", NET, tempId)).toHaveLength(5);
+
+    const { register, deleteNetwork } = await import("./auth.js");
+    const isolated = register(`og6896_${stamp}`, PW);
+    const net = isolated.network_id!;
+    const root = `/api/networks/${net}/org-goals/root`;
+    const secret = "ntok_" + "private".repeat(3);
+    expect((await httpJson(isolated.token!, "PUT", root, { goal: secret, doc: secret })).status).toBe(200);
+    const audit = (await httpJson(isolated.token!, "GET", root + "/history")).body.history;
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ scope_id: "root", action: "create", network_id: net });
+    expect(JSON.stringify(audit)).not.toContain(secret);
+    expect(deleteNetwork(isolated.user!.user_id, net).ok).toBe(true);
+    expect(db.get("SELECT id FROM network_org_goals_audit WHERE network_id=?1", net)).toBeFalsy();
+    expect(db.get("SELECT id FROM network_org_goals_audit WHERE network_id=?1", NET)).toBeTruthy();
   });
 
   test("org_whoami exposes org_goals chain (non-null ancestors only) without modifying tools/list schema", async () => {
@@ -525,6 +583,9 @@ describe("#6762 REST /api/networks/:id/org-goals CRUD, inheritance & auth", () =
       expect(pg, `${name} no SQLite julianday/json_extract/datetime`).not.toMatch(/\b(julianday|json_extract|datetime)\s*\(/i);
     }
     const pgUpsert = sqliteToPostgres(ORG_GOALS_SQL.upsert);
+    expect(sqliteToPostgres(ORG_GOALS_SQL.createAudit)).toContain("BIGSERIAL PRIMARY KEY");
+    expect(sqliteToPostgres(ORG_GOALS_SQL.history)).toContain("ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4");
+    expect(sqliteToPostgres(ORG_GOALS_SQL.insertAudit)).toContain("$8");
     expect(pgUpsert).toContain("ON CONFLICT(network_id, scope_id) DO UPDATE SET");
     expect(pgUpsert).toContain("$1");
     expect(pgUpsert).toContain("$5");

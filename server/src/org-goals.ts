@@ -6,6 +6,7 @@
 //   - SQLite + PostgreSQL 原生双兼容（所有 SQL 仅用标准占位符、ON CONFLICT 与 datetime('now')）。
 
 import { db } from "./db.js";
+import { redactTokens } from "./redact-tokens.js";
 
 export const ROOT_SCOPE_ID = "root";
 export const ROOT_STORAGE_SCOPE_ID = "__root__";
@@ -13,6 +14,26 @@ export const ORG_GOAL_MAX_LEN = 200;
 export const ORG_DOC_MAX_LEN = 20_000;
 
 export const ORG_GOALS_SQL = {
+  createAudit: `CREATE TABLE IF NOT EXISTS network_org_goals_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    network_id TEXT NOT NULL REFERENCES networks(network_id) ON DELETE CASCADE,
+    scope_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('create','update','clear')),
+    actor_user_id TEXT NOT NULL,
+    before_goal TEXT, after_goal TEXT,
+    before_doc_len INTEGER NOT NULL, after_doc_len INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  auditIndex: `CREATE INDEX IF NOT EXISTS idx_org_goals_audit_scope
+    ON network_org_goals_audit(network_id, scope_id, created_at DESC, id DESC)`,
+  lockNetworkPg: "SELECT network_id FROM networks WHERE network_id = ?1 FOR UPDATE",
+  insertAudit: `INSERT INTO network_org_goals_audit
+    (network_id, scope_id, action, actor_user_id, before_goal, after_goal, before_doc_len, after_doc_len)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+  history: `SELECT id, network_id, scope_id, action, actor_user_id, before_goal, after_goal,
+                   before_doc_len, after_doc_len, created_at FROM network_org_goals_audit
+    WHERE network_id = ?1 AND scope_id = ?2 ORDER BY created_at DESC, id DESC LIMIT ?3 OFFSET ?4`,
+  deleteAudit: "DELETE FROM network_org_goals_audit WHERE network_id = ?1",
   createTable: `
   CREATE TABLE IF NOT EXISTS network_org_goals (
     network_id TEXT NOT NULL,
@@ -51,6 +72,8 @@ export const ORG_GOALS_SQL = {
 } as const;
 
 db.exec(ORG_GOALS_SQL.createTable);
+db.exec(ORG_GOALS_SQL.createAudit);
+db.exec(ORG_GOALS_SQL.auditIndex);
 
 type GoalRow = {
   scope_id: string;
@@ -237,6 +260,25 @@ export function getOrgGoal(
   };
 }
 
+// History uses public scope IDs. Retain a deleted department's audit until
+// network deletion, but only expose history while the scope still exists.
+export function orgGoalHistory(networkId: string, scopeId: string, query: URLSearchParams) {
+  if (scopeId !== ROOT_SCOPE_ID && !departmentRowsOf(networkId).some(d => d.department_id === scopeId)) {
+    return fail(404, "department_not_found");
+  }
+  const requested = Number(query.get("limit"));
+  const limit = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 50) : 20;
+  const start = Number(query.get("offset"));
+  const offset = Number.isSafeInteger(start) && start > 0 ? start : 0;
+  const rows = db.all<{ id: number; before_doc_len: number; after_doc_len: number }>(
+    ORG_GOALS_SQL.history, networkId, scopeId, limit + 1, offset,
+  );
+  return { ok: true as const, network_id: networkId, scope_id: scopeId, limit, offset,
+    history: rows.slice(0, limit).map(row => ({ ...row, id: String(row.id),
+      before_doc_len: Number(row.before_doc_len), after_doc_len: Number(row.after_doc_len) })),
+    next_offset: rows.length > limit ? offset + limit : null };
+}
+
 /** 写入/更新目标与详情文档；省略的字段保留原值，两者均置空时删除该行。 */
 export function putOrgGoal(
   networkId: string,
@@ -244,6 +286,20 @@ export function putOrgGoal(
   actorUserId: string,
   body: Record<string, unknown>,
   perms: OrgGoalViewerPerms,
+  onChanged?: () => void,
+): OrgGoalDetail | OrgGoalFail {
+  return db.transaction(() => {
+    // Serialize even concurrent first writes, when there is no goal row to lock.
+    if (db.dialect === "postgres" && !db.get(ORG_GOALS_SQL.lockNetworkPg, networkId)) {
+      return fail(404, "network_not_found");
+    }
+    return applyOrgGoal(networkId, scopeId, actorUserId, body, perms, onChanged);
+  });
+}
+
+function applyOrgGoal(
+  networkId: string, scopeId: string, actorUserId: string, body: Record<string, unknown>,
+  perms: OrgGoalViewerPerms, markChanged?: () => void,
 ): OrgGoalDetail | OrgGoalFail {
   const isRoot = scopeId === ROOT_SCOPE_ID;
   const depts = departmentRowsOf(networkId);
@@ -293,11 +349,19 @@ export function putOrgGoal(
     }
   }
 
-  if (nextGoal === null && nextDoc === null) {
+  const beforeGoal = existing?.goal ?? null;
+  const beforeDoc = existing?.doc ?? null;
+  if (beforeGoal === nextGoal && beforeDoc === nextDoc) return getOrgGoal(networkId, scopeId, perms);
+  const clear = nextGoal === null && nextDoc === null;
+  if (clear) {
     db.run(ORG_GOALS_SQL.deleteOne, [networkId, storageScopeId]);
   } else {
     db.run(ORG_GOALS_SQL.upsert, [networkId, storageScopeId, nextGoal, nextDoc, actorUserId]);
   }
+  db.run(ORG_GOALS_SQL.insertAudit, [networkId, scopeId, clear ? "clear" : existing ? "update" : "create",
+    actorUserId, redactTokens(beforeGoal), redactTokens(nextGoal),
+    [...(beforeDoc ?? "")].length, [...(nextDoc ?? "")].length]);
+  markChanged?.();
 
   return getOrgGoal(networkId, scopeId, perms);
 }
@@ -412,5 +476,6 @@ export function deleteOrgGoal(networkId: string, departmentId: string): void {
 
 /** 删网络时联动清理整网目标行。 */
 export function deleteOrgGoalsForNetwork(networkId: string): void {
+  db.run(ORG_GOALS_SQL.deleteAudit, [networkId]);
   db.run(ORG_GOALS_SQL.deleteForNetwork, [networkId]);
 }
