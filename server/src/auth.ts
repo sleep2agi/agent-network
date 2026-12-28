@@ -558,7 +558,7 @@ export function deleteNetwork(userId: string, networkId: string): { ok: boolean;
     // #993: the rules text belongs to the network; leaving it behind would make a
     // later network that reuses the id inherit somebody else's rules.
     if (tableExists("network_decision_plugins")) db.run("DELETE FROM network_decision_plugins WHERE network_id = ?1", [networkId]);
-    if (tableExists("network_rules")) db.run("DELETE FROM network_rules WHERE network_id = ?1", [networkId]); if (tableExists("network_voice_configs")) db.run("DELETE FROM network_voice_configs WHERE network_id = ?1", [networkId]); if (tableExists("network_storage_configs")) db.run("DELETE FROM network_storage_configs WHERE network_id = ?1", [networkId]);
+    if (tableExists("network_rules")) db.run("DELETE FROM network_rules WHERE network_id = ?1", [networkId]); if (tableExists("network_voice_configs")) db.run("DELETE FROM network_voice_configs WHERE network_id = ?1", [networkId]); if (tableExists("network_storage_configs")) db.run("DELETE FROM network_storage_configs WHERE network_id = ?1", [networkId]); if (tableExists("network_command_config")) db.run("DELETE FROM network_command_config WHERE network_id = ?1", [networkId]);
   });
   return { ok: true };
 }

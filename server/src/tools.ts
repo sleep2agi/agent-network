@@ -53,6 +53,7 @@ import { reportStatusInput } from "./report-status-input.js";
 import { forkRecoveryRequestSchema, forkRecoveryResultSchema, publicForkResult } from "./codex-fork-contract.js";
 import { lockNodeAlias } from "./node-token-ownership.js";
 import { clearNodeFromAgentTeams, agentTeamWhoami } from "./agent-teams.js";
+import { checkParentWriteScopeConflict, clearNodeFromCommandConfig, parseWriteScopes } from "./command-config.js";
 import { parseDbTimestampMs } from "./db-timestamp.js";
 import { z } from "zod/v4";
 import { NODE_HEALTH_TTL_MS, normalizeNodeHealth, recordNodeHealth } from "./node-health-store.js";
@@ -2734,6 +2735,29 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         ? (senderIdentity?.ok && senderIdentity.kind === "node" && senderIdentity.networkId === effectiveNetId ? senderIdentity.nodeId : null)
         : resolveNodeIdForAlias(from_session, effectiveNetId);
       const targetNodeId = target.session?.node_id ?? null;
+      // #6913 — Optional meta.write_scopes conflict guard across active sibling tasks under same parent_task_id.
+      {
+        const parsedScopes = parseWriteScopes(meta);
+        if (!parsedScopes.ok) {
+          return { content: [{ type: "text" as const, text: JSON.stringify({
+            ok: false, error: parsedScopes.error,
+            message: "meta.write_scopes must be an array of safe relative paths without '..'",
+          }) }] };
+        }
+        const conflict = checkParentWriteScopeConflict({
+          parentTaskId,
+          networkId: effectiveNetId ?? null,
+          targetNodeId,
+          targetAlias,
+          writeScopes: parsedScopes.scopes,
+        });
+        if (!conflict.ok) {
+          return { content: [{ type: "text" as const, text: JSON.stringify({
+            ...conflict,
+            message: `write_scopes overlap with active sibling task ${conflict.conflicting_task_id} on ${conflict.conflicting_alias}`,
+          }) }] };
+        }
+      }
       const resolvedActualTo = actualTo(target, effectiveNetId);
       // #500 step 2 — what is already queued on the target, read BEFORE this task is written (advice only, never blocks).
       const queueInfo = dispatchQueueInfo(targetAlias, effectiveNetId, target.session?.status, ttl_seconds || 3600);
@@ -7724,6 +7748,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             // By node_id, not alias — a same-alias rebuild keeps its session.
             db.run(`DELETE FROM sessions WHERE node_id = ?1`, [row.child_node_id]);
             clearNodeFromAgentTeams(row.child_node_id); // #764
+            clearNodeFromCommandConfig(row.child_node_id); // #6913
             // 2026-10-31 —— #3277：卡上的引用也要清（实测 3 个已删节点仍被 27 张卡引用，
             // 其中 2 个 id 在 api_tokens 里还有绑定行 ⇒ 这是删除路径的缺口，不是录入错误）。
             clearNodeFromRequirements(row.child_node_id);
