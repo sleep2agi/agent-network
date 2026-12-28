@@ -2417,6 +2417,33 @@ function uploadEarlyReject(req: Request, res: Response): Response {
   return wrapped;
 }
 
+async function drainAndEarlyReject(
+  req: Request,
+  res: Response,
+  maxDrainBytes = 16 * 1024 * 1024,
+): Promise<Response> {
+  // #6970 — Bun 1.3.x keeps an in-flight large request body open on the HTTP server loop if a
+  // handler responds early without draining, causing subsequent requests on the same host to hang.
+  // Discard chunks without buffering up to maxDrainBytes, then cancel and close the connection.
+  if (req.body && !req.body.locked) {
+    const reader = req.body.getReader();
+    let drained = 0;
+    try {
+      while (drained < maxDrainBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        drained += value?.byteLength ?? 0;
+      }
+      if (drained >= maxDrainBytes) void reader.cancel().catch(() => {});
+    } catch {
+      // Ignore client abort / reset while draining.
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+  }
+  return uploadEarlyReject(req, res);
+}
+
 function uploadRateLimitHeaders(
   rate: { resetAt: number; retryAfterMs?: number },
   limit: number = UPLOAD_RATE_MAX_PER_WINDOW,
@@ -2656,13 +2683,15 @@ const served = Bun.serve({
     }
 
     // #6970 — Enforce the 13 MiB request-body ceiling on all routes except streaming upload relay.
+    // Bounded-drain + Connection: close prevents Bun 1.3.x from stalling the next request when
+    // rejecting a large body inside fetch().
     const isUploadRelayPut = req.method === "PUT" && url.pathname.startsWith("/api/uploads/relay/");
     if (!isUploadRelayPut) {
       const rawCl = req.headers.get("content-length");
       if (rawCl !== null) {
         const declaredCl = Number(rawCl);
         if (Number.isFinite(declaredCl) && declaredCl > MAX_REQUEST_CONTENT_LENGTH) {
-          return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 }));
+          return await drainAndEarlyReject(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 }));
         }
       }
     }
@@ -5071,19 +5100,20 @@ const served = Bun.serve({
     // with empty headers (exact same capability-URL model as S3 presigned PUT; zero utok_/storage token).
     const relayUploadMatch = url.pathname.match(/^\/api\/uploads\/relay\/([^/]+)$/);
     if (relayUploadMatch && req.method === "PUT") {
+      const relayReject = (res: Response): Promise<Response> => drainAndEarlyReject(req, res);
       let fileId: string;
       try {
         fileId = decodeURIComponent(relayUploadMatch[1]);
       } catch {
-        return withCors(req, Response.json({ ok: false, error: "bad_file_id" }, { status: 400 }));
+        return await relayReject(Response.json({ ok: false, error: "bad_file_id" }, { status: 400 }));
       }
       if (!FILE_ID_REGEX.test(fileId)) {
-        return withCors(req, Response.json({ ok: false, error: "bad_file_id" }, { status: 400 }));
+        return await relayReject(Response.json({ ok: false, error: "bad_file_id" }, { status: 400 }));
       }
       const providedTicket = (url.searchParams.get("ticket") ?? "").trim();
       const acquired = uploadRelayTickets.acquire(fileId, providedTicket);
       if (!acquired.ok) {
-        return withCors(req, Response.json({ ok: false, error: acquired.error }, { status: acquired.status }));
+        return await relayReject(Response.json({ ok: false, error: acquired.error }, { status: acquired.status }));
       }
       const entry = acquired.entry;
 
@@ -5092,18 +5122,18 @@ const served = Bun.serve({
         const cl = Number(rawCl);
         if (!Number.isFinite(cl) || !Number.isInteger(cl) || cl < 0) {
           uploadRelayTickets.release(fileId, entry.ticket);
-          return withCors(req, Response.json({ ok: false, error: "invalid_content_length" }, { status: 400 }));
+          return await relayReject(Response.json({ ok: false, error: "invalid_content_length" }, { status: 400 }));
         }
         if (cl > entry.expectedSize) {
           uploadRelayTickets.release(fileId, entry.ticket);
-          return withCors(req, Response.json(
+          return await relayReject(Response.json(
             { ok: false, error: "payload_too_large", limit_bytes: entry.expectedSize, observed_bytes: cl },
             { status: 413 },
           ));
         }
         if (cl !== entry.expectedSize) {
           uploadRelayTickets.release(fileId, entry.ticket);
-          return withCors(req, Response.json(
+          return await relayReject(Response.json(
             { ok: false, error: "size_mismatch", expected_bytes: entry.expectedSize, observed_bytes: cl },
             { status: 400 },
           ));
@@ -5111,7 +5141,7 @@ const served = Bun.serve({
       }
       if (!req.body) {
         uploadRelayTickets.release(fileId, entry.ticket);
-        return withCors(req, Response.json({ ok: false, error: "empty_body" }, { status: 400 }));
+        return await relayReject(Response.json({ ok: false, error: "empty_body" }, { status: 400 }));
       }
 
       const upstreamHeaders = new Headers(entry.upstreamHeaders);
@@ -5128,74 +5158,92 @@ const served = Bun.serve({
       const timeoutTimer = setTimeout(() => upstreamAbort.abort(new Error("relay_upstream_timeout")), 15 * 60 * 1000);
       timeoutTimer.unref?.();
 
-      const passThrough = new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          receivedBytes += chunk.byteLength;
-          if (receivedBytes > entry.expectedSize) {
-            streamError = "payload_too_large";
-            const err = new Error("payload_too_large");
-            upstreamAbort.abort(err);
-            controller.error(err);
-            return;
+      const reader = req.body.getReader();
+      let readerClosed = false;
+      const cancelReader = () => {
+        if (readerClosed) return;
+        readerClosed = true;
+        void reader.cancel().catch(() => {});
+      };
+      const upstreamBody = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              readerClosed = true;
+              computedSha256 = hasher.digest("hex");
+              if (receivedBytes !== entry.expectedSize) {
+                streamError = "size_mismatch";
+                upstreamAbort.abort();
+                controller.close();
+                return;
+              }
+              if (entry.expectedSha256 && computedSha256 !== entry.expectedSha256) {
+                streamError = "sha256_mismatch";
+                upstreamAbort.abort();
+                controller.close();
+                return;
+              }
+              controller.close();
+              return;
+            }
+            if (!value || value.byteLength === 0) return;
+            receivedBytes += value.byteLength;
+            if (receivedBytes > entry.expectedSize) {
+              streamError = "payload_too_large";
+              cancelReader();
+              upstreamAbort.abort();
+              controller.close();
+              return;
+            }
+            hasher.update(value);
+            controller.enqueue(value);
+          } catch {
+            readerClosed = true;
+            upstreamAbort.abort();
+            try { controller.close(); } catch {}
           }
-          hasher.update(chunk);
-          controller.enqueue(chunk);
         },
-        flush(controller) {
-          computedSha256 = hasher.digest("hex");
-          if (receivedBytes !== entry.expectedSize) {
-            streamError = "size_mismatch";
-            const err = new Error("size_mismatch");
-            upstreamAbort.abort(err);
-            controller.error(err);
-            return;
-          }
-          if (entry.expectedSha256 && computedSha256 !== entry.expectedSha256) {
-            streamError = "sha256_mismatch";
-            const err = new Error("sha256_mismatch");
-            upstreamAbort.abort(err);
-            controller.error(err);
-            return;
-          }
+        cancel() {
+          cancelReader();
         },
       });
 
-      const pipePromise = req.body.pipeTo(passThrough.writable).catch(() => {});
       let upstreamRes: Response | null = null;
       let upstreamErr: unknown = null;
       try {
         upstreamRes = await safeStorageFetch(entry.upstreamUrl, {
           method: entry.upstreamMethod,
           headers: upstreamHeaders,
-          body: passThrough.readable,
+          body: upstreamBody,
           signal: upstreamAbort.signal,
         }, { allowLoopback: isStorageLoopbackAllowed() });
       } catch (e) {
         upstreamErr = e;
       } finally {
         clearTimeout(timeoutTimer);
-        await pipePromise;
+        cancelReader();
       }
 
       if (upstreamRes) await upstreamRes.body?.cancel().catch(() => {});
 
       if (streamError === "payload_too_large") {
         uploadRelayTickets.release(fileId, entry.ticket);
-        return withCors(req, Response.json(
+        return relayReject(Response.json(
           { ok: false, error: "payload_too_large", limit_bytes: entry.expectedSize, observed_bytes: receivedBytes },
           { status: 413 },
         ));
       }
       if (streamError === "size_mismatch" || receivedBytes !== entry.expectedSize) {
         uploadRelayTickets.release(fileId, entry.ticket);
-        return withCors(req, Response.json(
+        return relayReject(Response.json(
           { ok: false, error: "size_mismatch", expected_bytes: entry.expectedSize, observed_bytes: receivedBytes },
           { status: 400 },
         ));
       }
       if (streamError === "sha256_mismatch" || (entry.expectedSha256 && computedSha256 !== entry.expectedSha256)) {
         uploadRelayTickets.release(fileId, entry.ticket);
-        return withCors(req, Response.json(
+        return relayReject(Response.json(
           { ok: false, error: "sha256_mismatch" },
           { status: 400 },
         ));
@@ -5203,13 +5251,13 @@ const served = Bun.serve({
       if (upstreamErr) {
         uploadRelayTickets.release(fileId, entry.ticket);
         if (upstreamErr instanceof StorageSsrfError) {
-          return withCors(req, Response.json({ ok: false, error: upstreamErr.code, message: upstreamErr.message }, { status: 400 }));
+          return relayReject(Response.json({ ok: false, error: upstreamErr.code, message: upstreamErr.message }, { status: 400 }));
         }
-        return withCors(req, Response.json({ ok: false, error: "relay_upstream_failed", message: "Upstream storage relay upload failed" }, { status: 502 }));
+        return relayReject(Response.json({ ok: false, error: "relay_upstream_failed", message: "Upstream storage relay upload failed" }, { status: 502 }));
       }
       if (!upstreamRes || !upstreamRes.ok) {
         uploadRelayTickets.release(fileId, entry.ticket);
-        return withCors(req, Response.json(
+        return relayReject(Response.json(
           { ok: false, error: "relay_upstream_failed", upstream_status: upstreamRes?.status ?? 0 },
           { status: 502 },
         ));
