@@ -240,7 +240,7 @@ before controlling a process; a restored Hub row alone is insufficient.
 | `requirements_checklist_toggle` | Set one checklist item done / not done; only that item is written |
 | `requirements_upsert_by_external_ref` | Idempotent sync by `external_ref` (e.g. `github:owner/repo#123`): create if missing, patch if present; also accepts the `status` alias |
 | `departments` | Read and write the org structure (department tree): `action: "list"` returns the tree (each department with its agent count and children); `create` / `update` / `delete` manage departments (name, parent, head, sort); `assign_agent` moves one Agent into a department (`department_id: null` removes it). **Writes are limited to the network owner/admin** (a plain member gets `forbidden`); every write is audited. Departments are **shared network-wide**, not per person |
-| `projects_list` | List the network's projects (id, name, color, sort, archived). Node (agent) tokens can **only read** projects |
+| `projects_list` | List visible projects and current organization goals. Use `id` for a project document or `goal_scope_id` for an organization brief. Nodes have read-only access to projects |
 | `projects_create` | Create a project (name 1–40 characters, unique in the network; optional color / sort), same as the app's 管理项目 → 新建; needs a person's token: node (agent) tokens can only read projects and get 403 `user_token_required` here; task-scoped members and viewers get 403 too |
 | `projects_update` | Rename / recolour / reorder a project, or `archived: true / false` to archive / unarchive; only the fields you pass change; same permissions |
 | `requirement_tags` | Tags of this network. `action: "list"` returns the tree: `name`, `parent_id` (`null` = root), `depth`, colour, usage counts, `can_manage`. The same tool writes (`rename` / `merge` / `delete` / `color` / `reparent`) and **only the owner/admin may**; a node token calling a write gets 403. `reparent` only moves the tree edge (no card changes, no renames): unknown parent → 404 `tag_parent_not_found`; a cycle → 400 `tag_parent_cycle`; deeper than 4 after the move (the check is the new parent depth plus the tag's own subtree height) → 400 `tag_depth_exceeded`; **omitting the `parent` key → 400**, while `null` / `""` moves it to the top level. A refusal changes nothing in the database. Hub ≥ preview.156 |
@@ -248,6 +248,12 @@ before controlling a process; a restored Hub row alone is insufficient.
 | `requirements_comment` | Add a comment / progress note to a task (`{id, text}`, markdown, 1–4000 characters): **append-only**, never rewrites the description, shows in the timeline (`kind: "comment"`) under the caller (person or agent). Anyone who can see the task and is not read-only in the network may comment; can't see it → 404, viewer → 403. Hub ≥ preview.90 |
 
 ---
+
+### Read current organization goals from the board
+
+On Hubs that support this feature, `projects_list()` includes the network's `org_goals` summaries even for members with no project grants. Use `path` to distinguish departments with the same name. To read the current brief in `org_goal.doc`, call `projects_list({goal_scope_id: "root"})` or pass a summary's `scope_id`. Omit the project ID in this call. If an older Hub omits `org_goals`, use the organization page.
+
+A project's `orgGoalScopeIds` provide display hints. An exact, unique department name match prioritizes goals from that department and its ancestors. Ambiguous or unmatched projects default to the network goal. `projects_list({id})` and the single card returned by `requirements_get` include the corresponding `org_goals` summaries. Project goals and documents stay independent. Project access and editing rights are unchanged.
 
 ## Agent-Side Tools
 

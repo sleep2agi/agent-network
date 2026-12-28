@@ -223,7 +223,7 @@ CommHub Server 的 MCP Tools 经 `POST /mcp`（Streamable HTTP）调用；实际
 | `requirements_checklist_toggle` | 把一个子任务设为完成 / 未完成，只写这一项 |
 | `requirements_upsert_by_external_ref` | 按 `external_ref`（如 `github:owner/repo#123`）幂等同步：没有就建，有就改；也收 `status` 别名 |
 | `departments` | 组织架构（部门树）的读写：`action: "list"` 看树（每个部门带 Agent 数与下级）；`create` / `update` / `delete` 管部门（名字、上级、负责人、排序）；`assign_agent` 把某个 Agent 归到部门（`department_id: null` 移出）。**写操作只有网络 owner/admin 能做**（普通成员调用返回 `forbidden`），每次写都记 audit。部门是**网络共享**的，不按人隔离 |
-| `projects_list` | 列本网络的项目（id、名字、颜色、排序、是否归档）。节点令牌（Agent）**只能读项目** |
+| `projects_list` | 列出可见项目及同网组织的近期目标。传 `id` 读项目文档，传 `goal_scope_id` 读一份组织重点方向。两者互斥。节点对项目只读 |
 | `projects_create` | 新建项目（名字 1–40 字、网络内不重名；可带颜色 / 排序），同 app「管理项目 → 新建」；要人的令牌：节点令牌（Agent）只能读项目，调这个 → 403 `user_token_required`；仅相关任务的成员和 viewer 也 403 |
 | `projects_update` | 改项目的名字 / 颜色 / 排序，或 `archived: true / false` 归档 / 取消归档；只改传了的字段，权限同上 |
 | `requirement_tags` | 标签（本网络）。`action: "list"` 看标签树：`name`、`parent_id`（`null` = 顶层）、`depth`、颜色、任务用量、`can_manage`；写操作用同一个工具（`rename` / `merge` / `delete` / `color` / `reparent`），**只有 owner/admin 能做**，节点令牌调写操作 → 403。`reparent` 只改标签树的父子关系（不动任何卡片、不改名）：父不存在 → 404 `tag_parent_not_found`；成环 → 400 `tag_parent_cycle`；搬完最深超 4 层（判据 = 新父深度 + 自己子树高度）→ 400 `tag_depth_exceeded`；**没传 `parent` 键 → 400**，`null` / `""` 才是升到顶层。被拒绝时库里什么都不变。Hub ≥ preview.156 |
@@ -231,6 +231,12 @@ CommHub Server 的 MCP Tools 经 `POST /mcp`（Streamable HTTP）调用；实际
 | `requirements_comment` | 给任务发一条评论 / 进展（`{id, text}`，markdown 1–4000 字）：**只追加**，不改描述，出现在动态里（`kind: "comment"`），署名是调用者（人或 Agent）。看得见这张任务、且在这个网络里不是只读角色的都能发；看不见 → 404，viewer → 403。Hub ≥ preview.90 |
 
 ---
+
+### 在项管表中读组织近期大目标
+
+支持联动的 Hub 会在 `projects_list()` 返回同网 `org_goals` 摘要。即使没有项目授权，成员也能看到组织和各部门设置的目标。按 `path` 区分同名部门，使用 `projects_list({goal_scope_id: "root"})` 或传入某条摘要的 `scope_id` 读取最新 `org_goal.doc`。正文仅按需返回。旧版 Hub 没有 `org_goals` 字段时，请在组织页阅读。
+
+项目的 `orgGoalScopeIds` 只控制提示顺序。项目名与本网络唯一一个部门名完全相同时，优先显示该部门及其上级设置的目标。没有匹配或有重名时仅提示全网目标。`projects_list({id})` 及 `requirements_get` 的单卡结果提供对应的 `org_goals` 摘要。项目自己的目标和文档单独保存。该联动不增加项目访问权或编辑权。
 
 ## Agent 端工具
 
