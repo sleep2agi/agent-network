@@ -7,6 +7,7 @@ import { getUserNetworkRole, resolveToken } from "./auth.js";
 import { getPlanPublicBaseUrl, isPlanEnabled } from "./plan-schema.js";
 import { issuePlanToken, listPlanTokens, revokePlanToken } from "./plan-tokens.js";
 import { createPlanVoucher, listPlanVouchers, redeemPlanVoucher } from "./plan-vouchers.js";
+import { checkPlanStatusForNetwork, disablePlanForNetwork, enablePlanForNetwork } from "./plan-provider-bridge.js";
 
 const NO_STORE = { "Cache-Control": "private, no-store" } as const;
 const MAX_BODY_BYTES = 16 * 1024;
@@ -159,6 +160,24 @@ export async function handlePlanRestRequest(args: {
     if (r.ok) return json(r, 200);
     const status = r.error === "voucher_not_found" ? 404 : r.error === "invalid_code" ? 400 : 409;
     return json(r, status);
+  }
+
+  if (path === "/api/plan/enable" && req.method === "POST") {
+    if (!isHubAdmin && role !== "owner" && role !== "admin") return json({ ok: false, error: "owner_or_admin_required" }, 403);
+    const r = enablePlanForNetwork({
+      networkId: netId, ownerUserId: net.owner_id, actorUserId: resolved.user.user_id,
+      rotateToken: data.rotate_token === true, env,
+    });
+    return r.ok ? json(r, 200) : json({ ok: false, error: r.error }, r.status);
+  }
+
+  if (path === "/api/plan/disable" && req.method === "POST") {
+    if (!isHubAdmin && role !== "owner" && role !== "admin") return json({ ok: false, error: "owner_or_admin_required" }, 403);
+    return json(disablePlanForNetwork({ networkId: netId }), 200);
+  }
+
+  if (path === "/api/plan/status" && req.method === "GET") {
+    return json(checkPlanStatusForNetwork({ networkId: netId, env }), 200);
   }
 
   return json({ ok: false, error: "not_found" }, 404);

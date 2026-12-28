@@ -44,6 +44,8 @@ import {
   waitForOpenCodeV2ProviderResult,
   type OpenCodeV2ProviderHumanCaller,
 } from './opencode-v2-provider-relay';
+import { getPlanPublicBaseUrl, isPlanEnabled } from './plan-schema';
+import { checkPlanStatusForNetwork, MANAGED_PLAN_PROVIDER_ID } from './plan-provider-bridge';
 
 export {
   getHubProviderEndpointsMap,
@@ -628,7 +630,7 @@ const MAX_PROBE_TIMEOUT_MS = 15_000;
 const MAX_PROBE_FALLBACK_RESPONSE_BYTES = 4096;
 const MAX_PROBE_MODELS_RESPONSE_BYTES = 512 * 1024;
 const MAX_DISCOVERED_MODELS = 200;
-const SECRET_MODEL_PREFIX_RE = /^(sk-|ntok_|utok_|atok_|ctok_|dtok_|gh[pousr]_|github_pat_|xox[baprs]-|xai-|AKIA|AIza|ya29\.|glpat-|eyJ)/i;
+const SECRET_MODEL_PREFIX_RE = /^(sk-|ntok_|utok_|atok_|ctok_|dtok_|anet_plan_|gh[pousr]_|github_pat_|xox[baprs]-|xai-|AKIA|AIza|ya29\.|glpat-|eyJ)/i;
 
 function stripBrackets(host: string): string {
   return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
@@ -1251,6 +1253,29 @@ export async function testHubProvider(
 
   const endpoints = buildProbeEndpoints(targetProtocol, targetBaseUrl);
   const t0 = performance.now();
+
+  if (
+    providerId === MANAGED_PLAN_PROVIDER_ID
+    && isPlanEnabled()
+    && targetBaseUrl.replace(/\/+$/, '') === getPlanPublicBaseUrl()
+  ) {
+    const st = checkPlanStatusForNetwork({ networkId: h.networkId!, nowMs: now });
+    const reason: HubProviderProbeReason = st.healthy ? 'ok' : (!st.token_valid ? 'auth_fail' : 'upstream_5xx');
+    const msg = st.healthy
+      ? `ANet Token Plan ready (${st.models.length} models, tier=${st.tier_id ?? 'none'})`
+      : (!st.token_valid
+          ? 'ANet Token Plan managed virtual token is invalid or revoked'
+          : (!st.upstreams_ready ? 'ANet Token Plan upstream provider not configured' : 'ANet Token Plan account or provider inactive'));
+    return persistAndBuild({
+      verified: st.healthy,
+      reason,
+      message: msg,
+      endpoint: endpoints.primaryPath,
+      httpStatus: st.healthy ? 200 : (!st.token_valid ? 401 : 503),
+      latencyMs: performance.now() - t0,
+      ...(st.models_endpoint_ready ? { discoveredModels: st.models } : {}),
+    });
+  }
 
   const targetCheck = await validateProbeTargetUrl(targetBaseUrl, lookupFn);
   if (!targetCheck.ok) {

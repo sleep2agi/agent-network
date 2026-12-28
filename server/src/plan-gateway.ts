@@ -257,8 +257,9 @@ function acquireRateSlot(accountId: string, rpmLimit: number, nowMs: number): { 
 }
 
 function isModelAllowedByTier(allowedModelsJson: string | null | undefined, modelId: string): boolean {
+  if (!allowedModelsJson) return false;
   try {
-    const list = JSON.parse(allowedModelsJson || '["*"]');
+    const list = JSON.parse(allowedModelsJson);
     if (!Array.isArray(list)) return false;
     return list.includes("*") || list.includes(modelId);
   } catch {
@@ -287,11 +288,12 @@ export async function handlePlanGatewayRequest(args: {
   const acc = db.get<{ tier_id: string; status: string }>("SELECT tier_id, status FROM plan_accounts WHERE account_id = ?1", verified.account_id);
   if (!acc || acc.status !== "active") return gatewayError(protocol, 403, "account_inactive", "ANet Plan account is inactive");
   const tier = db.get<{ rpm_limit: number | string; allowed_models_json: string }>("SELECT rpm_limit, allowed_models_json FROM plan_tiers WHERE tier_id = ?1", acc.tier_id);
+  if (!tier) return gatewayError(protocol, 403, "tier_not_found", "ANet Plan tier configuration is missing");
 
   if (url.pathname === "/api/plan/v1/models" && req.method === "GET") {
     const rows = db.all<{ model_id: string; protocol: string; max_output_tokens: number | string }>(
       "SELECT model_id, protocol, max_output_tokens FROM plan_pricing WHERE enabled = 1 ORDER BY model_id",
-    ).filter((r) => isModelAllowedByTier(tier?.allowed_models_json, r.model_id));
+    ).filter((r) => isModelAllowedByTier(tier.allowed_models_json, r.model_id));
     return Response.json(
       { object: "list", data: rows.map((r) => ({ id: r.model_id, object: "model", owned_by: "anet-plan", protocol: r.protocol, max_output_tokens: Number(r.max_output_tokens) })) },
       { status: 200, headers: NO_STORE },
@@ -411,7 +413,13 @@ export async function handlePlanGatewayRequest(args: {
   }
 
   if (!isStream) {
-    const rawText = await new Response(upResp.bodyStream).text().catch(() => "");
+    let rawText = "";
+    try {
+      rawText = await new Response(upResp.bodyStream).text();
+    } catch {
+      finalize({ refundReason: "upstream_body_read_error" });
+      return gatewayError(routeProtocol, 502, "upstream_read_failed", "Failed to read upstream response body");
+    }
     let parsedResp: unknown = null;
     try { parsedResp = JSON.parse(rawText); } catch {}
     const usage = extractPlanUsage(routeProtocol, parsedResp);
