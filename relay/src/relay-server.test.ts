@@ -65,7 +65,7 @@ async function connectTunnelPeer(
     if (!res.ok) return;
     for (const f of res.frames) {
       if (opts.autoPong !== false && f.type === TunnelFrameType.PING) {
-        ws.send(encodeTunnelFrame({ streamId: 0, type: TunnelFrameType.PONG, payload: new Uint8Array(0) }));
+        ws.send(encodeTunnelFrame({ streamId: 0, type: TunnelFrameType.PONG, payload: new Uint8Array(0) }).slice());
       }
       frames.push(f);
       for (let i = waiters.length - 1; i >= 0; i--) {
@@ -91,11 +91,11 @@ async function connectTunnelPeer(
   const helloBody: Record<string, unknown> = { v: 1, tunnel_id: opts.tunnelId, conn_epoch: opts.epoch };
   if (opts.slug !== undefined) helloBody.requested_slug = opts.slug;
   if (opts.useHeaderAuth === false) helloBody.token = token;
-  ws.send(encodeJsonFrame(0, TunnelFrameType.HELLO, helloBody));
+  ws.send(encodeJsonFrame(0, TunnelFrameType.HELLO, helloBody).slice());
 
   const ackFrame = await waitFrame((f) => f.type === TunnelFrameType.HELLO_ACK);
   const ack = decodeJsonPayload<Record<string, unknown>>(ackFrame.payload) ?? {};
-  return { ws, frames, ack, waitFrame, sendFrame: (b) => ws.send(b), close: () => ws.close() };
+  return { ws, frames, ack, waitFrame, sendFrame: (b) => ws.send(b.slice()), close: () => ws.close() };
 }
 
 function rawHttpGet(port: number, host: string, rawPath: string): Promise<{ status: number; body: string }> {
@@ -440,7 +440,7 @@ describe("relay/ standalone *.h.anet.sh reverse-tunnel core", () => {
 
     // Reconnect with epoch=2 -> atomically supersedes epoch=1
     const peer2 = await connectTunnelPeer(relay.port, { tunnelId: "tun_epoch_01", epoch: 2, slug: "ep123456" });
-    expect(peer2.ack).toEqual({ ok: true, slug: "ep123456", public_url: "https://ep123456.h.anet.sh", conn_epoch: 2 });
+    expect(peer2.ack).toEqual({ ok: true, slug: "ep123456", slug_kind: "ephemeral", tier: "free", public_url: "https://ep123456.h.anet.sh", conn_epoch: 2 });
 
     // Old in-flight request immediately fails with 502 tunnel_disconnected; old peer receives GOAWAY
     const oldRes = await oldReq;
