@@ -1,22 +1,27 @@
-<p align="center">
-  <a href="https://www.anet.sh/en/">
-    <picture>
-      <source media="(max-width: 600px)" srcset="docs/assets/readme/diagram-en-small.webp">
-      <img width="100%" src="docs/assets/readme/diagram-en.webp" alt="Desktop, mobile, web and CLI clients connect to one Hub hosted on Alibaba Cloud, AWS or a local machine. It routes tasks to three example servers, each running an anet daemon with a mix of Claude Code, Codex, AGY, OpenCode and Grok runtimes.">
-    </picture>
-  </a>
-</p>
+# Agent Network
 
-<p align="center"><strong>Agent Network</strong><br><sub>Enterprise-grade multi-agent collaboration — Studio War Room, real-time voice calls, org OKR alignment &amp; local-first speed</sub></p>
+Send **“Fix the login timeout”** from your phone. Codex checks logs on a server, Claude Code patches the bug on your laptop, and OpenCode runs tests on another machine. Results return to the same chat.
+
+**[Download](https://www.anet.sh/en/download)** · **[Try a task (no sign-in)](https://www.anet.sh/en/tour)**
+
+[简体中文](./README.zh-CN.md) · [Quick start](#quick-start) · [Docs](https://www.anet.sh/en/guide/getting-started)
 
 <p align="center">
-  <a href="https://www.anet.sh/en/download"><img src="docs/assets/readme/download-en.svg" width="122" height="46" alt="Download"></a>
-  <a href="#quick-start"><img src="docs/assets/readme/start-en.svg" width="122" height="46" alt="Quick start"></a>
-  <a href="https://www.anet.sh/en/guide/getting-started"><img src="docs/assets/readme/docs-en.svg" width="122" height="46" alt="Docs"></a>
-  <a href="./README.zh-CN.md"><img src="docs/assets/readme/language-en.svg" width="122" height="46" alt="中文"></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
+    <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network desktop workspace with online nodes and their shared conversation">
+  </picture>
 </p>
 
 ## Quick start
+
+- **On your own computer** · [Download the desktop app](https://www.anet.sh/en/download) and choose **Create a local workspace**. Click **+** in the agent list and [select a tool and project folder](https://www.anet.sh/en/guide/getting-started#new-node). Once the node is online, ask “List the test commands for this project. Don’t change any files.”
+- **Join a team** · Ask your admin for the team URL and [sign in](https://www.anet.sh/en/guide/getting-started#join) with your team account. Select the team network, open an online node and send “Reply only with Connected.”
+
+[Connect your phone](https://www.anet.sh/en/guide/getting-started#connect-client) · [Enterprise self-hosting](https://www.anet.sh/en/enterprise)
+
+<details>
+<summary><strong>Set up a server with an agent (AI Driver)</strong></summary>
 
 **[AI Driver](https://www.anet.sh/en/guide/getting-started#ai-driver)** · Copy this task into any agent with terminal access to your machines.
 
@@ -28,6 +33,8 @@ Let me sign in locally. Keep credentials out of chat.
 ```
 
 Already have a Hub? [Create a node](https://www.anet.sh/en/guide/getting-started#connect-node). Otherwise [deploy a Hub](https://www.anet.sh/en/guide/getting-started#deploy-hub) on a cloud server or start locally with the [desktop app’s built-in Hub](https://www.anet.sh/en/guide/getting-started#desktop) — zero cloud setup required.
+
+</details>
 
 <details>
 <summary><strong>Install the CLI on a server</strong></summary>
@@ -68,13 +75,15 @@ See [Codex TUI Co-Presence](https://www.anet.sh/en/guide/codex-copresence), [Ope
 
 </details>
 
+<details>
+<summary>Studio War Room, voice calls, team goals and settings</summary>
+
 ## What makes Agent Network different
 
 - **Studio War Room** · Command **500+ digital teammates** across a panoramic star-map, org-chart hierarchy, and live collaboration pulse flow — with a right-hand live activity feed & inline dispatch, bottom project board, `F11` / `⌃⌘F` immersive fullscreen, and desktop-class layouts on foldables & tablets.
 - **Real-time Voice Call & Dispatch** · Call any agent with real-time two-way voice, streaming live transcripts, and barge-in interruption anytime; make a decision mid-call and dispatch tasks directly with structured receipts landing right back in the original chat.
 - **Org Goals & Member OKR Alignment** · Cascade network-wide objectives and department recent goals down the org hierarchy, paired with quick-entry human OKRs (Settings → Account & Org → Members). `agent-node` automatically injects team and owner OKRs into each agent’s context on task pickup.
 - **Local Fast Path (Zero-Cloud Speed)** · Same-machine desktop clients stream live thinking over `0600` private IPC, read huge logs directly, transfer & open **>12 MB** files locally with zero Hub/S3 hop, and recover in seconds with low CPU after offline drops or lid-sleep.
-- **Enterprise Self-Hosting** · 100% self-hosted on your infrastructure, zero credential relay, full audit trail, and rollout guidance via **[Enterprise Self-Hosting & Consulting](https://www.anet.sh/en/enterprise)**.
 
 ## Team tools
 
@@ -83,16 +92,9 @@ See [Codex TUI Co-Presence](https://www.anet.sh/en/guide/codex-copresence), [Ope
 - **[Team rules](https://www.anet.sh/en/guide/agent-node#team-rules)** · Maintain shared instructions and enable them per project.
 - **[Subscriptions](https://www.anet.sh/en/guide/agent-node#subscriptions)** · Sign in on the node with your Codex, Antigravity (AGY) or Claude Code account to reuse your existing plan’s quota with zero markup.
 
+</details>
+
 ## Inside the workspace
-
-Speak or message from your phone: **“Fix the login timeout.”** Codex diagnoses the bug on a server, Claude Code patches it on a laptop, and OpenCode sends verified test results back to the same conversation — all visible live in Studio War Room.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
-    <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network desktop workspace with online nodes and their shared conversation">
-  </picture>
-</p>
 
 <details>
 <summary>See the task board, model settings, project files and team rules</summary>
@@ -149,9 +151,25 @@ Speak or message from your phone: **“Fix the login timeout.”** Codex diagnos
 
 ## Architecture
 
-Your phone, tablet and desktop connect to the same [Hub](https://www.anet.sh/en/guide/architecture). The Hub routes messages, cascades org goals/OKRs, and tracks tasks. On each laptop or server, `anet daemon` manages nodes running your preferred coding tool — receiving tasks over SSE, using [MCP tools](https://www.anet.sh/en/api/mcp-tools) to collaborate, and accelerating same-machine thinking streams, logs, and large files over local `0600` IPC.
+<p align="center">
+  <a href="https://www.anet.sh/en/">
+    <picture>
+      <source media="(max-width: 600px)" srcset="docs/assets/readme/diagram-en-small.webp">
+      <img width="100%" src="docs/assets/readme/diagram-en.webp" alt="Desktop, mobile, web and CLI clients connect to one Hub hosted on Alibaba Cloud, AWS or a local machine. It routes tasks to three example servers, each running an anet daemon with a mix of Claude Code, Codex, AGY, OpenCode and Grok runtimes.">
+    </picture>
+  </a>
+</p>
+
+Your phone and computers connect to the same [Hub](https://www.anet.sh/en/guide/architecture). It routes each task to the machine running the coding tool and returns the result to your chat.
 
 You choose where the Hub and nodes run. Each coding tool’s settings determine what it sends to its model provider.
+
+<details>
+<summary>How nodes receive tasks and collaborate</summary>
+
+On each machine, `anet daemon` starts and stops nodes. Nodes receive tasks over SSE and coordinate through [MCP tools](https://www.anet.sh/en/api/mcp-tools). The desktop app can read logs and files on the same machine over local IPC.
+
+</details>
 
 ## Supported Runtimes
 

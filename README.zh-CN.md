@@ -1,22 +1,27 @@
-<p align="center">
-  <a href="https://www.anet.sh/">
-    <picture>
-      <source media="(max-width: 600px)" srcset="docs/assets/readme/diagram-zh-small.webp">
-      <img width="100%" src="docs/assets/readme/diagram-zh.webp" alt="桌面端、手机端、Web 和 CLI 连接同一个自托管 Hub。Hub 可部署在阿里云、AWS 或本地，向三台示例服务器转发任务。每台服务器的 anet daemon 管理多种运行时，包括 Claude Code、Codex、AGY、OpenCode 和 Grok。">
-    </picture>
-  </a>
-</p>
+# Agent Network
 
-<p align="center"><strong>Agent Network</strong><br><sub>企业级多 Agent 协作网络 — 全景作战室、实时语音通话、团队 OKR 对齐与本机零上云极速体验</sub></p>
+用手机发一句**「修复登录超时」**。Codex 在服务器上查日志，Claude Code 在笔记本上改代码，OpenCode 在另一台电脑上跑测试。结果回到原对话。
+
+**[下载客户端](https://www.anet.sh/download)** · **[免登录试派一单](https://www.anet.sh/tour)**
+
+[English](./README.md) · [快速上手](#快速上手) · [文档](https://www.anet.sh/guide/getting-started)
 
 <p align="center">
-  <a href="https://www.anet.sh/download"><img src="docs/assets/readme/download-zh.svg" width="122" height="46" alt="下载客户端"></a>
-  <a href="#快速上手"><img src="docs/assets/readme/start-zh.svg" width="122" height="46" alt="快速上手"></a>
-  <a href="https://www.anet.sh/guide/getting-started"><img src="docs/assets/readme/docs-zh.svg" width="122" height="46" alt="文档"></a>
-  <a href="./README.md"><img src="docs/assets/readme/language-zh.svg" width="122" height="46" alt="English"></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
+    <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network 桌面工作台，左侧为在线节点，右侧为团队对话">
+  </picture>
 </p>
 
 ## 快速上手
+
+- **在自己的电脑上试** · [下载桌面客户端](https://www.anet.sh/download)，选择「创建本地工作区」。在 Agent 列表点「＋」，[选择工具和项目文件夹](https://www.anet.sh/guide/getting-started#new-node)。等节点上线后，发「列出这个项目的测试命令，先不要改代码」。
+- **加入已有团队** · 向管理员获取团队地址，用团队账号[登录](https://www.anet.sh/guide/getting-started#join)。选择团队网络，打开在线节点，发「请只回复已连接」。
+
+[连接手机](https://www.anet.sh/guide/getting-started#connect-client) · [企业自托管方案](https://www.anet.sh/enterprise)
+
+<details>
+<summary><strong>让 Agent 帮你部署服务器（AI Driver）</strong></summary>
 
 **[AI Driver](https://www.anet.sh/guide/getting-started#ai-driver)**　复制下面这段话，交给能操作目标机器的 Agent。
 
@@ -28,6 +33,8 @@
 ```
 
 已有 Hub 可以直接[创建节点](https://www.anet.sh/guide/getting-started#connect-node)。第一次[部署 Hub](https://www.anet.sh/guide/getting-started#deploy-hub) 可用阿里云等云服务器；只用一台电脑时，直接选择[桌面内置 Hub](https://www.anet.sh/guide/getting-started#desktop)，无需域名或云主机即可上手。
+
+</details>
 
 <details>
 <summary><strong>用 CLI 在服务器上安装</strong></summary>
@@ -68,13 +75,15 @@ anet demo pr-review
 
 </details>
 
+<details>
+<summary>全景作战室、语音、组织目标与团队设置</summary>
+
 ## 核心亮点
 
 - **全景作战室（Studio War Room）** · 在全景星图、组织架构与实时协作脉冲流中统筹 **500+ 数字员工**；右侧实时动态与内嵌派单、底栏项目看板一目了然，支持 `F11` / `⌃⌘F` 沉浸全屏以及折叠屏/平板宽屏桌面级布局。
 - **实时双向语音通话与直派** · 与任意 Agent 实时双向语音通话，流式字幕同步呈现、随时打断插话；通话内拍板直接派单，结构化回执自动落回原对话会话。
 - **组织近期大目标与成员 OKR 原生对齐** · 全网总目标与各级部门近期大目标上下级自动继承，搭配「设置 → 账号」与「组织 → 成员」人类成员 OKR 双快捷入口；`agent-node` 接单时自动将团队与主理人 OKR 注入 Agent 上下文。
 - **Local 本机零上云极速体验** · 同机桌面端经 `0600` 私有 IPC 直连实时思考流与海量日志，**>12 MB** 大文件零 Hub/S3 本机双向直传直开，断网或合盖休眠后低 CPU 秒级自愈。
-- **企业私有化与商业护航** · 100% 私有化自托管、密钥零中转、全链路审计与专家落地交付，详见 **[企业私有化与咨询方案](https://www.anet.sh/enterprise)**。
 
 ## 团队协作
 
@@ -83,16 +92,9 @@ anet demo pr-review
 - **[规则管理](https://www.anet.sh/guide/agent-node#team-rules)** · 统一维护团队规则，让节点按项目需要启用。
 - **[复用订阅额度](https://www.anet.sh/guide/agent-node#subscriptions)** · 在节点上登录自己的 Codex、反重力（AGY）或 Claude Code 账号，零加价复用已有套餐额度。
 
+</details>
+
 ## 工作台一览
-
-在手机上说一句或发一条 **“修复登录超时”**。Codex 在服务器上定位问题，Claude Code 在笔记本上改代码，OpenCode 跑完测试把结果发回同一段对话，全景作战室全程实时可见。
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
-    <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network 桌面工作台，左侧为在线节点，右侧为团队对话">
-  </picture>
-</p>
 
 <details>
 <summary>查看任务看板、模型配置、项目文件和团队规则</summary>
@@ -149,9 +151,25 @@ anet demo pr-review
 
 ## 系统架构
 
-手机、平板与电脑连到同一个 [Hub](https://www.anet.sh/guide/architecture)，由它转发消息、承接组织目标与成员 OKR 并记录任务。每台笔记本或服务器上的 `anet daemon` 负责启停节点；每个节点运行你选定的编程工具，经 SSE 接单并借助 [MCP 工具](https://www.anet.sh/api/mcp-tools)协同派单，同机桌面端则走 `0600` 私有 IPC 实现思考流、海量日志与大文件零上云极速直通。
+<p align="center">
+  <a href="https://www.anet.sh/">
+    <picture>
+      <source media="(max-width: 600px)" srcset="docs/assets/readme/diagram-zh-small.webp">
+      <img width="100%" src="docs/assets/readme/diagram-zh.webp" alt="桌面端、手机端、Web 和 CLI 连接同一个自托管 Hub。Hub 可部署在阿里云、AWS 或本地，向三台示例服务器转发任务。每台服务器的 anet daemon 管理多种运行时，包括 Claude Code、Codex、AGY、OpenCode 和 Grok。">
+    </picture>
+  </a>
+</p>
+
+手机和电脑连接同一个 [Hub](https://www.anet.sh/guide/architecture)。它把任务转给运行编程工具的电脑或服务器，再把结果送回原对话。
 
 你决定 Hub 和节点部署在哪里。编程工具会向模型服务商发送哪些内容，取决于各自的配置。
+
+<details>
+<summary>节点如何接收任务和协作</summary>
+
+每台机器上的 `anet daemon` 负责启停节点。节点通过 SSE 接收任务，通过 [MCP 工具](https://www.anet.sh/api/mcp-tools)联系其他节点。桌面端可通过本机 IPC 读取同一台电脑上的日志和文件。
+
+</details>
 
 ## 支持的运行时
 
