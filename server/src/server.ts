@@ -71,6 +71,11 @@ import { createSSEStream, createNetworkObserverStream, createUserEventStream, pu
 import { checkAndConsumeStorageQuota, checkNetworkNotFrozen, checkStorageQuotaPreview, consumeDailyTaskQuotaInTx, ensureTenantQuotaSchema, getNetworkCloudQuotaSummary, getTierQuotaLimits, isTenantQuotasEnabled, publicQuotaErrorBody, refundStorageQuota, releaseStorageReservation, reserveStorageQuota, resolveNetworkTier, settleStorageReservation, utcDayKey } from "./tenant-quotas.js";
 import { cloudTenantRateMonitor, handleAdminCloudRequest, recordTenantQuotaDenial, resolveLegacySseNetworkId, TenantQuotaError } from "./tenant-rest.js";
 import { createExternalAuthRouter, ensureAuthIdentitiesSchema, type ExternalAuthRouterDeps } from "./auth-external-routes.js";
+import {
+  ensureNetworkSubdomainsSchema, ensureNetworkSubdomain, extractExplicitNetworkId,
+  extractTenantSlugFromHost, findNetworkSubdomainBySlug, getTenantSubdomainBase,
+  handlePatchNetworkSubdomain, isSameTenantSubdomainOrigin, isTenantHostPublicPath, isTenantSubdomainsEnabled,
+} from "./tenant-subdomains.js";
 import { enterMcpInflight, leaveMcpInflight, getMcpInflightStats } from "./mcp-inflight.js";
 import { eventLoopStats, startEventLoopLagMonitor } from "./event-loop-lag.js";
 import { aliasBaselineRefreshState, refreshAliasBaseline } from "./alias-baseline.js";
@@ -1600,7 +1605,7 @@ function corsHeaders(req: Request): Record<string, string> {
   // （回写原始字符串会让「带默认端口」的请求拿到一个与自身不符的 allow-origin。）
   const normalized = normalizeOrigin(origin);
   const tunnelOrigin = activeTunnelOriginGetter();
-  const allowed = normalized && (CORS_ORIGINS.includes(normalized) || (tunnelOrigin !== null && normalized === tunnelOrigin)) ? normalized : "";
+  const allowed = normalized && (CORS_ORIGINS.includes(normalized) || (tunnelOrigin !== null && normalized === tunnelOrigin) || isSameTenantSubdomainOrigin(normalized, req.headers.get("host"))) ? normalized : "";
   return {
     "Access-Control-Allow-Origin": allowed,
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
@@ -2594,6 +2599,7 @@ export function bootServer(opts?: { port?: number; hostname?: string; voiceRealt
 ensureSessionRequestsTable(db);   // #4821 只读 session 请求通道（daemon 拉、Hub 存结果）
 ensureTenantQuotaSchema(db);      // #6952 幂等建空表（默认关零行为变化）
 ensureAuthIdentitiesSchema(db);   // #6949 幂等建双栈 user_identities 表（默认关零行为变化）
+ensureNetworkSubdomainsSchema(db); // #6954 幂等建双栈 network_subdomains 表（默认关零行为变化）
 const externalAuthRouter = createExternalAuthRouter({ db, registrationClosed, logAudit, ...opts?.externalAuthDeps });
 const runCompleteStorageUpload = opts?.storageCompleteFn ?? completeStorageUpload;
 const guardNetworkSse = (req: Request, networkId: string | null | undefined): { ok: true; release?: () => void } | { ok: false; response: Response } => {
@@ -2654,6 +2660,29 @@ const served = Bun.serve({
       return new Response(null, { status: 204, headers: corsHeaders(req) });
     }
 
+    // ── #6954 Dedicated per-network Host isolation (*.hub.anet.sh; default OFF) ──
+    let tenantHost: { slug: string; networkId: string } | null = null;
+    const tenantHostSlug = extractTenantSlugFromHost(req.headers.get("host"), getTenantSubdomainBase());
+    if (tenantHostSlug !== null) {
+      const subRow = findNetworkSubdomainBySlug(db, tenantHostSlug);
+      if (!subRow) return withCors(req, Response.json({ ok: false, error: "hub_not_found" }, { status: 404 }));
+      tenantHost = { slug: subRow.slug, networkId: subRow.network_id };
+      if (!isTenantHostPublicPath(url.pathname)) {
+        const explicitNetId = await extractExplicitNetworkId(req, url);
+        if (explicitNetId && explicitNetId !== tenantHost.networkId) {
+          return withCors(req, Response.json({ ok: false, error: "network_host_mismatch" }, { status: 403 }));
+        }
+        const hostAuth = resolveRequestAuth(req);
+        if (hostAuth) {
+          const belongs = hostAuth.networkId
+            ? hostAuth.networkId === tenantHost.networkId
+            : Boolean(getUserNetworkRole(hostAuth.userId, tenantHost.networkId));
+          if (!belongs) return withCors(req, Response.json({ ok: false, error: "network_host_mismatch" }, { status: 403 }));
+        }
+        if (!url.searchParams.has("network_id")) url.searchParams.set("network_id", tenantHost.networkId);
+      }
+    }
+
     // ── WebSocket: tmux terminal ──
     const wsMatch = url.pathname.match(/^\/ws\/tmux\/([a-zA-Z0-9_-]+)$/);
     if (wsMatch) {
@@ -2673,7 +2702,7 @@ const served = Bun.serve({
       // (which logs in as a user) cannot call send_task.
       const token = requestToken(req);
       const authCtx = resolveRequestAuth(req);
-      const enforceNetId = authCtx?.networkId || null;
+      const enforceNetId = tenantHost?.networkId || authCtx?.networkId || null;
       // A resolved node token speaks as that node. A token whose name is not
       // `node:` (the registration network token) keeps the username. Only a
       // `node:` token refused as not_owner / bound_node_missing / ambiguous
@@ -3045,7 +3074,8 @@ const served = Bun.serve({
     //                                  （而且**完全没有鉴权**，见 #3199）
     // 现已移除；命中时按未知路径处理（404），不再保留兼容壳。
     if (url.pathname === "/api/hub/capabilities" && req.method === "GET") {
-      return withCors(req, Response.json(getHubCapabilities({ registrationClosed: registrationClosed() }), { headers: { "Cache-Control": "no-store" } }));
+      const caps = getHubCapabilities({ registrationClosed: registrationClosed() });
+      return withCors(req, Response.json(tenantHost ? { ...caps, tenant_slug: tenantHost.slug } : caps, { headers: { "Cache-Control": "no-store" } }));
     }
 
     // ── Track 1 PR2 (#6936 / #6925): 120s QR pairing redeem (public) & loopback-only local tunnel control ──
@@ -3192,22 +3222,32 @@ const served = Bun.serve({
       // 节点令牌:user 仍是签发它的用户(旧 agent-node 靠它打日志),但只列它绑定的那个网络,
       // 并用 credential 说清楚这是一个节点身份 —— user.role 不是这个调用者的权限。
       const allNetworks = getUserAllNetworks(resolved.user.user_id);
+      const scopedFilterId = tenantHost?.networkId ?? resolved.networkId;
+      const subdomainsOn = isTenantSubdomainsEnabled();
       // RFC-040:managed_department_ids = 我负责的部门 + 全部下级(空 = 不是负责人;viewer 恒空;节点令牌不是人,恒空)。
-      const networks = (resolved.networkId ? allNetworks.filter((n: any) => n.network_id === resolved.networkId) : allNetworks)
-        .map((n: any) => ({ ...n, managed_department_ids: resolved.networkId ? [] : managedDepartmentIds(n.network_id, resolved.user.user_id) }));
+      const networks = (scopedFilterId ? allNetworks.filter((n: any) => n.network_id === scopedFilterId) : allNetworks)
+        .map((n: any) => {
+          const base = { ...n, managed_department_ids: resolved.networkId ? [] : managedDepartmentIds(n.network_id, resolved.user.user_id) };
+          if (!subdomainsOn) return base;
+          const sub = ensureNetworkSubdomain(db, n.network_id, n.network_name || n.name);
+          return { ...base, slug: sub.slug, hub_url: sub.hub_url };
+        });
       const nodeCaller = resolved.networkId && resolved.tokenId ? resolveNodeCaller(resolved.tokenId) : null;
       const credential = resolved.networkId
         ? { kind: "node", network_id: resolved.networkId, node_alias: nodeCaller?.ok ? nodeCaller.alias : null, acts_as_owner: false }
         : { kind: "user" };
       const show_model_info = getUserShowModelInfo(resolved.user.user_id);
-      const default_network_id = resolveDefaultNetworkId(networks, resolved.networkId);
+      const default_network_id = resolveDefaultNetworkId(networks, scopedFilterId);
+      const default_hub_url = subdomainsOn
+        ? ((networks.find((n: any) => n.network_id === default_network_id) as any)?.hub_url ?? null)
+        : undefined;
       const rawCloudQuota = isTenantQuotasEnabled() && default_network_id
         ? getNetworkCloudQuotaSummary(db, default_network_id)
         : null;
       const cloud_quota = rawCloudQuota
         ? (isHubAdminCredential(resolved) ? rawCloudQuota : { ...rawCloudQuota, freeze_reason: null })
         : undefined;
-      return withCors(req, Response.json({ ok: true, user: resolved.user, networks, current_network: resolved.networkId, default_network_id, credential, show_model_info, ...(cloud_quota ? { cloud_quota } : {}) }));
+      return withCors(req, Response.json({ ok: true, user: resolved.user, networks, current_network: resolved.networkId, default_network_id, ...(subdomainsOn ? { default_hub_url } : {}), credential, show_model_info, ...(cloud_quota ? { cloud_quota } : {}) }));
     }
 
     // #6655 (parent #6653 PR2) — Human user preferences (default show_model_info: true).
@@ -3623,11 +3663,17 @@ const served = Bun.serve({
       if (!token) return withCors(req, Response.json({ ok: false, error: "token required" }, { status: 401 }));
       const resolved = resolveToken(token);
       if (!resolved) return withCors(req, Response.json({ ok: false, error: "invalid token", ...(tokenRejection(token) ?? {}) }, { status: 401 }));
+      const enrichNet = (n: any) => {
+        const aliased = withNetworkNameAlias(n);
+        if (!isTenantSubdomainsEnabled()) return aliased;
+        const sub = ensureNetworkSubdomain(db, n.network_id, n.network_name || n.name);
+        return { ...aliased, slug: sub.slug, hub_url: sub.hub_url };
+      };
       // V3.13: ntok_ can only see its bound network; utok_ sees all member networks
-      if (resolved.networkId) {
-        // ntok_ — only return the bound network
-        const net = db.get<any>(`SELECT ${NETWORK_REST_SELECT} FROM networks WHERE network_id = ?1`, resolved.networkId);
-        return withCors(req, Response.json({ ok: true, networks: net ? [withNetworkNameAlias(net)] : [] }));
+      if (resolved.networkId || tenantHost) {
+        const targetNetId = tenantHost?.networkId ?? resolved.networkId!;
+        const net = db.get<any>(`SELECT ${NETWORK_REST_SELECT} FROM networks WHERE network_id = ?1`, targetNetId);
+        return withCors(req, Response.json({ ok: true, networks: net ? [enrichNet(net)] : [] }));
       }
       // Global Hub admins have cross-network authority throughout the REST
       // surface, so limiting this discovery endpoint to their membership rows
@@ -3644,7 +3690,7 @@ const served = Bun.serve({
             resolved.user.user_id,
           )
         : getUserAllNetworks(resolved.user.user_id);
-      const visibleNetworks = networks.map(withNetworkNameAlias);
+      const visibleNetworks = networks.map(enrichNet);
       return withCors(req, Response.json({ ok: true, networks: visibleNetworks }));
     }
 
@@ -3658,10 +3704,24 @@ const served = Bun.serve({
         const body = await req.json() as any;
         const result = createNetwork(resolved.user.user_id, body.name, body.description);
         const status = result.ok ? 200 : (result.error === "quota_exceeded" || result.error === "network_frozen" ? 403 : 400);
+        if (result.ok && result.network_id && isTenantSubdomainsEnabled()) {
+          const sub = ensureNetworkSubdomain(db, result.network_id, result.network_name);
+          return withCors(req, Response.json({ ...result, slug: sub.slug, hub_url: sub.hub_url }, { status }));
+        }
         return withCors(req, Response.json(result, { status }));
       } catch (e: any) {
         return withCors(req, Response.json({ ok: false, error: e.message }, { status: 400 }));
       }
+    }
+
+    const netSubdomainMatch = url.pathname.match(/^\/api\/networks\/([^/]+)\/subdomain$/);
+    if (netSubdomainMatch && req.method === "PATCH") {
+      let netId: string;
+      try { netId = decodeURIComponent(netSubdomainMatch[1]!); } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_network_id" }, { status: 400 }));
+      }
+      const subToken = requestToken(req, { allowQueryToken: false });
+      return withCors(req, await handlePatchNetworkSubdomain({ req, networkId: netId, rawToken: subToken, db, resolveToken, getUserNetworkRole }));
     }
 
     // ── Agent 分组(RFC-038 §8):owner/admin/Hub 管理员管理;组授权动态生效 ──
@@ -9072,7 +9132,7 @@ const served = Bun.serve({
       // 「登录时选的那一个网络」;多网络账号因此给别的网络里的 Agent 发消息一律 404
       // (tang → tang02,2026-10-21)。旧客户端不改也能立刻受益。
       // 找不到 / 多个网络同名 / 没权限 ⇒ 不动,保持原来的 404。
-      if (!voiceTask && restAuth && taskNetId) {
+      if (!tenantHost && !voiceTask && restAuth && taskNetId) {
         const canonicalAlias = resolveCanonicalAlias(taskNetId, body.alias).alias;
         const memberNets = getUserNetworkIds(restAuth.userId);
         const netsWithAlias = memberNets.filter(n => !!db.get(
