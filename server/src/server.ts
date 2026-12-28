@@ -77,7 +77,7 @@ import { canListOpencodeSessions } from "./opencode-session-access.js";
 import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
 import { handleVoiceModels, speechStatus, voiceModelsPath } from "./voice-models.js";
-import { getVoiceRealtimeConfig, handleVoiceRealtime, voiceRealtimePath } from "./voice-realtime.js";
+import { getVoiceRealtimeConfig, handleVoiceRealtime, voiceRealtimePath, type RealtimeStreamPost } from "./voice-realtime.js";
 import {
   createModelVisibilityResolver,
   createSseModelRedactor,
@@ -2570,7 +2570,7 @@ function patrolDeliveredStaleTasks(): void {
 //
 // Note: `opts.port ?? PORT` uses nullish-coalescing on purpose — `||`
 // would swallow a legitimate `0`. Same for hostname.
-export function bootServer(opts?: { port?: number; hostname?: string }): ReturnType<typeof Bun.serve> {
+export function bootServer(opts?: { port?: number; hostname?: string; voiceRealtimeStreamPost?: RealtimeStreamPost }): ReturnType<typeof Bun.serve> {
 ensureSessionRequestsTable(db);   // #4821 只读 session 请求通道（daemon 拉、Hub 存结果）
 const nodeSessionControl = createNodeSessionControlRelay();
 const voiceControl = createVoiceControlRelay();
@@ -5668,11 +5668,14 @@ return Bun.serve({
 
     if (url.pathname === voiceRealtimePath) {
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
-      if (!restAuth.userId || restAuth.networkId || restAuth.isNodeChild || !requestToken(req)?.startsWith("utok_") ||
+      if (!restAuth.userId || !restAuth.tokenId || restAuth.networkId || restAuth.isNodeChild || !requestToken(req)?.startsWith("utok_") ||
           !isHumanToken(restAuth.tokenId)) return userTokenRequired(req);
       return withCors(req, await handleVoiceRealtime(req, {
         userId: restAuth.userId, username: restAuth.username, tokenId: restAuth.tokenId,
         isAdmin, defaultNetworkId: singleNetworkId(restScope),
+      }, {
+        bindVoiceControl: voiceControl.bind,
+        ...(opts?.voiceRealtimeStreamPost ? { streamPost: opts.voiceRealtimeStreamPost } : {}),
       }));
     }
 
