@@ -70,6 +70,7 @@ import { DAEMON_RECONNECT_GRACE_MS, daemonUnreachable } from "./daemon-reachabil
 import { createSSEStream, createNetworkObserverStream, createUserEventStream, pushEvent, pushNetworkObserverEvent, getSSEStats, PRINTABLE_OBSERVER_KEY_PREFIX, closeUserStreamsInNetwork, getUserPresence, onUserPresenceChange, pushUserEventToNetwork, taskStreamTimes, taskStreamVersion, tryReserveNetworkSseSlot } from "./push.js";
 import { checkAndConsumeStorageQuota, checkNetworkNotFrozen, checkStorageQuotaPreview, consumeDailyTaskQuotaInTx, ensureTenantQuotaSchema, getNetworkCloudQuotaSummary, getTierQuotaLimits, isTenantQuotasEnabled, publicQuotaErrorBody, refundStorageQuota, releaseStorageReservation, reserveStorageQuota, resolveNetworkTier, settleStorageReservation, utcDayKey } from "./tenant-quotas.js";
 import { cloudTenantRateMonitor, handleAdminCloudRequest, recordTenantQuotaDenial, resolveLegacySseNetworkId, TenantQuotaError } from "./tenant-rest.js";
+import { createExternalAuthRouter, ensureAuthIdentitiesSchema, type ExternalAuthRouterDeps } from "./auth-external-routes.js";
 import { enterMcpInflight, leaveMcpInflight, getMcpInflightStats } from "./mcp-inflight.js";
 import { eventLoopStats, startEventLoopLagMonitor } from "./event-loop-lag.js";
 import { aliasBaselineRefreshState, refreshAliasBaseline } from "./alias-baseline.js";
@@ -2589,9 +2590,11 @@ function patrolDeliveredStaleTasks(): void {
 //
 // Note: `opts.port ?? PORT` uses nullish-coalescing on purpose — `||`
 // would swallow a legitimate `0`. Same for hostname.
-export function bootServer(opts?: { port?: number; hostname?: string; voiceRealtimeStreamPost?: RealtimeStreamPost; storageCompleteFn?: typeof completeStorageUpload }): ReturnType<typeof Bun.serve> {
+export function bootServer(opts?: { port?: number; hostname?: string; voiceRealtimeStreamPost?: RealtimeStreamPost; storageCompleteFn?: typeof completeStorageUpload; externalAuthDeps?: Partial<Pick<ExternalAuthRouterDeps, "googleFetcher" | "verifyGoogleIdToken" | "smsSender">> }): ReturnType<typeof Bun.serve> {
 ensureSessionRequestsTable(db);   // #4821 只读 session 请求通道（daemon 拉、Hub 存结果）
 ensureTenantQuotaSchema(db);      // #6952 幂等建空表（默认关零行为变化）
+ensureAuthIdentitiesSchema(db);   // #6949 幂等建双栈 user_identities 表（默认关零行为变化）
+const externalAuthRouter = createExternalAuthRouter({ db, registrationClosed, logAudit, ...opts?.externalAuthDeps });
 const runCompleteStorageUpload = opts?.storageCompleteFn ?? completeStorageUpload;
 const guardNetworkSse = (req: Request, networkId: string | null | undefined): { ok: true; release?: () => void } | { ok: false; response: Response } => {
   if (!networkId || !isTenantQuotasEnabled()) return { ok: true };
@@ -3094,6 +3097,16 @@ const served = Bun.serve({
     }
 
     // ── V3: Auth endpoints (public) ──
+    if (
+      url.pathname === "/api/auth/providers"
+      || url.pathname === "/api/auth/exchange"
+      || url.pathname.startsWith("/api/auth/google/")
+      || url.pathname.startsWith("/api/auth/phone/")
+    ) {
+      const extAuthRes = await externalAuthRouter.handle(req, url, server?.requestIP?.(req)?.address ?? null);
+      if (extAuthRes) return withCors(req, extAuthRes);
+    }
+
     if (url.pathname === "/api/auth/register" && req.method === "POST") {
       // 与登录同一口径（最后一跳 + COMMHUB_TRUSTED_PROXY_IPS）：原来取第一跳，客户端随便写就能换桶。
       const clientIP = getLoginClientIp(req, server?.requestIP?.(req)?.address ?? null);
