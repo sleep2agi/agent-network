@@ -12,19 +12,50 @@ const NO_STORE = { "Cache-Control": "private, no-store" } as const;
 const MAX_BODY_BYTES = 16 * 1024;
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: NO_STORE });
 
-async function readJsonBody(req: Request): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; res: Response }> {
+export async function readBoundedJsonBody(
+  req: Request, maxBytes: number,
+): Promise<{ ok: true; data: Record<string, unknown>; bytes: number } | { ok: false; error: "payload_too_large" | "invalid_json"; status: 413 | 400 }> {
   const len = Number(req.headers.get("content-length") ?? "");
-  if (Number.isFinite(len) && len > MAX_BODY_BYTES) return { ok: false, res: json({ ok: false, error: "payload_too_large" }, 413) };
+  if (Number.isFinite(len) && len > maxBytes) return { ok: false, error: "payload_too_large", status: 413 };
   try {
-    const raw = await req.text();
-    if (Buffer.byteLength(raw, "utf8") > MAX_BODY_BYTES) return { ok: false, res: json({ ok: false, error: "payload_too_large" }, 413) };
-    if (!raw.trim()) return { ok: true, data: {} };
+    let raw = "";
+    let total = 0;
+    if (req.body) {
+      const reader = req.body.getReader();
+      const chunks: Uint8Array[] = [];
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            return { ok: false, error: "payload_too_large", status: 413 };
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      raw = Buffer.concat(chunks).toString("utf8");
+    } else {
+      raw = await req.text();
+      total = Buffer.byteLength(raw, "utf8");
+      if (total > maxBytes) return { ok: false, error: "payload_too_large", status: 413 };
+    }
+    if (!raw.trim()) return { ok: true, data: {}, bytes: total };
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: false, res: json({ ok: false, error: "invalid_json" }, 400) };
-    return { ok: true, data: parsed as Record<string, unknown> };
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: false, error: "invalid_json", status: 400 };
+    return { ok: true, data: parsed as Record<string, unknown>, bytes: total };
   } catch {
-    return { ok: false, res: json({ ok: false, error: "invalid_json" }, 400) };
+    return { ok: false, error: "invalid_json", status: 400 };
   }
+}
+
+async function readJsonBody(req: Request): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; res: Response }> {
+  const r = await readBoundedJsonBody(req, MAX_BODY_BYTES);
+  return r.ok ? { ok: true, data: r.data } : { ok: false, res: json({ ok: false, error: r.error }, r.status) };
 }
 
 export async function handlePlanRestRequest(args: {
