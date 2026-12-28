@@ -21,6 +21,7 @@ const ENV_KEYS = [
   "COMMHUB_QUOTA_FREE_NETWORKS",
   "COMMHUB_REGISTRATION",
   "COMMHUB_TURNSTILE_SECRET",
+  "COMMHUB_PHONE_OTP_TURNSTILE_ENABLED",
   "COMMHUB_TRUSTED_PROXY_IPS",
   "GOOGLE_OAUTH_CLIENT_ID",
   "GOOGLE_OAUTH_CLIENT_SECRET",
@@ -127,12 +128,16 @@ describe("#6949 PR-B — /api/auth/providers & default-OFF zero regression", () 
     const prov = await reqJson("GET", "/api/auth/providers");
     expect(prov.status).toBe(200);
     expect(prov.headers.get("cache-control")).toContain("no-store");
-    expect(prov.json).toMatchObject({
+    expect(prov.json).toEqual({
       ok: true,
-      providers: ["password"],
+      providers: [
+        { id: "password", enabled: true },
+        { id: "google", enabled: false, auth_url: "/api/auth/google/start" },
+        { id: "phone_otp", enabled: false },
+      ],
       password: true,
-      google: { enabled: false, authorize_path: "/api/auth/google/start" },
-      phone_otp: { enabled: false, regions: ["+86", "+1", "+852", "+65"], allowed_regions: ["+86", "+1", "+852", "+65"] },
+      google: false,
+      phone_otp: false,
       allowed_regions: ["+86", "+1", "+852", "+65"],
     });
 
@@ -174,10 +179,20 @@ describe("#6949 PR-B — /api/auth/providers & default-OFF zero regression", () 
 
     const prov = await reqJson("GET", "/api/auth/providers");
     expect(prov.status).toBe(200);
-    expect(prov.json.providers).toEqual(["password", "google", "phone_otp"]);
-    expect(prov.json.google.enabled).toBe(true);
-    expect(prov.json.phone_otp.enabled).toBe(true);
+    expect(prov.json.providers).toEqual([
+      { id: "password", enabled: true },
+      { id: "google", enabled: true, auth_url: "/api/auth/google/start" },
+      { id: "phone_otp", enabled: true },
+    ]);
+    expect(prov.json.password).toBe(true);
+    expect(prov.json.google).toBe(true);
+    expect(prov.json.phone_otp).toBe(true);
     expect(prov.json.allowed_regions).toEqual(["+86", "+65"]);
+    // Matches Platform SocialPhoneAuth.tsx normalizeProviders filter
+    const activeIds = prov.json.providers
+      .filter((p: any) => p && typeof p.id === "string" && p.enabled !== false)
+      .map((p: any) => p.id);
+    expect(activeIds).toEqual(["password", "google", "phone_otp"]);
     for (const secret of ["test-google-client-id", "super-secret-google-val", "sms.internal.example", "secret-webhook-bearer"]) {
       expect(prov.text).not.toContain(secret);
     }
@@ -192,11 +207,15 @@ describe("#6949 PR-B — Google OAuth 2.0 (PKCE) E2E + /api/auth/exchange", () =
     process.env.GOOGLE_OAUTH_ALLOWED_ORIGINS = "https://platform.anet.sh\n";
   }
 
-  test("start -> callback -> 302 ?auth_code= (zero utok_ in URL) -> exchange -> replay 401 -> 2nd login reuses user/network", async () => {
+  test("Platform redirect_uri flow: start?redirect_uri=.../login&next=/console/hub -> callback 302 /login?auth_code=&next= -> exchange { code } -> replay 401 -> 2nd login reuses user/network", async () => {
     enableGoogleEnv();
     process.env.COMMHUB_CLOUD_MODE = "1";
 
-    // Open redirect & bad next rejections
+    // Open redirect, non-loopback http, credentials, hash, and bad next rejections
+    expect((await reqJson("GET", "/api/auth/google/start?redirect_uri=https://evil.example/login&next=/console")).status).toBe(400);
+    expect((await reqJson("GET", "/api/auth/google/start?redirect_uri=http://platform.anet.sh/login&next=/console")).status).toBe(400);
+    expect((await reqJson("GET", "/api/auth/google/start?redirect_uri=https://user:pass@platform.anet.sh/login&next=/console")).status).toBe(400);
+    expect((await reqJson("GET", `/api/auth/google/start?redirect_uri=${encodeURIComponent("https://platform.anet.sh/login#frag")}&next=/console`)).status).toBe(400);
     expect((await reqJson("GET", "/api/auth/google/start?origin=https://evil.example&next=/")).status).toBe(400);
     expect((await reqJson("GET", "/api/auth/google/start?next=//evil.example")).status).toBe(400);
     expect((await reqJson("GET", "/api/auth/google/start?next=https://evil.example/pwn")).status).toBe(400);
@@ -206,8 +225,8 @@ describe("#6949 PR-B — Google OAuth 2.0 (PKCE) E2E + /api/auth/exchange", () =
     expect(forged.status).toBe(400);
     expect(forged.json.error).toBe("invalid_or_expired_state");
 
-    // 1. Start OAuth flow
-    const start1 = await reqJson("GET", "/api/auth/google/start?next=/console&origin=https://platform.anet.sh");
+    // 1. Platform-exact Start OAuth flow with redirect_uri + next
+    const start1 = await reqJson("GET", "/api/auth/google/start?redirect_uri=https%3A%2F%2Fplatform.anet.sh%2Flogin&next=%2Fconsole%2Fhub");
     expect(start1.status).toBe(302);
     const authUrl1 = new URL(start1.headers.get("location")!);
     expect(authUrl1.origin).toBe("https://accounts.google.com");
@@ -215,19 +234,20 @@ describe("#6949 PR-B — Google OAuth 2.0 (PKCE) E2E + /api/auth/exchange", () =
     const state1 = authUrl1.searchParams.get("state")!;
     expect(state1.length).toBeGreaterThan(10);
 
-    // 2. Callback redirects 302 with single-use auth_code (NEVER utok_)
+    // 2. Callback redirects 302 to /login?auth_code=ac_...&next=%2Fconsole%2Fhub (NEVER utok_)
     const cb1 = await reqJson("GET", `/api/auth/google/callback?code=google_code_1&state=${encodeURIComponent(state1)}`);
     expect(cb1.status).toBe(302);
     const loc1 = cb1.headers.get("location")!;
     expect(loc1).not.toContain("utok_");
     const locUrl1 = new URL(loc1);
     expect(locUrl1.origin).toBe("https://platform.anet.sh");
-    expect(locUrl1.pathname).toBe("/console");
+    expect(locUrl1.pathname).toBe("/login");
+    expect(locUrl1.searchParams.get("next")).toBe("/console/hub");
     const authCode1 = locUrl1.searchParams.get("auth_code")!;
     expect(authCode1.startsWith("ac_")).toBe(true);
 
-    // 3. Exchange auth_code -> utok_, cloud mode assigns role="user" (never auto-admin)
-    const ex1 = await reqJson("POST", "/api/auth/exchange", { body: { auth_code: authCode1 } });
+    // 3. Exchange using Platform hub-client.ts payload `{ code }` -> utok_, cloud mode assigns role="user"
+    const ex1 = await reqJson("POST", "/api/auth/exchange", { body: { code: authCode1 } });
     expect(ex1.status).toBe(200);
     expect(ex1.json.ok).toBe(true);
     expect(ex1.json.token.startsWith("utok_")).toBe(true);
@@ -246,12 +266,15 @@ describe("#6949 PR-B — Google OAuth 2.0 (PKCE) E2E + /api/auth/exchange", () =
     expect(replay.status).toBe(401);
     expect(replay.json.error).toBe("invalid_or_expired_auth_code");
 
-    // 5. Second login with same provider_sub reuses exact user_id & network_id
+    // 5. Second login (using origin fallback) reuses exact user_id & network_id and redirects to /login?auth_code=&next=
     const start2 = await reqJson("GET", "/api/auth/google/start?next=/console&origin=https://platform.anet.sh");
     const state2 = new URL(start2.headers.get("location")!).searchParams.get("state")!;
     const cb2 = await reqJson("GET", `/api/auth/google/callback?code=google_code_2&state=${encodeURIComponent(state2)}`);
     expect(cb2.status).toBe(302);
-    const code2 = new URL(cb2.headers.get("location")!).searchParams.get("auth_code")!;
+    const locUrl2 = new URL(cb2.headers.get("location")!);
+    expect(locUrl2.pathname).toBe("/login");
+    expect(locUrl2.searchParams.get("next")).toBe("/console");
+    const code2 = locUrl2.searchParams.get("auth_code")!;
     const ex2 = await reqJson("POST", "/api/auth/exchange", { body: { auth_code: code2 } });
     expect(ex2.status).toBe(200);
     expect(ex2.json.user.user_id).toBe(ex1.json.user.user_id);
@@ -291,9 +314,15 @@ describe("#6949 PR-B — Phone SMS OTP E2E + XFF spoofing defense", () => {
     expect(badRegion.status).toBe(403);
     expect(badRegion.json.error).toBe("region_not_allowed");
 
-    // Optional Turnstile verification
+    // Turnstile secret alone does NOT block Platform `{ phone, country_code }` (requires explicit COMMHUB_PHONE_OTP_TURNSTILE_ENABLED=1)
     process.env.COMMHUB_TURNSTILE_SECRET = "ts_test_secret";
     setCloudTurnstileVerifierForTest(async ({ token }) => token === "good_ts_tok");
+    const noTsFlag = await reqJson("POST", "/api/auth/phone/send-code", { body: { phone: "13600136000", country_code: "+86" } });
+    expect(noTsFlag.status).toBe(200);
+    expect(noTsFlag.json.cooldown_seconds).toBe(60);
+
+    // When COMMHUB_PHONE_OTP_TURNSTILE_ENABLED=1 is also set, Turnstile is strictly enforced
+    process.env.COMMHUB_PHONE_OTP_TURNSTILE_ENABLED = "1";
     expect((await reqJson("POST", "/api/auth/phone/send-code", { body: { phone: "13800131234", country_code: "+86" } })).status).toBe(400);
     expect((await reqJson("POST", "/api/auth/phone/send-code", { body: { phone: "13800131234", country_code: "+86", turnstile_token: "bad_tok" } })).status).toBe(403);
 
@@ -327,6 +356,7 @@ describe("#6949 PR-B — Phone SMS OTP E2E + XFF spoofing defense", () => {
     expect((await reqJson("POST", "/api/auth/phone/verify", { body: { phone: "13800131234", country_code: "+86", code: validCode } })).status).toBe(401);
 
     // Delivery failure returns 502 and rolls back cooldown slot so immediate retry succeeds
+    delete process.env.COMMHUB_PHONE_OTP_TURNSTILE_ENABLED;
     delete process.env.COMMHUB_TURNSTILE_SECRET;
     smsHandler = async () => ({ ok: false, error: "sms_delivery_failed" });
     const failSend = await reqJson("POST", "/api/auth/phone/send-code", { body: { phone: "13900139999", country_code: "+86" } });

@@ -49,14 +49,33 @@ function formatPhoneDisplayName(e164: string): string {
   return maskIdentityContact("phone", e164) ?? "***";
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
+}
+
 function parseStrictOrigin(raw: string): string | null {
   const t = raw.trim();
   if (!t || CTL_RE.test(t)) return null;
   try {
     const u = new URL(t);
-    if ((u.protocol !== "https:" && u.protocol !== "http:") || u.username || u.password) return null;
+    if ((u.protocol !== "https:" && !(u.protocol === "http:" && isLoopbackHost(u.hostname))) || u.username || u.password) return null;
     if ((u.pathname && u.pathname !== "/") || u.search || u.hash) return null;
     return u.origin.toLowerCase();
+  } catch { return null; }
+}
+
+function parseAllowedClientRedirectUri(raw: string, allowedOrigins: Set<string>): { origin: string; redirectUri: string } | null {
+  const t = raw.trim();
+  if (!t || CTL_RE.test(t)) return null;
+  try {
+    const u = new URL(t);
+    if ((u.protocol !== "https:" && !(u.protocol === "http:" && isLoopbackHost(u.hostname))) || u.username || u.password || u.hash) return null;
+    const origin = u.origin.toLowerCase();
+    if (!allowedOrigins.has(origin)) return null;
+    const pathname = u.pathname || "/";
+    if (!isSafeRelativeNextPath(pathname)) return null;
+    return { origin, redirectUri: `${u.origin}${pathname}` };
   } catch { return null; }
 }
 
@@ -204,7 +223,7 @@ export interface ExternalAuthRouterDeps {
 export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
   const envOf = () => deps.env ?? process.env;
   const authCodeStore = createAuthCodeStore();
-  const stateOrigins = new Map<string, { origin: string; expiresAt: number }>();
+  const stateRedirects = new Map<string, { origin: string; redirectUri: string; expiresAt: number }>();
 
   const envWithRedirectOrigin = (): Record<string, string | undefined> => {
     const rawEnv = envOf(), uri = rawEnv.GOOGLE_OAUTH_REDIRECT_URI?.trim();
@@ -226,8 +245,8 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
   });
 
   const pruneOrigins = (now: number) => {
-    for (const [k, v] of stateOrigins) { if (now >= v.expiresAt) stateOrigins.delete(k); }
-    while (stateOrigins.size >= STATE_ORIGIN_MAX) { const k = stateOrigins.keys().next().value; if (!k) break; stateOrigins.delete(k); }
+    for (const [k, v] of stateRedirects) { if (now >= v.expiresAt) stateRedirects.delete(k); }
+    while (stateRedirects.size >= STATE_ORIGIN_MAX) { const k = stateRedirects.keys().next().value; if (!k) break; stateRedirects.delete(k); }
   };
 
   async function handle(req: Request, url: URL, peerIp: string | null): Promise<Response | null> {
@@ -235,10 +254,17 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
 
     if (url.pathname === "/api/auth/providers" && req.method === "GET") {
       const cap = getAuthProvidersCapability(env);
-      const providers = ["password", ...(cap.google.enabled ? ["google"] : []), ...(cap.phone_otp.enabled ? ["phone_otp"] : [])];
       return Response.json({
-        ok: true, providers, password: cap.password, google: cap.google,
-        phone_otp: { ...cap.phone_otp, allowed_regions: cap.phone_otp.regions }, allowed_regions: cap.phone_otp.regions,
+        ok: true,
+        providers: [
+          { id: "password", enabled: cap.password },
+          { id: "google", enabled: cap.google.enabled, auth_url: cap.google.authorize_path },
+          { id: "phone_otp", enabled: cap.phone_otp.enabled },
+        ],
+        password: cap.password,
+        google: cap.google.enabled,
+        phone_otp: cap.phone_otp.enabled,
+        allowed_regions: cap.phone_otp.regions,
       }, { status: 200, headers: NO_STORE_PUBLIC });
     }
 
@@ -250,35 +276,44 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
       const allowedFrontend = new Set(cfg.allowedOrigins);
       const reqOrigin = parseStrictOrigin(url.origin);
       if (reqOrigin) allowedFrontend.add(reqOrigin);
+
+      const rawRedirectParam = url.searchParams.get("redirect_uri");
       const rawOriginParam = url.searchParams.get("origin");
-      let returnOrigin: string;
-      if (rawOriginParam !== null && rawOriginParam.trim() !== "") {
+      let clientRedirect: { origin: string; redirectUri: string };
+      if (rawRedirectParam !== null && rawRedirectParam.trim() !== "") {
+        const parsed = parseAllowedClientRedirectUri(rawRedirectParam, allowedFrontend);
+        if (!parsed) return jsonNoStore({ ok: false, error: "redirect_uri_not_allowed" }, 400);
+        clientRedirect = parsed;
+      } else if (rawOriginParam !== null && rawOriginParam.trim() !== "") {
         const parsed = parseStrictOrigin(rawOriginParam);
         if (!parsed || !allowedFrontend.has(parsed)) return jsonNoStore({ ok: false, error: "origin_not_allowed" }, 400);
-        returnOrigin = parsed;
+        clientRedirect = { origin: parsed, redirectUri: `${parsed}/login` };
       } else {
         const firstConfigured = (env.GOOGLE_OAUTH_ALLOWED_ORIGINS ?? "").split(",").map(parseStrictOrigin).find(Boolean);
-        returnOrigin = firstConfigured ?? DEFAULT_GOOGLE_ALLOWED_ORIGIN;
+        const origin = firstConfigured ?? DEFAULT_GOOGLE_ALLOWED_ORIGIN;
+        clientRedirect = { origin, redirectUri: `${origin}/login` };
       }
       const started = googleSvc.startGoogleOAuth({ next });
       if (!started.ok) return jsonNoStore({ ok: false, error: started.error }, started.error === "google_oauth_not_configured" ? 503 : 400);
       const now = Date.now();
       pruneOrigins(now);
-      stateOrigins.set(sha256Hex(started.state), { origin: returnOrigin, expiresAt: now + STATE_ORIGIN_TTL_MS });
+      stateRedirects.set(sha256Hex(started.state), { ...clientRedirect, expiresAt: now + STATE_ORIGIN_TTL_MS });
       return new Response(null, { status: 302, headers: { Location: started.authorizeUrl, ...NO_STORE_PUBLIC } });
     }
 
     if (url.pathname === "/api/auth/google/callback" && req.method === "GET") {
       if (url.searchParams.get("error")) return jsonNoStore({ ok: false, error: "google_oauth_denied" }, 400);
       const code = url.searchParams.get("code") ?? "", state = url.searchParams.get("state") ?? "";
-      const stateKey = state ? sha256Hex(state) : "", savedOrigin = stateKey ? stateOrigins.get(stateKey) : undefined;
-      if (stateKey) stateOrigins.delete(stateKey);
+      const stateKey = state ? sha256Hex(state) : "", savedRedirect = stateKey ? stateRedirects.get(stateKey) : undefined;
+      if (stateKey) stateRedirects.delete(stateKey);
       const completed = await googleSvc.completeGoogleOAuth({ code, state });
       if (!completed.ok) {
         const status = completed.error === "google_oauth_not_configured" ? 503 : completed.error === "google_token_exchange_failed" ? 502 : 400;
         return jsonNoStore({ ok: false, error: completed.error }, status);
       }
-      const returnOrigin = savedOrigin && Date.now() < savedOrigin.expiresAt ? savedOrigin.origin : DEFAULT_GOOGLE_ALLOWED_ORIGIN;
+      const target = savedRedirect && Date.now() < savedRedirect.expiresAt
+        ? savedRedirect
+        : { origin: DEFAULT_GOOGLE_ALLOWED_ORIGIN, redirectUri: `${DEFAULT_GOOGLE_ALLOWED_ORIGIN}/login` };
       const provisioned = findOrProvisionExternalUser({
         db: deps.db, provider: "google", providerSub: completed.identity.providerSub, contact: completed.identity.email,
         email: completed.identity.email, displayName: completed.identity.name || completed.identity.email.split("@")[0] || "Google User",
@@ -287,9 +322,10 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
       if (!provisioned.ok) return jsonNoStore(provisioned.body, provisioned.status);
       deps.logAudit?.(provisioned.user.user_id, provisioned.user.username, provisioned.isNewUser ? "google_register" : "google_login", "user", provisioned.user.user_id);
       const issued = authCodeStore.issue({ userId: provisioned.user.user_id, networkId: provisioned.networkId, token: provisioned.token, provider: "google", isNewUser: provisioned.isNewUser });
-      const redirectUrl = new URL(completed.next, returnOrigin);
-      if (redirectUrl.origin.toLowerCase() !== returnOrigin.toLowerCase()) return jsonNoStore({ ok: false, error: "origin_not_allowed" }, 400);
+      const redirectUrl = new URL(target.redirectUri);
+      if (redirectUrl.origin.toLowerCase() !== target.origin.toLowerCase()) return jsonNoStore({ ok: false, error: "origin_not_allowed" }, 400);
       redirectUrl.searchParams.set("auth_code", issued.code);
+      redirectUrl.searchParams.set("next", completed.next);
       return new Response(null, { status: 302, headers: { Location: redirectUrl.toString(), ...NO_STORE_PRIVATE } });
     }
 
@@ -318,7 +354,7 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
       const parsed = await readSmallJsonBody(req);
       if (!parsed.ok) return jsonNoStore({ ok: false, error: parsed.error }, parsed.status);
       const clientIp = resolveExternalAuthClientIp(req, peerIp, env);
-      if (env.COMMHUB_TURNSTILE_SECRET?.trim()) {
+      if (env.COMMHUB_PHONE_OTP_TURNSTILE_ENABLED?.trim() === "1" && env.COMMHUB_TURNSTILE_SECRET?.trim()) {
         const turnstile = await verifyCloudTurnstile({ body: parsed.data, remoteIp: clientIp, env: { ...env, COMMHUB_CLOUD_MODE: "1" } });
         if (!turnstile.ok) return jsonNoStore({ ok: false, error: turnstile.error }, turnstile.status);
       }
