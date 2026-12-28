@@ -769,31 +769,42 @@ export async function reportTaskQueue(req: Request, encodedId: string, tokenId?:
 }
 
 /** Enrich only already-authorized rows. One indexed lookup per page, no work for completed history. */
-export function attachTaskQueues(rows: unknown[]) {
+export function attachTaskQueues(
+  rows: unknown[],
+  delegated?: (task: Task, snapshot: QueueSnapshot, phase: number) => QueueSnapshot["actions"],
+) {
   const candidates = (rows as Task[]).filter(t => t && eligibleQueueTask(t));
   if (!candidates.length) return;
   const byId = new Map(candidates.map(t => [t.task_id, t]));
   const ids = [...byId.keys()];
   const placeholders = ids.map((_, i) => "?" + (i + 1)).join(",");
 
-  const slots = db.all<Pick<Slot, "task_id" | "phase_no" | "snapshot">>(
-    `SELECT task_id, phase_no, snapshot FROM task_queue_receipts WHERE task_id IN (${placeholders})`,
+  type SlotHint = Pick<Slot, "task_id" | "phase_no" | "snapshot"> & { has_ticket?: number; inbox_id?: string };
+  const slots = db.all<SlotHint>(
+    `SELECT task_id, phase_no, snapshot${delegated ? ", inbox_id, CASE WHEN ticket <> '' THEN 1 ELSE 0 END AS has_ticket" : ""}
+     FROM task_queue_receipts WHERE task_id IN (${placeholders})`,
     ...ids,
   );
-  const slotByTask = new Map<string, Pick<Slot, "task_id" | "phase_no" | "snapshot">>();
+  const slotByTask = new Map<string, SlotHint>();
   for (const slot of slots) slotByTask.set(slot.task_id, slot);
 
   // #5379 Phase 1 — read latest inbox row per candidate task so queued bubbles know
   // bumpable (unacked, unstarted, non-terminal) and position ("front" | "queued").
-  const inboxRows = db.all<{ logical_task_id: string; acked: number; front_rank: number | null }>(
-    `SELECT COALESCE(task_id, id) AS logical_task_id, acked, front_rank
+  const inboxRows = db.all<{ logical_task_id: string; acked: number; front_rank: number | null; id?: string; network_id?: string }>(
+    `SELECT COALESCE(task_id, id) AS logical_task_id, acked, front_rank${delegated ? ", id, network_id" : ""}
        FROM inbox
       WHERE type = 'task' AND COALESCE(task_id, id) IN (${placeholders})
       ORDER BY acked ASC, created_at DESC, id DESC`,
     ...ids,
   );
   const latestInbox = new Map<string, { acked: number; front_rank: number | null }>();
+  const pending = new Set<string>();
   for (const row of inboxRows) {
+    // Confirm the receipt still refers to the unacknowledged delivery in this
+    // network. Reuse the batch above rather than querying each descendant.
+    if (delegated && row.id && Number(row.acked) === 0 &&
+        row.network_id === byId.get(row.logical_task_id)?.network_id &&
+        row.id === slotByTask.get(row.logical_task_id)?.inbox_id) pending.add(row.logical_task_id);
     if (!latestInbox.has(row.logical_task_id)) {
       latestInbox.set(row.logical_task_id, { acked: Number(row.acked), front_rank: row.front_rank });
     }
@@ -825,7 +836,13 @@ export function attachTaskQueues(rows: unknown[]) {
 
     if (hasVisibleSnapshot && slot.snapshot) {
       const q: QueueSnapshot = JSON.parse(slot.snapshot);
-      if (canTransferWaiting(t, q)) {
+      if (t.parent_task_id) {
+        // Never inherit another viewer's actions from a stored snapshot.
+        delete q.actions;
+        const actions = slot.has_ticket && (slot.phase_no !== 2 || pending.has(t.task_id)) &&
+          delegated?.(t, q, slot.phase_no);
+        if (actions) q.actions = actions;
+      } else if (canTransferWaiting(t, q)) {
         q.actions = ["transfer"];
       } else if (t.status === "failed" && q.guarded && q.phase === "not_started" && !q.outcome &&
           !!t.to_node_id && queueTaskExpiry(t) - Date.now() >= 1000 && plainRequest(t)) {

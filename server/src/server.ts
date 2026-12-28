@@ -11602,7 +11602,11 @@ const served = Bun.serve({
       if (!taskId || taskId.length > 200) {
         return withCors(req, Response.json({ ok: false, error: "invalid_task_id" }, { status: 400 }));
       }
-      const tree = buildTaskTree(db, restScope, taskId);
+      const viewer = resolveRequestAuth(req, { allowQueryToken: false });
+      const tree = buildTaskTree(db, restScope, taskId, {
+        humanViewer: viewer?.userId && !viewer.networkId && !viewer.isNodeChild && isHumanToken(viewer.tokenId)
+          ? viewer.username : null,
+      });
       if (!tree) {
         return withCors(req, Response.json({ ok: false, error: "task_not_found", task_id: taskId }, { status: 404 }));
       }
