@@ -4,7 +4,8 @@ import {
   plainRequest, queueTaskExpiry, transferredBeforeStart, type QueueSnapshot,
 } from "./task-queue-receipt.js";
 
-export type QueueSource = Parameters<typeof eligibleQueueTask>[0] & {
+type QueueTask = Parameters<typeof eligibleQueueTask>[0];
+export type QueueSource = QueueTask & {
   content: string; priority: string; requires_response: string; parent_task_id: string | null;
 };
 
@@ -21,7 +22,7 @@ const delegatedSafeMeta = new Set(["auth_origin", "sender_is_node_owner", "sourc
 const delegatedSafeSources = new Set(["dashboard-chat", "command-bar", "studio"]);
 const sensitiveContentRe = /(?:\/api\/files\/|\[Agent Network local attachments\]|-----BEGIN (?:\w+ )?PRIVATE KEY-----|Bearer\s+\S+|(?:api[_-]?key|token|password|secret|密钥|密码)\s*[:=：]\s*\S+)/i;
 
-function requestEligibleForReplacement(t: QueueSource, rootHumanDelegated: boolean): boolean {
+function requestEligibleForReplacement(t: QueueTask, rootHumanDelegated: boolean): boolean {
   if (!rootHumanDelegated) return plainRequest(t);
   if (!t.content?.trim() || t.requires_response !== "reply" || /^\s*\//.test(t.content)) return false;
   if (!t.meta_json) return true;
@@ -33,17 +34,31 @@ function requestEligibleForReplacement(t: QueueSource, rootHumanDelegated: boole
   } catch { return false; }
 }
 
-function recipientChangeableForReplacement(t: QueueSource, rootHumanDelegated: boolean): boolean {
+function recipientChangeableForReplacement(t: QueueTask, rootHumanDelegated: boolean): boolean {
   if (!rootHumanDelegated) return mayChangeRecipient(t);
   return !!t.content && !sensitiveContentRe.test(t.content);
 }
 
-function waitingTransferableForReplacement(t: QueueSource, q: QueueSnapshot, rootHumanDelegated: boolean): boolean {
+function waitingTransferableForReplacement(t: QueueTask, q: QueueSnapshot, rootHumanDelegated: boolean): boolean {
   if (!rootHumanDelegated) return canTransferWaiting(t, q);
   return eligibleQueueTask(t) && !!t.to_node_id
     && q.guarded === true && !!q.receipt_id && q.phase === "attention" && !q.outcome
     && Date.parse(q.deadline_at) > Date.now() && queueTaskExpiry(t) - Date.now() >= 1000
     && requestEligibleForReplacement(t, true) && recipientChangeableForReplacement(t, true);
+}
+
+// Read-only hint for the human sender of a task tree. The write path still
+// checks the exact delivery, recipient availability and caller at confirmation.
+export function delegatedQueueActions(t: QueueTask, q: QueueSnapshot, phase: number): QueueSnapshot["actions"] {
+  const remaining = queueTaskExpiry(t) - Date.now();
+  if (db.transactionalFeaturesRefusal || !t.parent_task_id || !t.network_id || !t.to_node_id || t.started_at ||
+      !eligibleQueueTask(t) || q.guarded !== true || !q.receipt_id || q.outcome ||
+      !Number.isFinite(remaining) || remaining < 1000) return;
+  if (t.status === "failed") {
+    if (phase !== 3 || q.phase !== "not_started" || !requestEligibleForReplacement(t, true)) return;
+    return recipientChangeableForReplacement(t, true) ? ["retry", "transfer"] : ["retry"];
+  }
+  if (phase === 2 && waitingTransferableForReplacement(t, q, true)) return ["transfer"];
 }
 
 /** A public receipt ID is a revision, never a credential. The caller must already

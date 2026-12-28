@@ -7,6 +7,7 @@ import { TASK_REST_SELECT } from "./rest-projections.js";
 import { withBusyElapsed } from "./scheduled-failure-code.js";
 import { withTaskAttachmentSummary } from "./task-attachment-summary.js";
 import { attachTaskQueues } from "./task-queue-receipt.js";
+import { delegatedQueueActions } from "./task-queue-replace.js";
 import { overlayTaskStageFromMemory } from "./task-stage-memory.js";
 
 export const TASK_TREE_MAX_DEPTH = 3;
@@ -162,7 +163,7 @@ export function buildTaskTree(
   database: typeof HubDb,
   scope: RestNetworkScope,
   rootTaskId: string,
-  opts?: { maxDepth?: number; maxNodes?: number },
+  opts?: { maxDepth?: number; maxNodes?: number; humanViewer?: string | null },
 ): TaskTreeResult | null {
   const maxDepth = Math.max(1, Math.min(opts?.maxDepth ?? TASK_TREE_MAX_DEPTH, TASK_TREE_MAX_DEPTH));
   const maxNodes = Math.max(1, Math.min(opts?.maxNodes ?? TASK_TREE_MAX_NODES, TASK_TREE_MAX_NODES));
@@ -225,7 +226,15 @@ export function buildTaskTree(
   }
 
   const allRaw = [rawRoot, ...collected.map((c) => c.raw)];
-  attachTaskQueues(allRaw);
+  // Only a scoped, human-originated root confers delegated child controls.
+  // All descendants above come from the same network and visible ancestor chain.
+  const viewer = opts?.humanViewer;
+  const ownsRoot = !!viewer && !rawRoot.parent_task_id && !rawRoot.from_node_id && rawRoot.from_name === viewer;
+  attachTaskQueues(allRaw, ownsRoot ? (row, receipt, phase) => {
+    // A direct sender uses the ordinary queue policy, not delegation.
+    if (!row.from_node_id && row.from_name === viewer) return;
+    return delegatedQueueActions(row, receipt, phase);
+  } : undefined);
 
   const root = projectNode(rawRoot, 0);
   const children = collected.map((c) => projectNode(c.raw, c.depth));

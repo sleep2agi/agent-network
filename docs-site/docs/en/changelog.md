@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased · Handle unstarted subtasks from the progress view {#delegated-queue-actions}
+
+Open the original task you sent to see which subtasks you can act on. When the Hub confirms that work never started and the task is still valid, supported clients can offer a retry with the same recipient or a transfer to another idle member. A waiting task can only be transferred when the Hub explicitly allows it. The Hub checks the request again at confirmation to avoid dispatching work twice.
+
 ## Unreleased · Send files to a free session {#parallel-attachment-tasks}
 
 While the primary session is busy, send a screenshot and a CSV together for a free session to compare. Use an app, Hub and node that support parallel attachments, enable parallel tasks and choose Auto. A worker starts without the earlier conversation. To keep that context, choose Primary or quote the earlier message.

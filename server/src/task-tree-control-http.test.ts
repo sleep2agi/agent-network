@@ -176,6 +176,32 @@ describe("#6915 task tree control, descendant intervention & exact-64 truncation
       [cXfer, JSON.stringify({ version: 1, phase: "attention", guarded: true, receipt_id: "33333333-3333-3333-3333-333333333333", deadline_at: futureDeadline })],
     );
 
+    // The UI must discover allowed actions through GET, without guessing from a failure message.
+    const treePath = "/api/tasks/" + root2 + "/tree";
+    const actions = (tree: { children: { task_id: string; queue?: { actions?: string[] } }[] }, id: string) =>
+      tree.children.find(row => row.task_id === id)?.queue?.actions;
+    const before = await reqJson("GET", treePath, memberTok);
+    expect(before.status).toBe(200);
+    expect(actions(before.json, cRetry)).toEqual(["retry", "transfer"]);
+    expect(actions(before.json, cXfer)).toEqual(["transfer"]);
+    expect(actions(before.json, cUncertain)).toBeUndefined();
+    for (const actor of [otherMemberTok, cmdNodeTok]) {
+      const readOnly = await reqJson("GET", treePath, actor);
+      expect(readOnly.status).toBe(200);
+      expect(actions(readOnly.json, cRetry)).toBeUndefined();
+      expect(actions(readOnly.json, cXfer)).toBeUndefined();
+    }
+    expect((await reqJson("GET", treePath, outsiderTok)).status).toBe(404);
+
+    // An already acknowledged delivery cannot be handed off, even if its receipt still says attention.
+    db.run("UPDATE inbox SET acked=1 WHERE id=?1", [cXfer]);
+    expect(actions((await reqJson("GET", treePath, memberTok)).json, cXfer)).toBeUndefined();
+    db.run("UPDATE inbox SET acked=0 WHERE id=?1", [cXfer]);
+    // A change of recipient is unavailable for attachments. A retry to the same worker is still safe.
+    db.run("UPDATE tasks SET content=?1 WHERE task_id=?2", ["[Agent Network local attachments]", cRetry]);
+    expect(actions((await reqJson("GET", treePath, memberTok)).json, cRetry)).toEqual(["retry"]);
+    db.run("UPDATE tasks SET content=?1 WHERE task_id=?2", ["重试子任务内容", cRetry]);
+
     // Single descendant recall: non-originator 403, root human originator 200
     expect((await reqJson("POST", `/api/tasks/${cRecall}/recall`, otherMemberTok)).status).toBe(403);
     const recRes = await reqJson("POST", `/api/tasks/${cRecall}/recall`, memberTok);
@@ -215,6 +241,9 @@ describe("#6915 task tree control, descendant intervention & exact-64 truncation
       "SELECT parent_task_id, to_node_id FROM tasks WHERE task_id=?1", xferRes.json.task_id,
     );
     expect(xferRow).toEqual({ parent_task_id: root2, to_node_id: workerBNodeId });
+    const after = await reqJson("GET", treePath, memberTok);
+    expect(actions(after.json, cRetry)).toBeUndefined();
+    expect(actions(after.json, cXfer)).toBeUndefined();
   });
 
   test("3. Exact-64 leaf children set truncated=false (and true once a deeper child exists) + PG SQL compat", async () => {
