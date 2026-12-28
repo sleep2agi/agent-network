@@ -140,40 +140,63 @@ const lastStep = computed(() => step.value === handoff.value.length - 1)
 // Static captures with sample data: app@4b5f4bc1 (studio-overview-6348,
 // Collaboration view) and dashboard@8f5fe464 (/legion/3d?demo=1).
 const shots = computed(() => [
-  { id: 'studio', label: 'Studio 2D', title: tr('选人、派活、看回执', 'Assign a task and see who accepted it'),
-    entry: tr('桌面客户端 → 协同作战台 Studio → 协作视图', 'Desktop app → Studio → Collaboration'),
-    text: tr('选中值班同事，点「对话派活」。看板上「跟进桌面端新用户引导」正在进行，「最近协作」里能看到接收回执。',
-      'Select the on-call agent and choose “Chat & assign”. Desktop onboarding is in progress. Recent activity shows who accepted it.'),
-    alt: tr('Studio 协作视图：值班同事已接收桌面端新用户引导任务，看板显示进行中。',
-      'Studio: the on-call agent accepted the desktop onboarding task. The board shows it in progress.'),
-    width: 2352, height: 1540 },
-  { id: 'legion', label: tr('3D 军团', '3D Legion'), title: tr('看清各团队的 Agent 分布', 'See how agents are grouped by team'),
-    entry: tr('网页 Dashboard → 军团 → 3D（/legion/3d）', 'Web Dashboard → Legion → 3D (/legion/3d)'),
-    text: tr('打开军团的 3D 视图，从中心沿连线找到部门，再看各部门的成员和 Agent。',
-      'Follow the lines from the center to each department, then look at the members and agents around it.'),
+  { id: 'studio', label: 'Studio 2D', icon: 'M3 4h7v6H3zM14 14h7v6h-7zM6.5 10v5a2 2 0 0 0 2 2H14M14 7h6m-3-3v6',
+    entry: tr('桌面端 · 协同作战台 · 协作视图', 'Desktop · Studio · Collaboration'),
+    title: tr('在协作图上派任务', 'Assign tasks from the team map'),
+    text: tr('选中值班同事，通过「对话派活」发出任务。看板显示进度，「最近协作」里能看到回执。',
+      'Select the on-call agent and choose “Chat & assign”. Track progress on the board and see who accepted the task in Recent activity.') },
+  { id: 'legion', label: tr('3D 军团', '3D Legion'), icon: 'M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5m-9 5v10',
+    entry: tr('网页 Dashboard · 军团 · 3D', 'Web Dashboard · Legion · 3D'),
+    title: tr('按部门查看 Agent', 'Explore teams in 3D'),
+    text: tr('从中心沿着连线找到各个部门，查看每个部门的成员和 Agent。',
+      'Follow the lines from the center to each department to see its members and agents.'),
     alt: tr('Dashboard 军团示例：财务、客服和研发等部门围绕中心排列，外圈显示成员和 Agent。',
       'Dashboard Legion example: Finance, Support and Engineering branch out to members and agents.'),
     width: 2464, height: 1738 },
-  { id: 'voice', label: tr('实时通话', 'Live Voice'),
-    entry: tr('客户端 → 对话 → 语音通话', 'App → Chat → Voice call'),
-    title: tr('打断播报，核对字幕后再派单', 'Interrupt a reply and review before sending'),
-    text: tr('想先核对指令？通话前打开「发送前手动确认」。',
-      'To review each instruction, turn on “Confirm before sending” before starting the call.') },
-  { id: 'chat', label: tr('对话', 'Chat'), title: tr('在对话里分派任务', 'Assign tasks in a conversation'),
-    text: tr('发一句需求，附上报错截图。Agent 可以把任务交给另一台机器上的队友，带着结果回到对话里。', 'Share a bug report and a screenshot. Your agent can ask a teammate on another machine for help and bring the result back to the conversation.') },
-  { id: 'tasks', label: tr('任务看板', 'Tasks'), title: tr('查看所有任务的进度', 'Track every task at a glance'),
-    text: tr('谁在改代码，谁在跑测试，哪项任务等你确认？看板把每个任务的负责人、状态和讨论放在一起。', 'See who is writing code, who is testing it and what needs your review. Each task keeps its owner, status and discussion together.') },
-  { id: 'files', label: tr('文件', 'Files'), title: tr('直接打开队友交回的文件', 'Inspect the work itself'),
-    text: tr('在会话旁查看项目目录，打开代码和测试报告，结合上下文继续追问。', 'Browse the project files beside the conversation. Read a diff or a test report and ask a follow-up without switching windows.') },
-  { id: 'providers', label: tr('模型配置', 'Models'), title: tr('沿用你已有的模型服务', 'Use the providers you already pay for'),
-    text: tr('为 OpenCode V2 选择模型服务商，按任务切换模型。也可以接入自己的推理服务。', 'Configure a provider for OpenCode V2, switch models for different tasks or connect your own inference service.') },
+  { id: 'voice', label: tr('实时通话', 'Live Voice'), icon: 'M3 10v4m4.5-8v12M12 3v18m4.5-14v10M21 10v4',
+    entry: tr('客户端 · 对话 · 语音通话', 'App · Chat · Voice call'),
+    title: tr('随时插话，确认后发送', 'Review voice commands'),
+    text: tr('通话前打开「发送前手动确认」。播报中点「插话」说出指令，展开字幕核对后再发送。',
+      'Turn on “Confirm before sending” before the call. Tap “Talk” to interrupt a reply, then check the caption before you send the task.') },
+  { id: 'chat', label: tr('对话', 'Chat'), icon: 'M20.5 12a8.5 8.5 0 0 1-12 7.7L3 21l1.3-5.5A8.5 8.5 0 1 1 20.5 12ZM8 10h8m-8 4h5',
+    title: tr('在对话里分派任务', 'Assign tasks in a conversation'),
+    text: tr('发一句需求，附上报错截图。Agent 可以找另一台机器上的队友帮忙，再把结果带回这段对话。', 'Share a bug report and a screenshot. Your agent can ask a teammate on another machine for help and bring the result back to the same chat.') },
+  { id: 'tasks', label: tr('任务看板', 'Tasks'), icon: 'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 8v5m4-5v9m4-9v3',
+    title: tr('查看所有任务的进度', 'Track every task at a glance'),
+    text: tr('谁在改代码，谁在跑测试，哪项任务等你确认？看板把负责人、状态和讨论放在一起。', 'See who is writing code, who is testing it and what needs your review. Each task keeps its owner, status and discussion together.') },
+  { id: 'files', label: tr('文件', 'Files'), icon: 'M3 9h18M3 18V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z',
+    title: tr('在对话旁查看文件', 'Review files alongside chat'),
+    text: tr('打开队友交回的代码和测试报告，对照原来的需求继续追问。', 'Browse project files beside the conversation. Read a diff or a test report and ask a follow-up without switching windows.') },
+  { id: 'providers', label: tr('模型配置', 'Models'), icon: 'M3 7h4m5 0h9M3 17h9m5 0h4M7 7a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0Zm5 10a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0Z',
+    title: tr('沿用已有的模型服务', 'Use your own providers'),
+    text: tr('为 OpenCode V2 选择模型服务商，按任务切换模型。也可以接入自己的推理服务。', 'Choose a provider for OpenCode V2, switch models for different tasks or connect your own inference service.') },
 ])
 const shot = computed(() => shots.value[tab.value])
+function navigateGallery(event: KeyboardEvent) {
+  const count = shots.value.length
+  if (event.metaKey || event.ctrlKey || event.altKey) return
+  switch (event.key) {
+    case 'ArrowLeft': tab.value = (tab.value + count - 1) % count; break
+    case 'ArrowRight': tab.value = (tab.value + 1) % count; break
+    case 'Home': tab.value = 0; break
+    case 'End': tab.value = count - 1; break
+    default: return
+  }
+  event.preventDefault()
+  const group = event.currentTarget as HTMLElement
+  group.querySelectorAll('button')[tab.value].focus()
+}
+function revealDemo(event: Event) {
+  const details = event.currentTarget as HTMLDetailsElement
+  const demo = details.lastElementChild
+  if (!details.open || !demo || demo.getBoundingClientRect().bottom <= window.innerHeight) return
+  details.querySelector('summary')?.scrollIntoView({ block: 'start' })
+}
 // Three unaltered details from the same Studio frame, in reading order.
 const studioDetails = computed(() => [
-  { id: 'team', width: 738, height: 362, alt: tr('协作连线：设计 2 与值班同事', 'Design 2 and the on-call agent are connected') },
-  { id: 'task', width: 538, height: 116, alt: tr('跟进桌面端新用户引导 · 值班同事 · 进行中', 'Desktop onboarding · On-call agent · In progress') },
-  { id: 'ack', width: 656, height: 192, alt: tr('最近协作：值班同事已接收任务', 'Recent activity: the on-call agent accepted the task') },
+  { id: 'team', label: tr('选择同事', 'Pick an agent'), width: 738, height: 362, alt: tr('协作连线：设计 2 与值班同事', 'Design 2 and the on-call agent are connected') },
+  { id: 'task', label: tr('分派任务', 'Assign a task'), width: 538, height: 116, alt: tr('跟进桌面端新用户引导 · 值班同事 · 进行中', 'Desktop onboarding · On-call agent · In progress') },
+  { id: 'ack', label: tr('查看回执', 'See who accepted'), width: 656, height: 192, alt: tr('最近协作：值班同事已接收任务', 'Recent activity: the on-call agent accepted the task') },
 ])
 // SSR cannot see the saved appearance. Bind these URLs after hydration so
 // Vue also patches them on a direct visit with dark mode already enabled.
@@ -181,22 +204,19 @@ const mounted = ref(false)
 onMounted(() => { mounted.value = true })
 const mode = computed(() => mounted.value && isDark.value ? 'dark' : 'light')
 const shotUrl = computed(() => `/network/${shot.value.id}-${mode.value}.webp`)
+const zoomLabel = computed(() => tr('在新窗口查看完整截图', 'View the full screenshot in a new tab'))
 // App@4b5f4bc1, full-screen call with the desktop-call test fixture.
 // Capture the playback control and the expanded caption before sending.
 const voiceSteps = computed(() => [
   {
     id: 'interrupt',
-    title: tr('播报中点「插话」', 'Tap “Talk” during a reply'),
-    text: tr('构建助手正在报告证书过期。点「插话」打断播报，说出下一步。',
-      'Build Agent reports an expired certificate. Tap “Talk” to interrupt and give your next instruction.'),
+    title: tr('打断播报', 'Interrupt'),
     alt: tr('构建助手正在播报「构建失败，签名证书过期」，底部的「插话」按钮可用。',
       'Build Agent is speaking: “Build failed: the certificate expired.” The Talk button is available.'),
   },
   {
     id: 'caption',
-    title: tr('展开字幕，核对后发送', 'Expand the caption and check the task'),
-    text: tr('点开字幕，确认接收方是构建助手、指令是「先检查签名证书，再重新构建」。关闭字幕后点「发送指令」。',
-      'Check the recipient, Build Agent, and the instruction, “Check the certificate, then rebuild.” Close the caption and tap “Send task”.'),
+    title: tr('核对字幕', 'Review'),
     alt: tr('通话对象为构建助手，展开的通话字幕显示「先检查签名证书，再重新构建」，指令尚未发送。',
       'The open call caption reads “Check the certificate, then rebuild.” The task for Build Agent is awaiting confirmation.'),
   },
@@ -250,47 +270,61 @@ const voiceSteps = computed(() => [
         </div>
       </div>
     </section>
-    <section class="wrap tour" aria-labelledby="gallery-title">
-      <div class="tourHead">
-        <div>
+    <section class="wrap tour" :aria-label="tr('工作台预览', 'Workspace preview')">
+      <div class="tabs" role="tablist" :aria-label="tr('切换工作台视图', 'Choose a workspace view')" @keydown="navigateGallery">
+        <button v-for="(item,i) in shots" :key="item.id" :id="'view-'+item.id" :title="item.title" role="tab"
+          aria-controls="gallery-panel" :aria-selected="tab===i" :tabindex="tab===i ? 0 : -1" @click="tab=i">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="item.icon"/></svg>
+          {{ item.label }}
+        </button>
+      </div>
+      <div id="gallery-panel" role="tabpanel" :aria-labelledby="'view-'+shot.id" tabindex="0">
+        <div class="tourHead">
           <small>{{ shot.entry || tr('桌面客户端', 'Desktop app') }}</small>
           <h2 id="gallery-title">{{ shot.title }}</h2>
+          <p>{{ shot.text }}</p>
+          <p v-if="shot.id==='voice'" class="voice-note">{{ tr('还可开启「只识别本人声音」，端侧声纹有助于减少旁人插话误触发。',
+            'The optional “Primary speaker only” setting uses an on-device voiceprint to help reduce interruptions from nearby voices.') }}</p>
         </div>
-        <div class="tabs" role="group" :aria-label="tr('切换工作台截图', 'Choose a workspace screenshot')">
-          <button v-for="(item,i) in shots" :key="item.id" :title="item.title"
-            :aria-pressed="tab===i" @click="tab=i">{{ item.label }}</button>
+        <div v-if="shot.id==='voice'" class="stage voice">
+          <a v-for="(item, i) in voiceSteps" :key="item.id" :href="item.src" class="screen" target="_blank" rel="noopener" :title="zoomLabel">
+            <span class="step-name"><b>0{{ i + 1 }}</b>{{ item.title }}
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></svg>
+            </span>
+            <img :src="item.src" :alt="item.alt" width="756" height="1306" loading="lazy"/>
+          </a>
         </div>
+        <a v-else :key="shot.id" :href="shotUrl" class="screen stage" :class="shot.id" target="_blank" rel="noopener" :title="zoomLabel">
+          <span v-if="shot.id==='studio'" class="details-strip">
+            <span v-for="(detail,i) in studioDetails" :key="detail.id" :class="detail.id">
+              <span class="step-name"><b>0{{ i + 1 }}</b>{{ detail.label }}</span>
+              <img loading="lazy" :src="`/network/studio-${detail.id}-${mode}.webp`" :alt="detail.alt"
+                :width="detail.width" :height="detail.height"/>
+              <svg v-if="detail.id==='team'" class="connector" viewBox="0 0 72 88" aria-hidden="true">
+                <circle cy="88" r="3" fill="currentColor"/>
+                <path d="M0 88h20q16 0 16-16V16Q36 0 52 0h12m-6-6 6 6-6 6"/>
+              </svg>
+              <svg v-if="detail.id==='task'" class="connector" viewBox="0 0 16 36" aria-hidden="true">
+                <path d="M8 0v34m-6-6 6 6 6-6"/>
+              </svg>
+            </span>
+          </span>
+          <img v-else class="overview" :src="shotUrl" :alt="shot.alt || shot.title" loading="lazy"
+            :width="shot.width || 2880" :height="shot.height || 1800"/>
+          <span class="zoom">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></svg>
+            <span v-if="shot.id==='studio'">{{ tr('查看全图', 'Full view') }}</span>
+          </span>
+        </a>
+        <details id="workspace" @toggle="revealDemo">
+          <summary>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 8l6 4-6 4z"/><circle cx="12" cy="12" r="9"/></svg>
+            {{ tr('试试派单和授权', 'Try the demo') }}
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <HeroInteractiveDemo :lang="en ? 'en' : 'zh'"/>
+        </details>
       </div>
-      <p aria-live="polite">{{ shot.text }}</p>
-      <div v-if="shot.id==='voice'" class="voice">
-        <p class="voice-note">{{ tr('可选『只识别本人声音』，端侧声纹帮助减少旁人插话误触发。',
-          'Optional "Primary speaker only" on-device voiceprint helps reduce accidental triggers from nearby voices.') }}</p>
-        <div class="voice-steps">
-          <figure v-for="(item, i) in voiceSteps" :key="item.id">
-            <figcaption>
-              <h3><span>{{ i + 1 }}</span>{{ item.title }}</h3>
-              <p>{{ item.text }}</p>
-            </figcaption>
-            <a :href="item.src" class="screen" target="_blank" rel="noopener">
-              <img :src="item.src" :alt="item.alt" width="756" height="1306" loading="lazy"/>
-              <span class="zoom">{{ tr('在新窗口放大原图', 'Enlarge in a new tab') }} ↗</span>
-            </a>
-          </figure>
-        </div>
-      </div>
-      <a v-else :href="shotUrl" class="screen" :class="shot.id" target="_blank" rel="noopener">
-        <span v-if="shot.id==='studio'" class="details-strip">
-          <img v-for="detail in studioDetails" :key="detail.id" loading="lazy"
-            :src="`/network/studio-${detail.id}-${mode}.webp`" :alt="detail.alt"
-            :width="detail.width" :height="detail.height"/>
-        </span>
-        <img class="overview" :src="shotUrl" :alt="shot.alt || shot.title" loading="lazy"
-          :width="shot.width || 2880" :height="shot.height || 1800"/>
-        <span class="zoom">{{ tr('在新窗口放大原图', 'Enlarge in a new tab') }} ↗</span>
-      </a>
-      <details id="workspace"><summary>{{ tr('打开交互演示，试试发任务和授权', 'Try sending tasks and granting access') }}</summary>
-        <HeroInteractiveDemo :lang="en ? 'en' : 'zh'"/>
-      </details>
     </section>
     <section class="wrap connect" id="ai-driver" aria-labelledby="connect-title">
       <div class="driver">
@@ -478,11 +512,11 @@ const voiceSteps = computed(() => [
 
 <style scoped>
 .network { font-family: var(--vp-font-family-base); }
-.network :is(a,button,summary):focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+.network :is(a,button,summary,[role=tabpanel]):focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
 .wrap { width: min(1216px,89%); margin: auto; }
 .opening { display:grid; grid-template-columns: 43% 54%; justify-content: space-between; align-items:center; padding: clamp(58px,5vw,78px) 0 clamp(60px,5.3vw,90px); }
 .pitch { min-width: 0; }
-.signature,.more,.choices,.engines,.tourHead,.tabs,.story,.player { display:flex; align-items:center; flex-wrap:wrap; gap:16px; }
+.signature,.more,.choices,.engines,.story,.player { display:flex; align-items:center; flex-wrap:wrap; gap:16px; }
 .signature { font-size:14px; color:var(--muted); width:fit-content; gap:10px; line-height:1.6; }
 .signature i { width:1px; height:12px; background:var(--rail); margin-inline:3px; }
 .signature span { color: var(--ink); width:18px; height:18px; }
@@ -490,7 +524,7 @@ h1 { margin: 26px 0 22px; font-size:clamp(36px,3.6vw,54px); font-weight:620; let
 h1 em { font-style:normal; }
 h1 span { font-family: Georgia, 'Times New Roman', serif; font-style:italic; font-weight: 500; font-size:1.03em; letter-spacing:-.055em; color:var(--blue); }
 .english h1 { font-size:clamp(38px,4vw,56px); letter-spacing:-.052em; line-height:1.08; }
-.pitch p,.split p,.tour>p { font-size:17px; color:var(--muted); line-height:1.78; text-wrap:pretty; }
+.pitch p,.split p,.tourHead p { font-size:17px; color:var(--muted); line-height:1.78; text-wrap:pretty; }
 .pitch p { max-width:25.5em; text-wrap:balance; }
 .choices { margin-top:31px; gap:12px; font-weight:560; font-size:16px; }
 .choices .solid,.choices .outline { display:inline-flex; align-items:center; justify-content:center; min-height:48px; padding:0 21px; gap:10px; border-radius:7px; transition:background-color .16s,border-color .16s; }
@@ -551,7 +585,7 @@ h1 span { font-family: Georgia, 'Times New Roman', serif; font-style:italic; fon
   .opening { grid-template-columns:1fr; gap:26px; padding:38px 0; }
   .wrap { width:min(89%,640px); }
   .pitch p { max-width:32em; }
-  .pitch p,.split p,.tour>p { font-size:16px; }
+  .pitch p,.split p,.tourHead p { font-size:16px; }
   h1 { font-size:clamp(36px,9.8vw,55px); margin:18px 0; }
   .english h1 { font-size:clamp(34px,9.1vw,49px); }
   .choices { margin-top:22px; }
@@ -561,10 +595,10 @@ h1 span { font-family: Georgia, 'Times New Roman', serif; font-style:italic; fon
 /* All section leads share the same type scale. */
 h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26; font-weight:620; margin:12px 0 0; text-wrap:balance; }
 .driver h2 span,.tourHead small,.split small { display:block; font-size:14px; line-height:1.5; font-weight:570; letter-spacing:.01em; color:var(--blue); }
-.connect,.control,details { scroll-margin-top:88px; }
+.connect,.control,details,summary { scroll-margin-top:88px; }
 .connect { padding:clamp(36px,4vw,54px) 0 44px; border-top:1px solid var(--hair); }
 .driver,.parts h3,.prompt-actions,.parts button { display:flex; align-items:center; gap:10px; }
-.driver,.tourHead { justify-content:space-between; flex-wrap:wrap; align-items:end; }
+.driver { justify-content:space-between; flex-wrap:wrap; align-items:end; }
 .driver h2 { margin:0; }
 .driver h2 span { margin-bottom:12px; }
 .connect p { color:var(--muted); margin-top:14px; line-height:1.75; text-wrap:pretty; }
@@ -602,34 +636,60 @@ h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26
 .capabilities a:is(:hover,:focus-visible) h2 { color:var(--blue); }
 .capabilities a:is(:hover,:focus-visible) .go { color:var(--blue); }
 .split { padding:clamp(56px,6vw,92px) 0; }
-.tour { border-top:1px solid var(--hair); padding:36px 0; }
-.tourHead>div:first-child { flex:1 1 460px; }
-.tourHead h2 { margin-top:6px; }
-.tabs,.host-modes { display:flex; gap:clamp(18px,2vw,28px); border-bottom:1px solid var(--hair); }
-.tabs button,.host-modes button { border-bottom:2px solid transparent; min-height:44px; font-size:15px; color:var(--muted); margin-bottom:-1px; }
-.tabs [aria-pressed=true],.host-modes [aria-pressed=true] { border-bottom-color:var(--blue); color:var(--blue); font-weight:590; }
-.tabs button:hover,.host-modes button:hover { color:var(--blue); }
-.tour>p { margin:14px 0 18px; max-width:60em; }
-.screen { display:block; cursor:zoom-in; padding:10px 10px 0; background:var(--soft); border:1px solid var(--hair); border-radius:10px; }
-.screen .zoom { display:flex; align-items:center; justify-content:center; min-height:44px; font-size:14px; color:var(--blue); }
-.screen:hover .zoom { text-decoration:underline; }
-.details-strip { display:none; }
-.voice-note { border-inline-start:3px solid var(--blue); padding:8px 14px; background:var(--soft); line-height:1.65; }
-.voice-steps { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:28px; margin-top:24px; }
-.voice figure { display:flex; flex-direction:column; gap:16px; margin:0; min-width:0; }
-.voice figcaption { flex:1; }
-.voice h3 { display:flex; align-items:baseline; gap:10px; font-size:20px; line-height:1.4; font-weight:620; }
-.voice h3 span { color:var(--blue); }
-.voice figcaption p { margin-top:8px; color:var(--muted); line-height:1.65; }
-.voice .screen { width:100%; }
-.voice .screen img { max-width:378px; margin:auto; }
-@media (max-width:760px) {
-  .voice-steps { grid-template-columns:minmax(0,1fr); }
-  .voice figure { width:min(100%,400px); margin:auto; }
+.tour svg { width:20px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; flex:none; }
+.tabs { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); border-bottom:1px solid var(--hair); }
+.tabs button,summary { display:flex; align-items:center; justify-content:center; gap:9px; font-weight:550; min-height:44px; }
+.tabs button { color:var(--muted); border-bottom:2px solid transparent; margin-bottom:-1px; padding-block:12px 16px; font-size:clamp(14px,1.3vw,16px); line-height:1.35; }
+.tabs button:hover { color:var(--blue); }
+.tabs button[aria-selected=true] { color:var(--blue); border-color:var(--blue); }
+#gallery-panel { display:grid; grid-template-columns:minmax(0,32%) minmax(0,63%); justify-content:space-between; align-items:center; margin:44px 0; }
+.tourHead p { margin-top:16px; text-wrap:balance; }
+.tourHead .voice-note { font-size:14px; line-height:1.65; }
+.screen { display:block; cursor:zoom-in; }
+.stage { container-type:inline-size; position:relative; display:grid; grid-template-rows:minmax(0,1fr); align-items:center; aspect-ratio:1.6; border-radius:16px; background:var(--soft); }
+.stage:is(.studio,.voice) {
+  background:radial-gradient(color-mix(in srgb, var(--rail) 42%, transparent) .8px, transparent 1.25px) center/20px 20px,
+    linear-gradient(120deg,color-mix(in srgb,var(--plate) 5%,var(--paper)),var(--soft));
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--rail) 24%,transparent);
 }
-.screen img { display:block; border:1px solid var(--hair); border-radius:6px; width:100%; height:auto; }
-details { margin-top:18px; }
-summary { color:var(--blue); font-weight:550; cursor:pointer; padding-block:12px; }
+.screen img { display:block; width:100%; height:auto; border-radius:10px; box-shadow:0 0 0 1px #20293615, 0 3px 6px #20293608, 0 14px 30px -8px #20293622; }
+.screen .overview { height:100%; object-fit:cover; border-radius:inherit; border:1px solid var(--hair); }
+.zoom { display:flex; gap:6px; align-items:center; position:absolute; top:14px; right:14px; padding:9px; background:var(--paper); border:1px solid var(--hair); border-radius:8px; color:var(--muted); font-size:14px; line-height:1.2; }
+.screen:is(.chat,.files,.tasks) .zoom { top:auto; bottom:14px; }
+.zoom svg,.voice .step-name svg { width:18px; }
+.screen:is(:hover,:focus-visible) :is(.zoom,.step-name svg) { color:var(--blue); border-color:currentColor; }
+.details-strip { display:grid; grid-template-columns:minmax(0,48%) minmax(0,42%); justify-content:space-between; align-items:center; row-gap:6cqw; padding-inline:5cqw; }
+.step-name { display:flex; align-items:center; gap:9px; margin-bottom:12px; font-size:clamp(14px,2.1cqw,16px); font-weight:600; line-height:1.4; }
+.step-name b { font:500 12px/1 var(--vp-font-family-mono); background:var(--plate); color:white; padding:4px 3px; border-radius:5px; }
+.team { grid-row:span 2; position:relative; }
+.task { position:relative; }
+.tour .connector { position:absolute; overflow:visible; stroke-width:2; color:var(--blue); }
+.team .connector { width:9cqw; left:100%; bottom:calc(50% - 16px); }
+.task .connector { width:2cqw; left:calc(50% - 1cqw); top:calc(100% + .75cqw); }
+.voice { grid-template-columns:repeat(2,minmax(0,27%)); justify-content:center; gap:8%; }
+.voice .step-name svg { margin-left:auto; color:var(--muted); }
+details { grid-column:1/-1; }
+summary { width:fit-content; margin:22px auto 0; padding:0 15px; background:var(--plate); color:white; border-radius:7px; font-size:15px; cursor:pointer; list-style:none; }
+summary::-webkit-details-marker { display:none; }
+summary:hover { background:#143da5; }
+summary svg:last-child { width:16px; }
+details[open] summary svg:last-child { transform:rotate(180deg); }
+/* Keep the demo control beside the copy while its content spans the full row. */
+@supports selector(details::details-content) {
+  @media (min-width:901px) {
+    #gallery-panel { grid-template-rows:1fr auto auto 1fr auto; }
+    .tourHead { grid-row:2; }
+    .stage { grid-area:1 / 2 / 5; }
+    details { display:contents; }
+    summary { grid-area:3 / 1; margin-inline:0; }
+    details::details-content { grid-row:5; grid-column:1/-1; }
+    details[open]::details-content { margin-top:24px; }
+  }
+}
+.host-modes { gap:clamp(18px,2vw,28px); border-bottom:1px solid var(--hair); }
+.host-modes button { border-bottom:2px solid transparent; min-height:44px; font-size:15px; color:var(--muted); margin-bottom:-1px; }
+.host-modes [aria-pressed=true] { border-bottom-color:var(--blue); color:var(--blue); font-weight:590; }
+.host-modes button:hover { color:var(--blue); }
 .split { display:grid; grid-template-columns:.85fr 1.15fr; gap:7%; align-items:center; }
 .split p { margin:20px 0 24px; }
 .split a:not(.solid) { color:var(--blue); font-weight:560; }
@@ -672,14 +732,13 @@ summary { color:var(--blue); font-weight:550; cursor:pointer; padding-block:12px
   .engines .supported { width:100%; text-align:center; }
   .ownership p { min-height:0; }
   .start figure { margin-top:6px; }
-  .tourHead { gap:12px; }
-  .tour>p { margin:12px 0 16px; }
-  .studio .overview { display:none; }
-  .details-strip { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; max-width:460px; margin:auto; }
+  .tabs button { flex-direction:column; font-size:13px; padding-block:8px; gap:6px; }
+  #gallery-panel { grid-template-columns:minmax(0,1fr); margin:24px 0 28px; gap:18px; }
+  .tourHead p { margin-top:10px; }
+  summary { margin-top:0; }
 }
 @media (max-width:620px) {
   .split { padding-block:42px; }
-  .tour { padding-block:28px; }
   .driver { align-items:start; }
   .driver h2 { width:100%; }
   .connect > p { margin-top:8px; }
@@ -693,17 +752,30 @@ summary { color:var(--blue); font-weight:550; cursor:pointer; padding-block:12px
   .capabilities .go { grid-area:1 / 3; align-self:center; }
   .capabilities h2 { grid-column:2; margin:0; font-size:17px; }
   .capabilities p { grid-column:2 / 4; font-size:14px; }
-  .tabs { display:grid; width:100%; grid-template-columns:repeat(12,minmax(0,1fr)); gap:0 4px; }
-  .tabs button { grid-column:span 3; }
+  .tabs { grid-template-columns:repeat(12,minmax(0,1fr)); gap:2px; padding:4px; background:var(--soft); border:0; border-radius:12px; }
+  .tabs button { grid-column:span 3; padding:0; margin:0; border:1px solid transparent; border-radius:8px; font-size:14px; }
   .tabs button:nth-child(-n+3) { grid-column:span 4; }
-  .tabs button,.host-modes button { font-size:14px; }
+  .tabs button[aria-selected=true] { background:var(--paper); border-color:var(--hair); box-shadow:0 2px 4px #191d2710; }
+  .tabs button svg { display:none; }
+  .tourHead h2 { margin-top:6px; }
+  .tourHead p { font-size:15px; line-height:1.65; }
+  .host-modes button { font-size:14px; }
   .host-links { font-size:14px; gap:10px 16px; }
-  .screen img { border-radius:4px; }
-  .screen:not(.studio) .overview { object-fit:cover; aspect-ratio:1/1; }
+  .stage { aspect-ratio:auto; grid-template-rows:auto; border-radius:12px; }
+  .zoom { top:12px; right:12px; font-size:13px; padding:6px; }
+  .studio .zoom { background:none; border:none; top:13px; }
+  .screen.chat .zoom { top:12px; bottom:auto; }
+  .screen .overview { aspect-ratio:1/1; }
   .screen.legion .overview { aspect-ratio:4/5; }
-  .screen.tasks .overview { aspect-ratio:1/2; object-position:65% center; }
+  .screen.tasks .overview { aspect-ratio:2/3; object-position:65% center; }
   .screen.files .overview { aspect-ratio:2/3; object-position:right; }
   .screen.providers .overview { aspect-ratio:3/4; }
+  .details-strip { grid-template-columns:minmax(0,1fr); padding:18px; gap:16px; max-width:370px; margin:auto; }
+  .team .step-name { margin-inline-end:6.5em; }
+  .tour .connector { display:none; }
+  .step-name { margin-bottom:8px; }
+  .voice { grid-template-columns:repeat(2,minmax(0,43%)); gap:4%; padding-block:20px; }
+  .voice .step-name { font-size:13px; gap:5px; }
   .wrap { width:calc(100% - 40px); }
   .opening { padding:16px 0 24px; gap:15px; }
   h1 { margin:12px 0; font-size:min(8.3vw,46px); }
