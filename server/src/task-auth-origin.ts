@@ -18,6 +18,8 @@ export function stampTaskAuthOrigin(
   const {
     sender_is_node_owner: _spoofedOwner,
     voice_call: _spoofedVoiceCall,
+    command_mode: _spoofedCommandMode,
+    high_risk_confirmed: _spoofedHighRiskConfirmed,
     ...rest
   } = meta as Record<string, unknown>;
   return {

@@ -207,6 +207,7 @@ import { neverConsumedExpiryCounters, neverConsumeGate, persistentNeverConsumedE
 import { auditDepartment, createDepartment, deleteDepartment, listDepartments, setAgentDepartment, updateDepartment } from "./departments.js";
 import { decideParentInference, noteInferAccepted, noteInferRejected } from "./parent-infer.js";
 import { formatVoiceCallInboxContent, stripVoiceCallProtocol } from "./voice-control.js";
+import { formatCommandOrchestrateInboxContent, stripCommandOrchestrateProtocol } from "./command-entry.js";
 
 function ts(): string {
   return new Date().toTimeString().slice(0, 8);
@@ -1052,7 +1053,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     async ({ resume_id, alias, status, task: rawTask, task_id: activeTaskId, output, score, progress, server: srv, hostname: hn, agent: ag, project_dir: pd, os_user: osUser, version: ver, tmux_name: tmux, node_id, session_id, config_path, channels, model: mdl, node_name: nn, network_id: netId, host, process_telemetry: proc, external_schedules: externalSchedules, config_snapshot: cfgSnap, rules_file_capable: rulesFileCapable, skills_capable: skillsCapable, files_capable: filesCapable, logs_capable: logsCapable, team_rules: teamRules, health: nodeHealth, sse_retry: sseRetry, secret_keys: secretKeys, env_transport: envTransport, build_commit: buildCommit }) => {
       // #6563 — strip injected live voice-call protocol before storing
       // `sessions.task` preview or matching `tasks.content` to mark running.
-      const task = rawTask == null ? undefined : stripVoiceCallProtocol(rawTask);
+      const task = rawTask == null ? undefined : stripCommandOrchestrateProtocol(stripVoiceCallProtocol(rawTask));
       const effectiveNetId = getNetworkId(netId);
       const sessionNetId = effectiveNetId ?? "default";
       if (!callerTokenIsNetwork || !enforceNetworkId) {
@@ -1781,7 +1782,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const isLate = late === 1 || late === true;
         const meta = parseMetaJson(row.meta_json);
         const content = row.type === "task" && typeof rest.content === "string"
-          ? formatVoiceCallInboxContent(rest.content, meta)
+          ? formatCommandOrchestrateInboxContent(formatVoiceCallInboxContent(rest.content, meta), meta)
           : rest.content;
         // Only the bound worker may opt into confirming its own task on reply.
         const canAck = callerTokenIsNetwork && recipientNodeId && _delivery_node_id === recipientNodeId

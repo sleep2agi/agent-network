@@ -45,6 +45,7 @@ import { permissionManagementAudit, permissionManagementDenial } from "./node-pe
 import { auditDepartment, createDepartment, deleteDepartment, listDepartments, setAgentDepartment, setMemberDepartment, updateDepartment } from "./departments.js";
 import { getOrgGoal, listOrgGoals, orgGoalHistory, putOrgGoal } from "./org-goals.js";
 import { clearNodeFromCommandConfig, getNetworkCommanderConfig, putNetworkCommanderConfig } from "./command-config.js";
+import { handleCommandEntry } from "./command-entry.js";
 import { getMemberGoal, listMemberGoals, putMemberGoal } from "./member-goals.js";
 import { activeBinding, createdDaemon } from "./node-daemon-bindings.js";
 import { countInFlightTasks } from "./node-in-flight-tasks.js";
@@ -9202,6 +9203,47 @@ return Bun.serve({
         ...(canonical.renamed ? { renamed_from: body.alias, renamed_to: targetAlias } : {}),
         ...(queueInfo ?? {}),
       }));
+    }
+
+    // ── REST: unified human command entry (#6919 / parent #6893) ──
+    if (url.pathname === "/api/command" && req.method === "POST") {
+      let raw: unknown;
+      try { raw = await req.json(); }
+      catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400, headers: { "Cache-Control": "private, no-store" } })); }
+      const rawToken = requestToken(req, { allowQueryToken: false });
+      const result = handleCommandEntry({
+        rawBody: raw,
+        rawToken,
+        restAuth,
+        isAdmin,
+        isHumanToken: Boolean(restAuth?.tokenId && isHumanToken(restAuth.tokenId)),
+        callerNetworkRole: (netId) => restAuth ? restCallerNetworkRole(restAuth, netId) : null,
+        canWriteAsHuman: (netId) => canRestWriteNetworkAsHuman(restAuth, netId, isAdmin),
+        resolveTarget: (alias, netId) => {
+          const canonical = resolveCanonicalAlias(netId, alias);
+          return { canonicalAlias: canonical.alias, renamed: canonical.renamed, target: resolveRestDeliveryTarget(canonical.alias, netId) };
+        },
+        checkInboxDenied: (netId, ref) => inboxDenied(netId, ref, restInboxSender(req, restAuth), "POST /api/command"),
+        checkNodeGuards: (alias, netId) => {
+          const lc = assertNodeActive(alias, netId);
+          if (!lc.ok) return lc;
+          const hg = assertNodeHealthy(alias, netId, { force: false, forceAllowed: false });
+          if (!hg.ok) return hg;
+          const gate = neverConsumeGate({ alias, counters: neverConsumedExpiryCounters(), force: false, forceAllowed: false, persistent: persistentNeverConsumedExpiries(db, alias, netId) });
+          return gate.ok ? null : gate;
+        },
+        getQueueInfo: (alias, netId, status, ttlSeconds) => dispatchQueueInfo(alias, netId, status, ttlSeconds),
+        checkDedup: (from, to, text, scope) => {
+          const d = sharedSendDedup.check(from, to, text, undefined, scope);
+          return d.duplicate ? { duplicate: true, payload: buildDuplicateSendPayload({ from, to, ageMs: d.ageMs, windowMs: sharedSendDedup.windowMs }) } : { duplicate: false };
+        },
+        recordDedup: (from, to, text, scope) => sharedSendDedup.record(from, to, text, undefined, scope),
+        onDispatched: (evt) => {
+          if (evt.online) pushInboxEvent(evt.toAlias, { type: "new_task", priority: "high", from: evt.from, ...(evt.renamedFrom ? { renamed_from: evt.renamedFrom } : {}) }, evt.networkId);
+          pushNetworkObserverEvent(evt.networkId, { type: "new_task", task_id: evt.taskId, from: evt.from, to: evt.toAlias, status: evt.online ? "delivered" : "queued", priority: "high", request_attachment_count: 0 });
+        },
+      });
+      return withCors(req, Response.json(result.body, { status: result.status, headers: { "Cache-Control": "private, no-store" } }));
     }
 
     // ── REST: broadcast ──
