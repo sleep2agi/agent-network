@@ -223,7 +223,7 @@ export default withMermaid(defineConfig({
         nav: [
           { text: 'Interactive Tour', link: '/en/tour' },
           { text: 'Download', link: '/en/download' },
-          { text: 'Cloud', link: 'https://platform.anet.sh' },
+          { text: 'Cloud', link: 'https://platform.anet.sh/?lang=en' },
           { text: 'Docs', link: '/en/guide/getting-started', activeMatch: '^/en/(guide|deploy|concepts|troubleshooting)' },
           { text: 'API', link: '/en/api/mcp-tools', activeMatch: '^/en/api/' },
           { text: 'Enterprise', link: '/en/enterprise' },
