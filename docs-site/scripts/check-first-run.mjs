@@ -29,6 +29,40 @@ async function checkHandoff(page, mobile) {
   assert.equal(await buttons.first().getAttribute('aria-pressed'), 'true')
 }
 
+async function checkGallery(page, width, mode) {
+  const panel = page.locator('#gallery-panel')
+  const tabs = page.getByRole('tablist', { name: /工作台|workspace/ }).getByRole('tab')
+  const views = ['studio', 'legion', 'voice', 'chat', 'tasks', 'files', 'providers']
+  assert.equal(await tabs.count(), views.length)
+  for (const [index, view] of views.entries()) {
+    const tab = tabs.nth(index)
+    if (index === 0) await tab.scrollIntoViewIfNeeded() // Verify the initial Studio view before clicking.
+    else await tab.click()
+    assert.equal(await tab.getAttribute('aria-selected'), 'true')
+    assert.equal(await panel.getAttribute('aria-labelledby'), await tab.getAttribute('id'))
+    const images = panel.locator('a.screen img')
+    assert.equal(await images.count(), view === 'studio' ? 3 : view === 'voice' ? 2 : 1)
+    for (const image of await images.all()) {
+      await image.scrollIntoViewIfNeeded()
+      await image.evaluate(img => img.decode())
+      assert(await image.evaluate((img, theme) => img.alt && img.src.endsWith('-' + theme + '.webp')
+        && img.clientWidth > 0 && img.clientHeight > 0, mode), view + ' preview at ' + width)
+    }
+    for (const link of await panel.locator('a.screen').all()) {
+      const full = view === 'voice' ? await link.locator('img').getAttribute('src') : `/network/${view}-${mode}.webp`
+      assert.equal(await link.getAttribute('href'), full)
+      assert.equal(await link.getAttribute('target'), '_blank')
+    }
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), view + ' overflows at ' + width)
+  }
+  await tabs.last().press('ArrowRight')
+  assert(await tabs.first().evaluate(tab => tab.matches(':focus[aria-selected="true"]')))
+  await page.keyboard.press('ArrowLeft')
+  assert(await tabs.last().evaluate(tab => tab.matches(':focus[aria-selected="true"]')))
+  await page.keyboard.press('Home')
+  assert.equal(await tabs.first().getAttribute('aria-selected'), 'true')
+}
+
 export async function checkFirstRun(browser, origin, shots) {
   if (shots) await mkdir(shots, { recursive: true })
   for (const [lang, width, colorScheme] of [['', 390, 'light'], ['/en', 320, 'dark'], ['', 1440, 'dark'], ['/en', 1280, 'light']]) {
@@ -56,6 +90,7 @@ export async function checkFirstRun(browser, origin, shots) {
     try {
       await page.goto(origin + lang + '/')
       await checkHandoff(page, mobile)
+      await checkGallery(page, width, colorScheme)
       await page.locator('.pitch .more a[href="' + path + '"]').click()
       await page.locator('.start-paths[data-active="desktop"]').waitFor()
       await shot('desktop')
