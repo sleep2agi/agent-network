@@ -1,0 +1,112 @@
+# Zero-lock-in Docker Compose stack for cloud.anet.sh + *.h.anet.sh relay.
+# Portable across any Linux Docker host (AWS Singapore, Alibaba Cloud HK, AWS HK, bare metal).
+# Zero dependency on AWS RDS, ALB, EKS, or proprietary cloud services.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-commhub}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-commhub}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-commhub} -d ${POSTGRES_DB:-commhub}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - anet_internal
+
+  commhub-server:
+    build:
+      context: ../..
+      dockerfile: deploy/cloud-hub/Dockerfile.hub
+    restart: unless-stopped
+    volumes:
+      - hub_uploads:/data/uploads
+    environment:
+      NODE_ENV: production
+      COMMHUB_SERVER: "1"
+      PORT: "3000"
+      COMMHUB_CLOUD_MODE: "${COMMHUB_CLOUD_MODE:-1}"
+      COMMHUB_TENANT_QUOTAS_ENABLED: "${COMMHUB_TENANT_QUOTAS_ENABLED:-1}"
+      COMMHUB_PG_EXPERIMENTAL: "${COMMHUB_PG_EXPERIMENTAL:-1}"
+      COMMHUB_TRUSTED_PROXY_IPS: "${COMMHUB_TRUSTED_PROXY_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12}"
+      COMMHUB_CORS_ORIGINS: "${COMMHUB_CORS_ORIGINS:-https://platform.anet.sh}"
+      COMMHUB_TURNSTILE_SECRET: "${COMMHUB_TURNSTILE_SECRET:-}"
+      ANET_PLAN_ENABLED: "${ANET_PLAN_ENABLED:-0}"
+      ANET_PLAN_PUBLIC_BASE_URL: "${ANET_PLAN_PUBLIC_BASE_URL:-https://plan.anet.sh/v1}"
+      TENANT_METRICS_ANON_SALT: "${TENANT_METRICS_ANON_SALT:?set TENANT_METRICS_ANON_SALT in .env}"
+      # Use an alphanumeric/hex POSTGRES_PASSWORD (e.g. `openssl rand -hex 24`) or URL-encode special chars in DATABASE_URL.
+      DATABASE_URL: "postgres://${POSTGRES_USER:-commhub}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-commhub}"
+      COMMHUB_UPLOADS_DIR: "/data/uploads"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bun -e 'const r = await fetch(\"http://127.0.0.1:3000/api/hub/capabilities\"); if (!r.ok) process.exit(1);'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - anet_internal
+
+  relay-server:
+    build:
+      context: ../..
+      dockerfile: deploy/cloud-hub/Dockerfile.relay
+    restart: unless-stopped
+    environment:
+      RELAY_HOST: "0.0.0.0"
+      RELAY_PORT: "8787"
+      RELAY_BASE_DOMAIN: "${RELAY_BASE_DOMAIN:-h.anet.sh}"
+      RELAY_SIGNING_SECRET: "${RELAY_SIGNING_SECRET:?set RELAY_SIGNING_SECRET in .env}"
+    healthcheck:
+      test: ["CMD-SHELL", "bun -e 'const r = await fetch(\"http://127.0.0.1:8787/_relay/health\"); if (!r.ok) process.exit(1);'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - anet_internal
+
+  caddy:
+    # Built locally from Dockerfile.caddy with pinned caddy:2.8.4 + vercel & cloudflare DNS-01 plugins.
+    build:
+      context: .
+      dockerfile: Dockerfile.caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      ACME_EMAIL: "${ACME_EMAIL:?set ACME_EMAIL in .env}"
+      CLOUD_HUB_DOMAIN: "${CLOUD_HUB_DOMAIN:-cloud.anet.sh}"
+      RELAY_CONTROL_DOMAIN: "${RELAY_CONTROL_DOMAIN:-relay.anet.sh}"
+      RELAY_BASE_DOMAIN: "${RELAY_BASE_DOMAIN:-h.anet.sh}"
+      DNS_PROVIDER: "${DNS_PROVIDER:-vercel}"
+      DNS_API_TOKEN: "${DNS_API_TOKEN:-}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      commhub-server:
+        condition: service_healthy
+      relay-server:
+        condition: service_healthy
+    networks:
+      - anet_internal
+
+volumes:
+  pg_data:
+  hub_uploads:
+  caddy_data:
+  caddy_config:
+
+networks:
+  anet_internal:
+    driver: bridge
