@@ -3,9 +3,9 @@
 // COMMHUB_TRUSTED_PROXY_IPS IP extraction, and single-use auth_code exchange.
 import { createHash, randomBytes } from "node:crypto";
 import type { DbAdapter } from "./db-adapter.js";
-import { generateId, generateUserToken, hashPassword, hashToken } from "./db.js";
+import { generateId, hashPassword, hashToken } from "./db.js";
 import { normalizePeerIp, trustedProxyIps } from "./auth_login_guard.js";
-import { isAnetClientLabel, type UserTokenKind } from "./auth.js";
+import { isAnetClientLabel, issueUserToken, type UserTokenKind } from "./auth.js";
 import { isCloudMode, verifyCloudTurnstile } from "./cloud-onboarding.js";
 import {
   bindUserIdentity, createAuthCodeStore, findUserIdentity, getAuthProvidersCapability,
@@ -105,14 +105,9 @@ function loadUserAndDefaultNetwork(db: DbAdapter, userId: string): { user: Exter
   return net ? { user, networkId: net.network_id } : null;
 }
 
-function issueSessionToken(db: DbAdapter, userId: string, tokenName: string, client: { label?: unknown; userAgent?: string | null; kind?: unknown }): string {
-  const token = generateUserToken(), tokenId = generateId("tok");
-  const label = cleanStr(client.label, 64), ua = cleanStr(client.userAgent, 256);
-  db.run(
-    "INSERT INTO api_tokens (token_id, token_hash, user_id, network_id, name, scope, client_label, user_agent, kind, node_identity_epoch) VALUES (?1, ?2, ?3, NULL, ?4, 'user', ?5, ?6, ?7, 1)",
-    [tokenId, hashToken(token), userId, tokenName, label, ua, tokenKindFor(client.kind, label)],
-  );
-  return token;
+function issueSessionToken(userId: string, tokenName: string, client: { label?: unknown; userAgent?: string | null; kind?: unknown }): string {
+  const clientLabel = cleanStr(client.label, 64), userAgent = cleanStr(client.userAgent, 256);
+  return issueUserToken(userId, tokenName, { kind: tokenKindFor(client.kind, clientLabel), clientLabel, userAgent }).token;
 }
 
 function isUniqueConstraintError(err: unknown): boolean {
@@ -147,7 +142,7 @@ function findOrProvisionExternalUser(input: {
       const frz = checkNetworkNotFrozen(db, loaded.networkId, env);
       if (!frz.ok) return { ok: false, status: 403, body: publicQuotaErrorBody(frz) };
     }
-    return { ok: true, user: loaded.user, networkId: loaded.networkId, token: issueSessionToken(db, loaded.user.user_id, tokenName, client), isNewUser: false };
+    return { ok: true, user: loaded.user, networkId: loaded.networkId, token: issueSessionToken(loaded.user.user_id, tokenName, client), isNewUser: false };
   };
 
   const preExisting = findUserIdentity(db, provider, providerSub);
@@ -179,7 +174,7 @@ function findOrProvisionExternalUser(input: {
         ok: true,
         user: { user_id: userId, username, display_name: safeDisplay, email, role },
         networkId,
-        token: issueSessionToken(db, userId, tokenName, client),
+        token: issueSessionToken(userId, tokenName, client),
         isNewUser: true,
       };
     });
