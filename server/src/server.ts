@@ -223,6 +223,7 @@ import { resolveNodeCaller } from "./create-node.js";
 import { stampTaskAuthOrigin, type TaskAuthOrigin } from "./task-auth-origin.js";
 import { diagnoseTask } from "./task-diagnostic.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
+import { buildTaskTree, findVisibleParentTask } from "./task-tree.js";
 import { recallTaskRecord } from "./task-recall.js";
 import { attachTaskQueues, cancelWaiting, reportTaskQueue, retireUnclaimedQueues } from "./task-queue-receipt.js";
 import { bumpTaskToFront, nextFrontRankForTarget } from "./task-queue-front.js";
@@ -11211,6 +11212,23 @@ return Bun.serve({
       return withCors(req, Response.json(outcome));
     }
 
+    // ── REST: task tree aggregation (#6911) ──
+    const taskTreeMatch = url.pathname.match(/^\/api\/tasks?\/([^/]+)\/tree$/);
+    if (taskTreeMatch && req.method === "GET") {
+      let taskId: string;
+      try { taskId = decodeURIComponent(taskTreeMatch[1] ?? ""); } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_task_id" }, { status: 400 }));
+      }
+      if (!taskId || taskId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_task_id" }, { status: 400 }));
+      }
+      const tree = buildTaskTree(db, restScope, taskId);
+      if (!tree) {
+        return withCors(req, Response.json({ ok: false, error: "task_not_found", task_id: taskId }, { status: 404 }));
+      }
+      return withCors(req, conditionalJson(req, tree, { cache: false }));
+    }
+
     // ── REST: single task lookup (V2) ──
     const taskPathMatch = url.pathname.match(/^\/api\/tasks?\/([^/]+)$/);
     if (taskPathMatch && req.method === "GET") {
@@ -12028,6 +12046,18 @@ return Bun.serve({
 
     if (url.pathname === "/api/tasks") {
       const taskId = url.searchParams.get("task_id");
+      const rawParentTaskId = url.searchParams.get("parent_task_id");
+      let visibleParent: { task_id: string; network_id: string | null } | null = null;
+      if (rawParentTaskId !== null) {
+        const trimmedParent = rawParentTaskId.trim();
+        if (!trimmedParent || trimmedParent.length > 200) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_parent_task_id" }, { status: 400 }));
+        }
+        visibleParent = findVisibleParentTask(db, restScope, trimmedParent);
+        if (!visibleParent) {
+          return withCors(req, Response.json({ ok: false, error: "task_not_found", task_id: trimmedParent }, { status: 404 }));
+        }
+      }
       const status = url.searchParams.get("status");
       const toName = url.searchParams.get("to_name");
       const fromName = url.searchParams.get("from_name");
@@ -12053,6 +12083,16 @@ return Bun.serve({
       const params: any[] = [];
       sql = addAgentTimelineScope(sql, params, restScope, { from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id" });
       if (taskId) { sql += ` AND task_id = ?${params.length + 1}`; params.push(taskId); }
+      if (visibleParent) {
+        sql += ` AND parent_task_id = ?${params.length + 1}`;
+        params.push(visibleParent.task_id);
+        if (visibleParent.network_id !== null) {
+          sql += ` AND network_id = ?${params.length + 1}`;
+          params.push(visibleParent.network_id);
+        } else {
+          sql += " AND network_id IS NULL";
+        }
+      }
       if (status) { sql += ` AND status = ?${params.length + 1}`; params.push(status); }
       if (toName) { sql += ` AND to_name = ?${params.length + 1}`; params.push(toName); }
       if (fromName) { sql += ` AND from_name = ?${params.length + 1}`; params.push(fromName); }
