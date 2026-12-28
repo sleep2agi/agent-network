@@ -2,7 +2,10 @@ import type { SessionControlPin } from "./session-control-bridge.js";
 import type { CodexAppServerRuntimeSession } from "./codex-app-server/runtime.js";
 
 type Session = Pick<CodexAppServerRuntimeSession, "isRunning" | "steerActiveTurn"> & {
-  bridge: { ownsLiveTask(task: string, thread: string, turn: string): boolean };
+  bridge: {
+    ownsLiveTask(task: string, thread: string, turn: string): boolean;
+    hasTimedOutActiveTurn?: () => boolean;
+  };
 };
 type Deps = {
   pin: SessionControlPin;
@@ -38,7 +41,7 @@ export async function receiveVoiceControl(requestId: unknown, deps: Deps): Promi
         const out = await deps.interrupt();
         if (out.ok && out.interrupted === true) result = "applied";
         else if (!out.ok) result = "unknown";
-      } else if (operation === "steer" && session.steerActiveTurn && typeof text === "string" && text.trim() && text.length <= 1200) {
+      } else if (operation === "steer" && session.steerActiveTurn && !session.bridge.hasTimedOutActiveTurn?.() && typeof text === "string" && text.trim() && text.length <= 1200) {
         const out = await session.steerActiveTurn(text, (thread, turn) =>
           thread === thread_id && turn === turn_id && matches());
         if (out.ok && out.delivered === "steer" && out.turnId === turn_id) result = "applied";

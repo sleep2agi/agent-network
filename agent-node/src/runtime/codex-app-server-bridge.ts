@@ -119,6 +119,11 @@ export interface PendingTurn {
   startAnnounced?: boolean;
   /** The owning task already returned a timeout. Retain the claim, never steer it. */
   responseTimedOut?: boolean;
+  /** Epoch ms when markResponseTimeout flagged this turn. */
+  timedOutAt?: number;
+  /** Latest real Codex activity observed AFTER markResponseTimeout (recovers live visibility). */
+  resumedActivityAt?: number;
+  lastActivityKind?: CodexAppServerTaskActivity["kind"];
   idleProbe?: Promise<void>;
   /** An unknown successor appeared before our client-id echo. */
   competingTurnObserved?: boolean;
@@ -158,6 +163,16 @@ export interface WaitingApproval {
   method: string;
   params: unknown;
   observedAt: number;
+}
+
+export interface TimedOutActiveTurnSnapshot {
+  taskId: string;
+  turnId: string;
+  threadId: string | null;
+  submittedAt: number;
+  timedOutAt: number;
+  resumedActivityAt: number | null;
+  lastActivityKind: CodexAppServerTaskActivity["kind"] | null;
 }
 
 export interface ActiveTurnReconciliation {
@@ -254,6 +269,7 @@ export class CodexAppServerBridge extends EventEmitter {
   /** Latest real model/tool activity timestamp observed on the current in-flight turn. */
   private lastInFlightActivityAt = 0;
   private lastInFlightActivityTurnId: string | null = null;
+  private timedOutReconcileTimer: ReturnType<typeof setInterval> | null = null;
   /** Dashboard tasks accepted through turn/steer, grouped by human turn. */
   private steeredTurns = new Map<string, SteeredTurn>();
   /**
@@ -1047,25 +1063,45 @@ export class CodexAppServerBridge extends EventEmitter {
   /**
    * Epoch ms of the latest real model-stream or tool-progress activity on the
    * currently active healthy in-flight turn (owned or external), or `null` when
-   * idle, timed out, or no real model/tool activity has been observed yet.
+   * idle, timed out without post-timeout activity, or no real activity yet.
    */
   activeTurnLastActivityAt(): number | null {
     const activeId = this.activeTurnId ?? this.externalActiveTurnId;
     if (!activeId) return null;
     if (this.activeTurnId) {
       const owner = this.pendingTurns.get(this.activeTurnId);
-      if (owner?.responseTimedOut) return null;
+      if (owner?.responseTimedOut) {
+        return owner.resumedActivityAt && this.lastInFlightActivityTurnId === activeId
+          ? owner.resumedActivityAt
+          : null;
+      }
     }
     return this.lastInFlightActivityTurnId === activeId && this.lastInFlightActivityAt > 0
       ? this.lastInFlightActivityAt
       : null;
   }
 
-  private noteInFlightActivity(turnId: string): void {
+  private noteInFlightActivity(turnId: string, kind?: CodexAppServerTaskActivity["kind"]): void {
     if (!turnId) return;
     if (turnId === this.activeTurnId || turnId === this.externalActiveTurnId) {
+      const now = Date.now();
       this.lastInFlightActivityTurnId = turnId;
-      this.lastInFlightActivityAt = Date.now();
+      this.lastInFlightActivityAt = now;
+      if (turnId === this.activeTurnId && kind) {
+        const owner = this.pendingTurns.get(turnId);
+        if (owner?.responseTimedOut) {
+          owner.resumedActivityAt = now;
+          owner.lastActivityKind = kind;
+          if (this.waitingApprovals.size === 0) this.setStatus("working");
+          this.emit("timed_out_turn_resumed", {
+            taskId: owner.taskId,
+            turnId,
+            threadId: this.threadId || null,
+            kind,
+            resumedAt: now,
+          });
+        }
+      }
     }
   }
 
@@ -1144,7 +1180,7 @@ export class CodexAppServerBridge extends EventEmitter {
             typeof output !== "string" || !output.length) return;
         // A missed item/started must not make a command safe to replay.
         if (!this.sideEffectTurnIds.has(p.turnId)) this.noteOwnedSideEffect(p.turnId, itemType);
-        this.noteInFlightActivity(p.turnId);
+        this.noteInFlightActivity(p.turnId, "progress");
         this.emitTaskActivity(p.turnId, "progress");
       });
     }
@@ -1165,6 +1201,7 @@ export class CodexAppServerBridge extends EventEmitter {
       this.turnClaimed = false;
       this.lastInFlightActivityAt = 0;
       this.lastInFlightActivityTurnId = null;
+      this.clearTimedOutReconcileTimer();
       this.setStatus("offline");
     });
   }
@@ -1336,7 +1373,7 @@ export class CodexAppServerBridge extends EventEmitter {
     const p = params as { threadId?: string; turnId?: string; item?: { type?: string } };
     if (!p || p.threadId !== this.threadId || typeof p.turnId !== "string") return;
     this.noteOwnedSideEffect(p.turnId, p.item?.type);
-    if (p.item?.type !== "userMessage") this.noteInFlightActivity(p.turnId);
+    if (p.item?.type !== "userMessage") this.noteInFlightActivity(p.turnId, "item_started");
     this.emitTaskActivity(p.turnId, "item_started");
   }
 
@@ -1347,7 +1384,7 @@ export class CodexAppServerBridge extends EventEmitter {
     if (!p || p.threadId !== this.threadId) return;
     if (typeof p.turnId !== "string") return;
     if (typeof p.delta === "string" && p.delta.length > 0) {
-      this.noteInFlightActivity(p.turnId);
+      this.noteInFlightActivity(p.turnId, "agent_delta");
     }
     const pending = this.pendingTurns.get(p.turnId);
     if (!pending) {
@@ -1376,7 +1413,7 @@ export class CodexAppServerBridge extends EventEmitter {
     if (!p || p.threadId !== this.threadId) return;
     if (typeof p.turnId !== "string") return;
     this.noteOwnedSideEffect(p.turnId, p.item?.type);
-    if (p.item?.type !== "userMessage") this.noteInFlightActivity(p.turnId);
+    if (p.item?.type !== "userMessage") this.noteInFlightActivity(p.turnId, "item_completed");
 
     // Codex can accept turn/start with response id A, then let an automatic
     // goal successor win the same idle boundary and persist our user message
@@ -1428,11 +1465,54 @@ export class CodexAppServerBridge extends EventEmitter {
     return this.activeTurnId;
   }
 
-  /** A voice control must never hit a later task or an external human TUI. */
+  /** #6948 — Snapshot of the currently occupied responseTimedOut turn, or null. */
+  getTimedOutActiveTurn(): TimedOutActiveTurnSnapshot | null {
+    if (!this.activeTurnId) return null;
+    const owner = this.pendingTurns.get(this.activeTurnId);
+    if (!owner?.responseTimedOut) return null;
+    return {
+      taskId: owner.taskId,
+      turnId: this.activeTurnId,
+      threadId: this.threadId || null,
+      submittedAt: owner.submittedAt,
+      timedOutAt: owner.timedOutAt ?? owner.submittedAt,
+      resumedActivityAt: owner.resumedActivityAt ?? null,
+      lastActivityKind: owner.lastActivityKind ?? null,
+    };
+  }
+
+  hasTimedOutActiveTurn(): boolean {
+    return this.getTimedOutActiveTurn() !== null;
+  }
+
+  /**
+   * A voice/stop control must never hit a later task or an external human TUI.
+   * #6948: A `responseTimedOut` turn is still owned and running on Codex, so it
+   * must remain interruptible (while steering remains blocked by #6877 guards).
+   */
   ownsLiveTask(taskId: string, threadId: string, turnId: string): boolean {
     const owner = this.pendingTurns.get(turnId);
     return !!taskId && !!threadId && !!turnId && threadId === this.threadId &&
-      this.activeTurnId === turnId && owner?.taskId === taskId && !owner.responseTimedOut;
+      this.activeTurnId === turnId && owner?.taskId === taskId;
+  }
+
+  private clearTimedOutReconcileTimer(): void {
+    if (this.timedOutReconcileTimer) {
+      clearInterval(this.timedOutReconcileTimer);
+      this.timedOutReconcileTimer = null;
+    }
+  }
+
+  private armTimedOutReconcileTimer(turnId: string): void {
+    this.clearTimedOutReconcileTimer();
+    this.timedOutReconcileTimer = setInterval(() => {
+      if (this.activeTurnId !== turnId || !this.pendingTurns.get(turnId)?.responseTimedOut) {
+        this.clearTimedOutReconcileTimer();
+        return;
+      }
+      void this.reconcileActiveTurn().catch((error) => this.emit("reconciliation_error", error));
+    }, 15_000);
+    this.timedOutReconcileTimer.unref?.();
   }
 
   /** Only the owner can close admissions. A shorter-lived follow-up must
@@ -1441,6 +1521,12 @@ export class CodexAppServerBridge extends EventEmitter {
     const pending = this.pendingTurns.get(turnId);
     if (turnId !== this.activeTurnId || pending?.taskId !== taskId) return;
     pending.responseTimedOut = true;
+    pending.timedOutAt = Date.now();
+    pending.resumedActivityAt = undefined;
+    pending.lastActivityKind = undefined;
+    this.armTimedOutReconcileTimer(turnId);
+    const snap = this.getTimedOutActiveTurn();
+    if (snap) this.emit("timed_out_turn_marked", snap);
     this.rejectBlockedSubmissions(pending);
   }
 
@@ -1449,7 +1535,7 @@ export class CodexAppServerBridge extends EventEmitter {
     for (const input of this.taskQueue.filter(row => !row.submissionAttempted && !row.followUpAnswer)) {
       this.emit("task_error", {
         taskId: input.taskId, queued: true,
-        error: "上个任务超时，尚未确认结束。这条消息未提交给 Codex。请在节点上确认上个任务结束后再发送。",
+        error: "上个任务超时，尚未确认结束。这条消息未提交给 Codex。可点击「停止」打断旧任务，或等待其完成后再发送。",
       });
       // A runtime listener normally cancels its own row on task_error.
       if (this.taskQueue.includes(input)) this.cancelQueuedTask(input.taskId);
@@ -1485,10 +1571,21 @@ export class CodexAppServerBridge extends EventEmitter {
     if (!turnId || (expectedTurnId !== undefined && turnId !== expectedTurnId)) {
       return { ok: false, interrupted: false, reason: "no_active_turn" };
     }
+    const wasTimedOut = this.pendingTurns.get(turnId)?.responseTimedOut === true;
     try {
       await this.client.request("turn/interrupt", { threadId: this.threadId, turnId });
+      // #6948: For timed-out turns, also reconcile history in case turn/completed was already missed or dropped.
+      if (wasTimedOut && this.activeTurnId === turnId) {
+        void this.probeIdleTurn(turnId);
+      }
       return { ok: true, interrupted: true, turnId };
     } catch (error: any) {
+      if (wasTimedOut) {
+        await this.probeIdleTurn(turnId);
+        if (this.activeTurnId !== turnId) {
+          return { ok: true, interrupted: true, turnId, reason: "already_completed_reconciled" };
+        }
+      }
       return { ok: false, interrupted: false, turnId, reason: String(error?.message ?? error) };
     }
   }
@@ -1719,6 +1816,7 @@ export class CodexAppServerBridge extends EventEmitter {
   ): boolean {
     const pending = this.pendingTurns.get(turnId);
     if (!pending) return false;
+    const wasTimedOut = pending.responseTimedOut === true;
     let followUpSettled: Promise<void> | undefined;
     if (!pending.followUpAnswer && this.ownedFollowUps?.onOwner(turnId)) {
       this.followUpSettlement = true;
@@ -1730,11 +1828,21 @@ export class CodexAppServerBridge extends EventEmitter {
     if (this.activeTurnId === turnId) {
       this.activeTurnId = null;
       this.turnClaimed = false;
+      this.clearTimedOutReconcileTimer();
       if (this.lastInFlightActivityTurnId === turnId) {
         this.lastInFlightActivityAt = 0;
         this.lastInFlightActivityTurnId = null;
       }
       this.setStatus(this.waitingApprovals.size > 0 ? "waiting_human" : "idle");
+    }
+    if (wasTimedOut) {
+      this.emit("timed_out_turn_finished", {
+        taskId: pending.taskId,
+        turnId,
+        threadId: this.threadId || null,
+        status: terminal.status ?? "completed",
+        interrupted: terminal.status === "interrupted",
+      });
     }
     const turnErr = terminal.error ??
       (terminal.status === "failed"
