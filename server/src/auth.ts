@@ -64,7 +64,7 @@ function validatePasswordStrength(password: string, label = "password"): string 
   return null;
 }
 
-export function register(username: string, password: string, email?: string, displayName?: string, opts: { issueTokens?: boolean; client?: SessionClientInfo } = {}): AuthResult {
+export function register(username: string, password: string, email?: string, displayName?: string, opts: { issueTokens?: boolean; client?: SessionClientInfo; disableFirstUserAdmin?: boolean } = {}): AuthResult {
   if (!username || username.length < 2) return { ok: false, error: "username must be at least 2 characters" };
   if (username.length > 50) return { ok: false, error: "username too long (max 50)" };
   if (!/^[a-zA-Z0-9_\-\u4e00-\u9fff]+$/.test(username)) return { ok: false, error: "username contains invalid characters" };
@@ -72,12 +72,11 @@ export function register(username: string, password: string, email?: string, dis
   const existing = db.get<any>("SELECT user_id FROM users WHERE username = ?1", username);
   if (existing) return { ok: false, error: "username already taken" };
 
-  // First user → auto admin. Bootstrap admin may use a weak/memorable default
-  // password (e.g. "anethub") for quick start; they should rotate via
-  // `anet passwd` afterwards. Subsequent users must meet full strength.
+  // First user → auto admin (disabled in cloud mode so public sign-ups never gain instance admin).
   const userCount = db.get<{ cnt: number }>("SELECT COUNT(*) as cnt FROM users");
   const isFirstUser = !userCount || userCount.cnt === 0;
-  if (isFirstUser) {
+  const grantFirstUserAdmin = isFirstUser && !opts.disableFirstUserAdmin;
+  if (grantFirstUserAdmin) {
     if (!password || password.length < 4) return { ok: false, error: "password must be at least 4 characters" };
   } else {
     const passwordError = validatePasswordStrength(password);
@@ -86,10 +85,11 @@ export function register(username: string, password: string, email?: string, dis
 
   const userId = generateId("u");
   const pwHash = hashPassword(password);
+  const assignedRole = grantFirstUserAdmin ? "admin" : "user";
 
   db.run(
     "INSERT INTO users (user_id, username, password_hash, email, display_name, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    [userId, username, pwHash, email || null, displayName || username, isFirstUser ? "admin" : "user"]
+    [userId, username, pwHash, email || null, displayName || username, assignedRole]
   );
 
   // Auto-create the user's own network + add as owner member.
@@ -129,7 +129,7 @@ export function register(username: string, password: string, email?: string, dis
   if (opts.issueTokens === false) {
     return {
       ok: true,
-      user: { user_id: userId, username, display_name: displayName || username, email: email || null, role: isFirstUser ? "admin" : "user" },
+      user: { user_id: userId, username, display_name: displayName || username, email: email || null, role: assignedRole },
       network_id: networkId,
     };
   }
@@ -152,7 +152,7 @@ export function register(username: string, password: string, email?: string, dis
 
   return {
     ok: true,
-    user: { user_id: userId, username, display_name: displayName || username, email: email || null, role: isFirstUser ? "admin" : "user" },
+    user: { user_id: userId, username, display_name: displayName || username, email: email || null, role: assignedRole },
     token: userToken,
     token_id: userTokenId,
     network_token: networkToken,
