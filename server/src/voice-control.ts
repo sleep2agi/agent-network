@@ -44,7 +44,9 @@ const ID = /^[\w.:-]{1,200}$/;
 const valid = (v: unknown): v is string => typeof v === "string" && ID.test(v);
 const response = (status: number, result: string) =>
   Response.json({ ok: result === "applied", result }, { status, headers: { "cache-control": "no-store" } });
-type Binding = { taskId: string; net: string; node: string; alias: string; token: string; user: string };
+export type VoiceControlBinding = { taskId: string; net: string; node: string; alias: string; token: string; user: string };
+export type VoiceControlBinder = (binding: VoiceControlBinding) => boolean;
+type Binding = VoiceControlBinding;
 type Call = Binding & { expires: number; used: Set<string>; pending?: string };
 type Pending = {
   call: Call; expires: number; thread: string; turn: string; operation: "steer" | "interrupt";

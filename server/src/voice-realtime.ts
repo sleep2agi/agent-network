@@ -38,6 +38,7 @@ import {
   type UploadIndexEntry,
 } from "./uploads.js";
 import { vaultGet, vaultGetMeta } from "./vault.js";
+import type { VoiceControlBinder } from "./voice-control.js";
 import { readSpeechInput, SpeechError } from "./voice-upstream.js";
 
 export const voiceRealtimePath = "/api/voice/realtime";
@@ -86,6 +87,7 @@ export type RealtimeStreamPost = (
 ) => Promise<RealtimeStreamResponse>;
 export interface VoiceRealtimeOptions {
   streamPost?: RealtimeStreamPost; notify?: typeof pushEvent; notifyObserver?: typeof pushNetworkObserverEvent;
+  bindVoiceControl?: VoiceControlBinder;
   connectTimeoutMs?: number;
   uploadsRoot?: string;
   readFileBytes?: (entry: UploadIndexEntry, signal: AbortSignal) => Promise<Buffer>;
@@ -1334,10 +1336,27 @@ export async function handleVoiceRealtime(req: Request, caller: VoiceRealtimeCal
               );
               if (dispatched.ok) {
                 dispatchedTaskId = dispatched.task_id;
+                const senderIsNodeOwner = Boolean(caller.userId && target.ownerUserId && caller.userId === target.ownerUserId);
+                let canControl = false;
+                if (!dispatched.idempotent_replay && senderIsNodeOwner && caller.tokenId && target.nodeId && target.networkId && opts.bindVoiceControl) {
+                  try {
+                    canControl = opts.bindVoiceControl({
+                      taskId: dispatched.task_id,
+                      net: target.networkId,
+                      node: target.nodeId,
+                      alias: target.alias,
+                      token: caller.tokenId,
+                      user: caller.userId,
+                    }) === true;
+                  } catch {
+                    canControl = false;
+                  }
+                }
                 streamCtrl.enqueue(sseFrame("task_dispatched", {
                   task_id: dispatched.task_id, task: dispatched.task, summary: dispatched.summary,
                   alias: target.alias, node_id: target.nodeId, status: dispatched.status,
                   idempotent_replay: dispatched.idempotent_replay, async: true,
+                  ...(canControl ? { voice_control_v1: true } : {}),
                   ...(dispatched.attachments.length ? { attachments: dispatched.attachments } : {}),
                 }));
               } else {
