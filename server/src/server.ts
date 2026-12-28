@@ -5151,6 +5151,14 @@ const served = Bun.serve({
       }
 
       const hasher = createHash("sha256");
+      let hasherFinalized = false;
+      const finalizeHash = () => {
+        if (!hasherFinalized) {
+          hasherFinalized = true;
+          computedSha256 = hasher.digest("hex");
+        }
+        return computedSha256;
+      };
       let receivedBytes = 0;
       let computedSha256 = "";
       let streamError: "payload_too_large" | "size_mismatch" | "sha256_mismatch" | null = null;
@@ -5171,7 +5179,7 @@ const served = Bun.serve({
             const { done, value } = await reader.read();
             if (done) {
               readerClosed = true;
-              computedSha256 = hasher.digest("hex");
+              finalizeHash();
               if (receivedBytes !== entry.expectedSize) {
                 streamError = "size_mismatch";
                 upstreamAbort.abort();
@@ -5205,7 +5213,8 @@ const served = Bun.serve({
           }
         },
         cancel() {
-          cancelReader();
+          // Do not eagerly cancel req.body here: when upstream responds 200 immediately after
+          // receiving Content-Length bytes, we still check reader below for EOF vs trailing bytes.
         },
       });
 
@@ -5222,28 +5231,53 @@ const served = Bun.serve({
         upstreamErr = e;
       } finally {
         clearTimeout(timeoutTimer);
-        cancelReader();
       }
+
+      // If upstream responded 2xx as soon as Content-Length bytes were written (before pull() saw EOF),
+      // probe req.body to distinguish clean EOF from trailing oversized bytes and finalize sha256.
+      if (!streamError && !readerClosed && !upstreamErr && upstreamRes?.ok) {
+        try {
+          while (!readerClosed) {
+            const { done, value } = await reader.read();
+            if (done) {
+              readerClosed = true;
+              break;
+            }
+            if (value && value.byteLength > 0) {
+              receivedBytes += value.byteLength;
+              if (receivedBytes > entry.expectedSize) {
+                streamError = "payload_too_large";
+                break;
+              }
+              hasher.update(value);
+            }
+          }
+        } catch {
+          readerClosed = true;
+        }
+      }
+      cancelReader();
+      if (!streamError && !upstreamErr && upstreamRes?.ok) finalizeHash();
 
       if (upstreamRes) await upstreamRes.body?.cancel().catch(() => {});
 
       if (streamError === "payload_too_large") {
         uploadRelayTickets.release(fileId, entry.ticket);
-        return relayReject(Response.json(
+        return await relayReject(Response.json(
           { ok: false, error: "payload_too_large", limit_bytes: entry.expectedSize, observed_bytes: receivedBytes },
           { status: 413 },
         ));
       }
-      if (streamError === "size_mismatch" || receivedBytes !== entry.expectedSize) {
+      if (streamError === "size_mismatch") {
         uploadRelayTickets.release(fileId, entry.ticket);
-        return relayReject(Response.json(
+        return await relayReject(Response.json(
           { ok: false, error: "size_mismatch", expected_bytes: entry.expectedSize, observed_bytes: receivedBytes },
           { status: 400 },
         ));
       }
-      if (streamError === "sha256_mismatch" || (entry.expectedSha256 && computedSha256 !== entry.expectedSha256)) {
+      if (streamError === "sha256_mismatch") {
         uploadRelayTickets.release(fileId, entry.ticket);
-        return relayReject(Response.json(
+        return await relayReject(Response.json(
           { ok: false, error: "sha256_mismatch" },
           { status: 400 },
         ));
@@ -5251,15 +5285,29 @@ const served = Bun.serve({
       if (upstreamErr) {
         uploadRelayTickets.release(fileId, entry.ticket);
         if (upstreamErr instanceof StorageSsrfError) {
-          return relayReject(Response.json({ ok: false, error: upstreamErr.code, message: upstreamErr.message }, { status: 400 }));
+          return await relayReject(Response.json({ ok: false, error: upstreamErr.code, message: upstreamErr.message }, { status: 400 }));
         }
-        return relayReject(Response.json({ ok: false, error: "relay_upstream_failed", message: "Upstream storage relay upload failed" }, { status: 502 }));
+        return await relayReject(Response.json({ ok: false, error: "relay_upstream_failed", message: "Upstream storage relay upload failed" }, { status: 502 }));
       }
       if (!upstreamRes || !upstreamRes.ok) {
         uploadRelayTickets.release(fileId, entry.ticket);
-        return relayReject(Response.json(
+        return await relayReject(Response.json(
           { ok: false, error: "relay_upstream_failed", upstream_status: upstreamRes?.status ?? 0 },
           { status: 502 },
+        ));
+      }
+      if (receivedBytes !== entry.expectedSize) {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return await relayReject(Response.json(
+          { ok: false, error: "size_mismatch", expected_bytes: entry.expectedSize, observed_bytes: receivedBytes },
+          { status: 400 },
+        ));
+      }
+      if (entry.expectedSha256 && computedSha256 !== entry.expectedSha256) {
+        uploadRelayTickets.release(fileId, entry.ticket);
+        return await relayReject(Response.json(
+          { ok: false, error: "sha256_mismatch" },
+          { status: 400 },
         ));
       }
 
