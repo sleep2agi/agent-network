@@ -71,6 +71,69 @@ async function checkStudio(panel) {
   // Leave the three original crops visible for the same image/link checks as the other tabs.
 }
 
+async function checkLegion(panel) {
+  const teams = panel.locator('.legion-map button')
+  const summary = panel.locator('#department-summary')
+  const stage = panel.locator('.stage')
+  const height = await stage.evaluate(el => el.clientHeight)
+  const summaryHeight = await summary.evaluate(el => el.clientHeight)
+  assert.equal(await teams.count(), 6)
+  assert.equal(await teams.first().getAttribute('aria-pressed'), 'true')
+  // A collapsed map stacks the department buttons even if the page itself doesn't overflow.
+  assert(await panel.locator('.legion-map').evaluate(map => {
+    const { top, bottom, left, right } = map.getBoundingClientRect()
+    const boxes = [...map.querySelectorAll('button')].map(el => el.getBoundingClientRect())
+    return boxes.every((b, i) => b.height >= 44 && b.width >= 44 && b.left >= left && b.right <= right
+      && b.top >= top && b.bottom <= bottom && boxes.slice(i + 1).every(c =>
+        b.right <= c.left || b.left >= c.right || b.bottom <= c.top || b.top >= c.bottom))
+  }), 'Legion departments overlap or leave the map')
+  for (const [index, team] of (await teams.all()).entries()) {
+    if (index % 2) await team.press('Enter')
+    else await team.click()
+    assert.equal(await team.getAttribute('aria-pressed'), 'true')
+    assert.equal(await panel.locator('.legion-map [aria-pressed=true]').count(), 1)
+    assert.equal(await summary.locator('strong').innerText(), (await team.innerText()).trim())
+    const running = [10, 6, 6, 6, 10, 2][index]
+    assert.equal(await summary.locator('.legion-meter .on').count(), running)
+    assert.equal(parseInt(await summary.locator('.legion-running').innerText(), 10), running)
+    assert.equal(await summary.locator('img').count(), 4)
+    await summary.locator('img').evaluateAll(images => Promise.all(images.map(img => img.decode())))
+    assert(await team.evaluate(button => {
+      const path = button.parentElement.querySelector('.signal')
+      const tip = path.getPointAtLength(path.getTotalLength()).matrixTransform(path.getScreenCTM())
+      const b = button.getBoundingClientRect()
+      return Math.abs(tip.x - b.x - b.width / 2) < 2 && Math.abs(tip.y - b.y - b.height / 2) < 3
+    }), 'Legion link missed the selected department')
+    assert.equal(await summary.evaluate(el => el.clientHeight), summaryHeight, 'team label moved the map')
+    assert.equal(await stage.evaluate(el => el.clientHeight), height, 'team change resized the preview')
+  }
+  const toggle = panel.locator('.studio-bar button[aria-controls=legion-view]')
+  const y = () => toggle.evaluate(button => button.getBoundingClientRect().y + scrollY)
+  const originalY = await y()
+  await toggle.press('Space')
+  assert(Math.abs(await y() - originalY) < 2, 'Legion screenshot toggle moved')
+  assert(await summary.isHidden())
+  assert.equal(await stage.evaluate(el => el.clientHeight), height, 'Legion capture resized the preview')
+  assert.equal(await panel.locator('.original img').evaluate(img => getComputedStyle(img).objectFit), 'contain')
+}
+
+async function checkCases(page, english, mobile) {
+  const cases = page.locator('.tour + #cases article')
+  assert.equal(await cases.count(), 2)
+  assert.match(await cases.first().innerText(), english ? /Jizhiliu[\s\S]*WeChat.*Channels/ : /机智流[\s\S]*公众号.*视频号.*日更/)
+  assert.match(await cases.last().innerText(), english ? /listed company[\s\S]*internal systems/ : /某上市公司[\s\S]*内部系统/)
+  const [a, b] = await cases.evaluateAll(items => items.map(item => item.getBoundingClientRect().toJSON()))
+  assert(mobile ? a.bottom < b.top : a.right < b.left, 'case layout')
+  if (english && !mobile) {
+    const original = page.viewportSize()
+    for (const width of [768, 900]) {
+      await page.setViewportSize({ ...original, width })
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'English homepage at ' + width)
+    }
+    await page.setViewportSize(original)
+  }
+}
+
 async function checkGallery(page, width, mode) {
   const panel = page.locator('#gallery-panel')
   const tabs = page.getByRole('tablist', { name: /工作台|workspace/ }).getByRole('tab')
@@ -83,6 +146,7 @@ async function checkGallery(page, width, mode) {
     assert.equal(await tab.getAttribute('aria-selected'), 'true')
     assert.equal(await panel.getAttribute('aria-labelledby'), await tab.getAttribute('id'))
     if (view === 'studio') await checkStudio(panel)
+    if (view === 'legion') await checkLegion(panel)
     const images = panel.locator('a.screen img')
     assert.equal(await images.count(), view === 'studio' ? 3 : view === 'voice' ? 2 : 1)
     for (const image of await images.all()) {
@@ -96,9 +160,12 @@ async function checkGallery(page, width, mode) {
       assert.equal(await link.getAttribute('href'), full)
       assert.equal(await link.getAttribute('target'), '_blank')
     }
-    if (view === 'studio') {
+    if (view === 'studio' || view === 'legion') {
       await panel.locator('.studio-bar button').press('Enter')
-      assert.equal(await panel.locator('.members button').last().getAttribute('aria-pressed'), 'true')
+      const group = view === 'studio' ? '.members' : '.legion-map'
+      const last = panel.locator(group + ' button').last()
+      assert(await last.isVisible())
+      assert.equal(await last.getAttribute('aria-pressed'), 'true')
     }
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), view + ' overflows at ' + width)
   }
@@ -108,11 +175,17 @@ async function checkGallery(page, width, mode) {
   assert(await tabs.last().evaluate(tab => tab.matches(':focus[aria-selected="true"]')))
   await page.keyboard.press('Home')
   assert.equal(await tabs.first().getAttribute('aria-selected'), 'true')
+  await page.keyboard.press('ArrowRight')
+  assert.equal(await panel.locator('.legion-map button').last().getAttribute('aria-pressed'), 'true')
+  await page.keyboard.press('Home')
 }
 
 export async function checkFirstRun(browser, origin, shots) {
   if (shots) await mkdir(shots, { recursive: true })
-  for (const [lang, width, colorScheme] of [['', 390, 'light'], ['/en', 320, 'dark'], ['', 1440, 'dark'], ['/en', 1280, 'light']]) {
+  for (const [lang, width, colorScheme] of [
+    ['', 390, 'light'], ['/en', 320, 'dark'], ['/en', 510, 'light'],
+    ['', 1440, 'dark'], ['/en', 1280, 'light'],
+  ]) {
     const mobile = width < 600
     const page = await browser.newPage({
       viewport: { width, height: mobile ? 844 : 940 }, colorScheme, isMobile: mobile,
@@ -138,6 +211,7 @@ export async function checkFirstRun(browser, origin, shots) {
       await page.goto(origin + lang + '/')
       await checkHandoff(page, mobile)
       await checkGallery(page, width, colorScheme)
+      await checkCases(page, !!lang, mobile)
       await page.locator('.pitch .more a[href="' + path + '"]').click()
       await page.locator('.start-paths[data-active="desktop"]').waitFor()
       await shot('desktop')
