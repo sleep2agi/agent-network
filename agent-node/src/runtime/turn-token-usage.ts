@@ -148,6 +148,7 @@ export function resolveNodeBillingMode(ctx: BillingModeContext): BillingMode {
       if (ctx.grokExecutionMode === "cli" || ctx.grokExecutionMode === "acp") return "subscription";
       return "unknown";
     case "opencode":
+    case "pi":
       return hasEnv(
         env,
         "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY",

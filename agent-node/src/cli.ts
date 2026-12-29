@@ -689,7 +689,7 @@ for (let i = 0; i < argv.length; i++) {
   --config <path>     配置文件 (.anet/nodes/<name>/config.json)
   --opencode-borrowed-attach <config>  Attach the exact existing borrowed V1 TUI
   --alias <name>      Agent 别名 / CommHub alias (必需)
-  --runtime <type>    claude-agent-sdk (default) | codex-sdk | codex-app-server | grok-build-acp | grok-build-cli | opencode-cli | antigravity-acp
+  --runtime <type>    claude-agent-sdk (default) | codex-sdk | codex-app-server | grok-build-acp | grok-build-cli | opencode-cli | antigravity-acp | pi-cli
                       (claude-code-cli is NOT here: it runs via \`anet node start\`, not by passing --runtime to agent-node — see the Runtime section)
   --model <name>      AI 模型 (codex 默认: ${DEFAULT_CODEX_MODEL}, claude-agent-sdk 默认: 账号默认模型)
   --hub <url>         CommHub URL
@@ -712,6 +712,7 @@ Runtime:
   antigravity-acp   Antigravity CLI (agy) — Google Antigravity via "agy acp"（版本要钉在 1.5.13）
   grok-build-cli    Grok Build CLI — headless 或 grokCopresence 共存 TUI 模式
   opencode-cli      opencode CLI — Anthropic/OpenAI vendor preset via ACP
+  pi-cli            Pi Coding Agent (@mariozechner/pi-coding-agent) via "pi --mode json"
 
 Capabilities: ANET_CAPABILITY_GROK_COPRESENCE_V2 ANET_CAPABILITY_OPENCODE_BORROWED_TUI_V1
 Capabilities: ANET_CAPABILITY_SOURCE_RESUME_V1
@@ -1139,6 +1140,8 @@ const RUNTIME_MAP: Record<string, string> = {
   "codex-app-server": "codex-app-server", "codex-appserver": "codex-app-server", "codex-tui": "codex-app-server",
   // 2026-11-20 — Antigravity CLI（agy）走正常 ACP。`agy` / `antigravity` 是短别名。
   "antigravity-acp": "antigravity", "antigravity": "antigravity", "agy": "antigravity", "antigravity-cli": "antigravity",
+  // Pi Coding Agent (`@mariozechner/pi-coding-agent` / `pi --mode json`)
+  "pi-cli": "pi", "pi": "pi", "pi-coding-agent": "pi",
 };
 // 🔴 `claude-code-cli` is intentionally NOT a key here (#909). Its execution lane lives in the LAUNCHER
 //    (`agent-network/bin/cli.ts` — `anet node start` → launchAgent → spawns the real `claude` CLI, ~:5096)
@@ -1163,7 +1166,7 @@ if (!Object.prototype.hasOwnProperty.call(RUNTIME_MAP, rawRuntime)) {
   console.error(`[${ALIAS}] Unsupported runtime "${rawRuntime}". Supported: ${supported}`);
   process.exit(1);
 }
-const RUNTIME = RUNTIME_MAP[rawRuntime] as "claude" | "codex" | "grok" | "opencode" | "codex-app-server" | "antigravity";
+const RUNTIME = RUNTIME_MAP[rawRuntime] as "claude" | "codex" | "grok" | "opencode" | "codex-app-server" | "antigravity" | "pi";
 const RUNTIME_LABEL = rawRuntime; // 日志用原始名
 // `grok-build-cli` defaults to the compatible `grok -p` headless lane.
 // `grokCopresence:true` explicitly switches it to the single PTY-owner bridge
@@ -2231,6 +2234,9 @@ const agyLoginManager = RUNTIME === "antigravity" ? createAgyLoginManager() : nu
  */
 let currentClaudeAbort: AbortController | null = null;
 const userClaudeAbort = Object.assign(new Error("Claude turn was interrupted"), { name: "AbortError" });
+let currentPiAbort: AbortController | null = null;
+const userPiAbort = Object.assign(new Error("Pi turn was interrupted"), { name: "AbortError" });
+let piEffectiveModel: string | undefined;
 // #5995 — 本机 IPC `stop` 命令置 true，打断当前在飞轮次并阻止该任务内部自动重试（绝不杀 agent-node 自身）。
 let suppressActiveTurnRetries = false;
 // Only actual runtime executions enter this set, not tasks waiting on thinkQueue.
@@ -2292,8 +2298,9 @@ function turnControlCapabilities(): { turn_interrupt_capable: boolean; turn_stee
   // ACP 运行时（antigravity，以及同一 runner 的 grok ACP）走 session/cancel 通知
   // Grok 的 CLI 模式不走 ACP，没有取消通道 ⇒ 不报能力。
   const acpInterrupt = RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp");
+  const piInterrupt = RUNTIME === "pi";
   return {
-    turn_interrupt_capable: opencodeCopresence || claudeInterrupt || codexAppServer || acpInterrupt
+    turn_interrupt_capable: opencodeCopresence || claudeInterrupt || codexAppServer || acpInterrupt || piInterrupt
       || (RUNTIME === "codex" && isLiveMultiSessionStudioActive()),
     turn_steer_capable: opencodeCopresence || codexAppServer,
   };
@@ -2962,6 +2969,7 @@ const register = async () => {
     grokSessionId,
     opencodeSessionId,
     agySessionId,
+    piSessionId,
     codexAppServerThreadId,
     fallbackSessionId: SESSION_ID,
   });
@@ -2989,7 +2997,7 @@ const register = async () => {
     task: projectDirTask("idle") ?? "",
     // #1958 — grok / antigravity: prefer the agent's readback once a turn has run.
     // OpenCode V2: prefer the TUI-selected session model once polled.
-    model: (RUNTIME === "grok" ? grokEffectiveModel : RUNTIME === "opencode" ? opencodeEffectiveModel : RUNTIME === "antigravity" ? agyEffectiveModel : undefined) || MODEL || undefined,
+    model: (RUNTIME === "grok" ? grokEffectiveModel : RUNTIME === "opencode" ? opencodeEffectiveModel : RUNTIME === "antigravity" ? agyEffectiveModel : RUNTIME === "pi" ? piEffectiveModel : undefined) || MODEL || undefined,
     network_id: NETWORK_ID || undefined,
     host: getHostTelemetry(),
     process_telemetry: { ...getProcessTelemetry(), in_flight_count: Math.max(getInFlightCount(), activeCodexTimedOutTurn() ? 1 : 0) },
@@ -3393,6 +3401,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     grokSessionId,
     claudeSessionId,
     agySessionId,
+    piSessionId,
     codexAppServerThreadId,
     fallbackSessionId: SESSION_ID,
   });
@@ -3487,6 +3496,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     ...((RUNTIME === "grok" && (grokEffectiveModel || (GROK_EXECUTION_MODE === "acp" ? MODEL : undefined)))
       || (RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" && opencodeEffectiveModel)
       || (RUNTIME === "antigravity" && (agyEffectiveModel || MODEL))
+      || (RUNTIME === "pi" && (piEffectiveModel || MODEL))
       || (isCodexHubProviderRuntime() && fileConfig.role !== "host_supervisor" && currentCodexEffectiveModel())
       ? {
           model: RUNTIME === "grok"
@@ -3495,7 +3505,9 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
               ? opencodeEffectiveModel
               : RUNTIME === "antigravity"
                 ? (agyEffectiveModel || MODEL)
-                : (currentCodexEffectiveModel() ?? undefined),
+                : RUNTIME === "pi"
+                  ? (piEffectiveModel || MODEL)
+                  : (currentCodexEffectiveModel() ?? undefined),
         }
       : {}),
     // #448 —— 分层健康(codex-app-server);旧 Hub 静默丢弃该键,不会拒整份上报。
@@ -4464,6 +4476,7 @@ let grokSessionId: string | undefined = RUNTIME === "grok" ? (SESSION_ID || unde
 // 上下文」在运行期间成立，只是重启后重新开始。agySession 仍然写回 config，只用于
 // 观测/排查，不再作为 resume 源。
 let agySessionId: string | undefined = undefined;
+let piSessionId: string | undefined = RUNTIME === "pi" ? (SESSION_ID || undefined) : undefined;
 // 每次 agy acp --login 切号成功后递增：防止登录完成时仍在途的旧账号回合通过 onSession 把旧 sessionId 写回。
 let agyLoginGeneration = 0;
 // grokEffectiveModel / grokModelSource hoisted above Grok monitors (#6174/#6175) to avoid startup TDZ.
@@ -7617,6 +7630,130 @@ async function processWithAntigravity(
   }
 }
 
+function resolvePiIdleTimeoutMs(): number {
+  const raw = process.env.PI_IDLE_TIMEOUT_MS || (fileConfig.flags as Record<string, unknown> | undefined)?.piIdleTimeoutMs;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 600_000;
+}
+
+async function processWithPi(
+  task: string,
+  from: string,
+  images?: string[],
+  evidence?: TaskRuntimeEvidenceReporter,
+  taskId?: string | null,
+): Promise<string> {
+  const { checkPiReadiness, PiTurnCancelledError, runPiCliTurn } = await import("./runtime/pi-cli/index");
+  const readiness = checkPiReadiness();
+  if (!readiness.ok) {
+    const err = new Error(readiness.message) as Error & { code?: string; userReplyText?: string };
+    if (readiness.missingBinary) err.code = "ENOENT";
+    if (readiness.userReplyText) err.userReplyText = readiness.userReplyText;
+    throw err;
+  }
+  if (images?.length) {
+    warn(`[pi-cli] image attachments received; sending text-only prompt (image file paths remain readable in prompt context)`);
+  }
+
+  const piFlags = (fileConfig.flags ?? {}) as Record<string, unknown>;
+  const provider = (process.env.PI_PROVIDER || (typeof piFlags.piProvider === "string" ? piFlags.piProvider : "")).trim() || undefined;
+  const thinking = (process.env.PI_THINKING || (typeof piFlags.piThinking === "string" ? piFlags.piThinking : "")).trim() || undefined;
+  const sessionDir = (process.env.PI_SESSION_DIR || (typeof piFlags.piSessionDir === "string" ? piFlags.piSessionDir : "")).trim() || undefined;
+  const timeoutMs = resolvePiIdleTimeoutMs();
+  const promptText = buildGrokCommhubPrompt(task, from, taskId);
+
+  const runOnce = async (sessionId?: string) => {
+    const ac = new AbortController();
+    currentPiAbort = ac;
+    let boundSessionId = sessionId;
+    try {
+      return await runPiCliTurn({
+        prompt: promptText,
+        cwd: process.cwd(),
+        sessionId,
+        sessionDir,
+        provider,
+        model: MODEL || undefined,
+        thinking,
+        appendSystemPrompt: SYSTEM_PROMPT || undefined,
+        signal: ac.signal,
+        timeoutMs,
+        env: taskId ? { CURRENT_TASK_ID: taskId } : undefined,
+        onSession: (newSessionId: string) => {
+          boundSessionId = newSessionId;
+          piSessionId = newSessionId;
+          writebackSession(newSessionId);
+        },
+        onProgress: (ev) => {
+          if (ev.kind === "agent_start" || ev.kind === "turn_start") {
+            localStreamBus.emitPhase("thinking");
+            evidence?.reportStage?.({ stage: "thinking" });
+          } else if (ev.kind === "tool_start" && ev.toolName) {
+            localStreamBus.emitPhase("running_tool", taskId, ev.toolName);
+            evidence?.reportStage?.({ stage: "tool", detail: ev.toolName });
+          } else if (ev.kind === "text_delta" && ev.delta) {
+            localStreamBus.emitPhase("streaming", taskId);
+            if (localStreamBus.hasSubscribers()) {
+              localStreamBus.emit("text_delta", { text: ev.delta });
+            }
+          }
+        },
+        onStderr: (line) => {
+          observeInteractivePrompt(line);
+          if (localStreamBus.hasSubscribers()) {
+            localStreamBus.emit("stdout", { stream: "stderr", text: line });
+          }
+          debug(`[pi-stderr] ${line}`);
+        },
+        onSubmitted: evidence?.submitted,
+        onConsumed: evidence?.consumed,
+        onUsage: (usage) => {
+          if (usage.model && usage.model !== piEffectiveModel) {
+            piEffectiveModel = usage.model;
+          }
+          reportTokenUsage(usage.model || piEffectiveModel || MODEL, usage.inputTokens, usage.outputTokens, {
+            cacheReadTokens: usage.cacheReadTokens,
+            costUsd: usage.costUsd ?? undefined,
+            taskId: taskId ?? null,
+            sessionKey: boundSessionId || piSessionId || null,
+            turns: usage.turns,
+          });
+        },
+      });
+    } catch (err) {
+      if (ac.signal.reason === userPiAbort || err instanceof PiTurnCancelledError) {
+        throw userPiAbort;
+      }
+      throw err;
+    } finally {
+      if (currentPiAbort === ac) currentPiAbort = null;
+    }
+  };
+
+  const firstSessionId = piSessionId || undefined;
+  try {
+    const result = await runOnce(firstSessionId);
+    if (result.model && result.model !== piEffectiveModel) {
+      piEffectiveModel = result.model;
+    }
+    clearInteractivePrompt("turn-completed");
+    return result.replyText || "（无回复）";
+  } catch (e: any) {
+    if (e === userPiAbort || e instanceof PiTurnCancelledError) throw e;
+    if (firstSessionId && !suppressActiveTurnRetries) {
+      warn(`[pi-cli] resumed session ${firstSessionId.slice(0, 8)} failed (${e?.message || e}); retrying once with a fresh session`);
+      piSessionId = undefined;
+      const result = await runOnce(undefined);
+      if (result.model && result.model !== piEffectiveModel) {
+        piEffectiveModel = result.model;
+      }
+      clearInteractivePrompt("turn-completed");
+      return result.replyText || "（无回复）";
+    }
+    throw e;
+  }
+}
+
 async function closeGrokWarmRuntime(reason: string): Promise<void> {
   if (RUNTIME !== "grok" || GROK_EXECUTION_MODE !== "acp") return;
   await import("./runtime/grok-build-acp/warm-session")
@@ -9574,6 +9711,9 @@ function think(
       if (RUNTIME === "antigravity") {
         return await processWithAntigravity(task, from, images, evidence, taskId);
       }
+      if (RUNTIME === "pi") {
+        return await processWithPi(task, from, images, evidence, taskId);
+      }
       if (RUNTIME === "opencode") {
         // #1879 ③ —— 把 taskId 带进去，排队项才有归属。
         task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
@@ -10324,12 +10464,15 @@ async function executeTurnInterrupt(
     suppressActiveTurnRetries = true;
   }
   const claudeAbort = currentClaudeAbort;
+  const piAbort = currentPiAbort;
   const codexSession = RUNTIME === "codex-app-server" ? codexAppServerSessionManager.current() : null;
   const codexBridge = codexSession?.bridge;
   const codexTurnId = codexBridge?.getActiveTurnId();
   const turn = activeStopTurns.size === 1 ? activeStopTurns.values().next().value : undefined;
   const interrupt = async () => RUNTIME === "claude"
     ? (claudeAbort && !claudeAbort.signal.aborted ? (claudeAbort.abort(userClaudeAbort), { ok: true as const, interrupted: true as const }) : { ok: false as const, interrupted: false as const, reason: "no_active_turn" })
+    : RUNTIME === "pi"
+    ? (piAbort && !piAbort.signal.aborted ? (piAbort.abort(userPiAbort), { ok: true as const, interrupted: true as const }) : { ok: false as const, interrupted: false as const, reason: "no_active_turn" })
     : (RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp"))
     ? (() => {
         const acpOut = cancelActiveAcpTurn(selector, mode);
@@ -11908,7 +12051,9 @@ async function processConfigUpdate(): Promise<void> {
     const effectiveConfigRuntime = fileConfig?.runtime ?? (
       RUNTIME === "antigravity"
         ? "antigravity-acp"
-        : RUNTIME === "codex-app-server"
+        : RUNTIME === "pi"
+          ? "pi-cli"
+          : RUNTIME === "codex-app-server"
           ? "codex-app-server"
           : RUNTIME === "grok"
             ? (GROK_EXECUTION_MODE === "acp" ? "grok-build-acp" : "grok-build-cli")
@@ -12979,6 +13124,10 @@ if (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp") {
 } else if (RUNTIME === "grok") {
   const raw = process.env.GROK_CLI_TIMEOUT_MS || fileConfig.flags?.grokCliTimeoutMs || "300000";
   log(`  [grok-cli] execution mode=${GROK_COPRESENCE ? "co-presence TUI" : "headless TUI engine"}; idle timeout=${raw}ms`);
+} else if (RUNTIME === "pi") {
+  const { checkPiReadiness } = await import("./runtime/pi-cli/index");
+  const probe = checkPiReadiness();
+  log(`  [pi-cli] ${probe.message}; idle timeout=${resolvePiIdleTimeoutMs()}ms`);
 }
 
 // Validate token + show user/network info
