@@ -330,13 +330,13 @@ describe("#1298 RUNTIMES —— 八个都放行，且与 CLI 侧一致", () => {
       expect(() => validateRuntime(r)).not.toThrow();
     }
   });
-  test("原有四个仍然放行（放开不该顺手改坏别的）", () => {
-    for (const r of ["claude-agent-sdk", "claude-code-cli", "codex-sdk", "grok-build-acp", "antigravity-acp"]) {
+  test("原有 runtime 与 pi-cli 均放行（放开不该顺手改坏别的）", () => {
+    for (const r of ["claude-agent-sdk", "claude-code-cli", "codex-sdk", "grok-build-acp", "antigravity-acp", "pi-cli"]) {
       expect(() => validateRuntime(r)).not.toThrow();
     }
   });
-  test("🔴 恰好八个 —— 多一个少一个都要有人解释", () => {
-    expect(RUNTIMES.length).toBe(8);
+  test("🔴 恰好九个 —— 多一个少一个都要有人解释", () => {
+    expect(RUNTIMES.length).toBe(9);
     // 正控：不在名单里的仍然被拒，证明上面不是"什么都放行"
     expect(() => validateRuntime("definitely-not-a-runtime")).toThrow();
     expect(() => validateRuntime("")).toThrow();

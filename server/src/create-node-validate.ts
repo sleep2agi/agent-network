@@ -47,6 +47,7 @@ export const RUNTIMES = [
   "grok-build-cli",
   "opencode-cli",
   "antigravity-acp",
+  "pi-cli",
 ] as const;
 export type Runtime = typeof RUNTIMES[number];
 
