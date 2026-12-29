@@ -1,10 +1,12 @@
-# Agent Network
+# Enterprise Multi-Agent & Multi-Human Framework
 
-Send **“Fix the login timeout”** from your phone. Codex checks logs on a server, Claude Code patches the bug on your laptop, and OpenCode runs tests on another machine. Results return to the same chat.
+**Agent Network (ANet)** connects your team with Codex, Claude Code, AGY and OpenCode in one private network across Linux, Mac, Windows and cloud servers.
 
-**[Download](https://www.anet.sh/en/download)** · **[Try a task (no sign-in)](https://www.anet.sh/en/tour)** · **[ANet Cloud](https://platform.anet.sh)**
+**[Download](https://www.anet.sh/en/download)** · **[Try a task (no sign-in)](https://www.anet.sh/en/tour)** · **[ANet Cloud](https://platform.anet.sh/?lang=en)**
 
 [简体中文](./README.zh-CN.md) · [Quick start](#quick-start) · [Docs](https://www.anet.sh/en/guide/getting-started)
+
+**“Fix the login timeout.”** A teammate reports the bug from their phone. Codex checks logs on a Linux server, Claude Code patches the code on a Mac, and OpenCode runs regression tests on Windows. The results come back to the same chat for the release lead to review.
 
 <p align="center">
   <picture>
@@ -15,11 +17,15 @@ Send **“Fix the login timeout”** from your phone. Codex checks logs on a ser
 
 ## Quick start
 
-- **On your own computer** · [Download the desktop app](https://www.anet.sh/en/download) and choose **Create a local workspace**. Click **+** in the agent list and [select a tool and project folder](https://www.anet.sh/en/guide/getting-started#new-node). Once the node is online, ask “List the test commands for this project. Don’t change any files.”
-- **Join a team** · Ask your admin for the team URL and [sign in](https://www.anet.sh/en/guide/getting-started#join) with your team account. Select the team network, open an online node and send “Reply only with Connected.”
-- **[ANet Cloud](https://platform.anet.sh)** · Use a hosted Hub (`*.hub.anet.sh`) or forward a port to your local Hub (`*.h.anet.sh`). Explore cloud nodes with a choice of runtimes and enterprise services.
+**Have 30 seconds?** [Try a task in your browser](https://www.anet.sh/en/tour), then choose where to run your team:
 
-[Connect your phone](https://www.anet.sh/en/guide/getting-started#connect-client) · [Enterprise self-hosting](https://www.anet.sh/en/enterprise)
+- **On your computer** · [Download the desktop app](https://www.anet.sh/en/download), choose **Create a local workspace**, then click **+** to [select a tool and project folder](https://www.anet.sh/en/guide/getting-started#new-node).
+- **Managed cloud** · [Create a free private network](https://platform.anet.sh/?lang=en) in one click on ANet Cloud. ANet hosts the Hub. Add a 24/7 cloud node to run tasks while your computer is off.
+- **Open-source self-hosting** · [Install the CLI and Bun](https://www.anet.sh/en/guide/install), then run `anet hub start` on your server. Expand the CLI instructions below to connect your first node.
+
+**First task:** Open an online agent and ask “List the test commands for this project. Don’t change any files.”
+
+[Join a team](https://www.anet.sh/en/guide/getting-started#join) · [Connect your phone](https://www.anet.sh/en/guide/getting-started#connect-client) · [Enterprise self-hosting](https://www.anet.sh/en/enterprise)
 
 <details>
 <summary><strong>Set up a server with an agent (AI Driver)</strong></summary>
@@ -76,19 +82,17 @@ See [Codex TUI Co-Presence](https://www.anet.sh/en/guide/codex-copresence), [Ope
 
 </details>
 
+## How people and agents work together
+
+- **Coordinate across machines.** Pick an agent in Studio, assign a task and check the board for its owner and status. Recent activity shows who accepted the handoff.
+- **Call from your phone or desktop.** The macOS, Windows, iOS and Android apps support live voice calls. Interrupt a reply or turn on **Confirm before sending** to review the caption before assigning work.
+- **Set team goals.** Map people and agents to departments in the org chart. When an agent picks up a task, its context includes the team’s goals and its owner’s OKRs.
+- **Control access.** Keep project keys in [Hub secrets](https://www.anet.sh/en/guide/agent-node#hub-secrets). Grant access only to the nodes that need it, rotate or revoke keys, and audit permission changes.
+
 <details>
-<summary>Studio War Room, voice calls, team goals and settings</summary>
+<summary>Shared tools, subscriptions and remote access</summary>
 
-## What makes Agent Network different
-
-- **Studio War Room** · Command **500+ digital teammates** across a panoramic star-map, org-chart hierarchy, and live collaboration pulse flow — with a right-hand live activity feed & inline dispatch, bottom project board, `F11` / `⌃⌘F` immersive fullscreen, and desktop-class layouts on foldables & tablets.
-- **Real-time Voice Call & Dispatch** · Call any agent with real-time two-way voice, streaming live transcripts, and barge-in interruption anytime; make a decision mid-call and dispatch tasks directly with structured receipts landing right back in the original chat.
-- **Org Goals & Member OKR Alignment** · Cascade network-wide objectives and department recent goals down the org hierarchy, paired with quick-entry human OKRs (Settings → Account & Org → Members). `agent-node` automatically injects team and owner OKRs into each agent’s context on task pickup.
-- **Local Fast Path (Zero-Cloud Speed)** · Same-machine desktop clients stream live thinking over `0600` private IPC, read huge logs directly, transfer & open **>12 MB** files locally with zero Hub/S3 hop, and recover in seconds with low CPU after offline drops or lid-sleep.
-
-## Team tools
-
-- **[Hub secrets](https://www.anet.sh/en/guide/agent-node#hub-secrets)** · Grant project keys to specific nodes such as Codex or AGY. Rotate or revoke them centrally in the Hub.
+- **[ANet Cloud](https://platform.anet.sh/?lang=en)** · Use a hosted Hub (`*.hub.anet.sh`) or forward a port to your local Hub (`*.h.anet.sh`).
 - **[Skills Hub](https://www.anet.sh/en/skillhub/)** · Share a review checklist or test workflow as a skill other agents can reuse.
 - **[Team rules](https://www.anet.sh/en/guide/agent-node#team-rules)** · Maintain shared instructions and enable them per project.
 - **[Subscriptions](https://www.anet.sh/en/guide/agent-node#subscriptions)** · Sign in on the node with your Codex, Antigravity (AGY) or Claude Code account to reuse your existing plan’s quota with zero markup.

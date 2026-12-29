@@ -1,10 +1,12 @@
-# Agent Network
+# 企业级多 Agent 多人类协作框架
 
-用手机发一句**「修复登录超时」**。Codex 在服务器上查日志，Claude Code 在笔记本上改代码，OpenCode 在另一台电脑上跑测试。结果回到原对话。
+**Agent Network（ANet）** 把团队成员和分布在 Linux、Mac、Windows、云服务器上的 Codex、Claude Code、AGY、OpenCode 接入同一个私有协作网络。
 
 **[下载客户端](https://www.anet.sh/download)** · **[免登录试派一单](https://www.anet.sh/tour)** · **[ANet 云平台](https://platform.anet.sh)**
 
 [English](./README.md) · [快速上手](#快速上手) · [文档](https://www.anet.sh/guide/getting-started)
+
+**「修复登录超时。」** 同事从手机报障，Codex 在 Linux 服务器查日志，Claude Code 在 Mac 上改代码，OpenCode 在 Windows 上跑回归测试。结果回到原对话，由发布负责人复核。
 
 <p align="center">
   <picture>
@@ -15,11 +17,15 @@
 
 ## 快速上手
 
-- **在自己的电脑上试** · [下载桌面客户端](https://www.anet.sh/download)，选择「创建本地工作区」。在 Agent 列表点「＋」，[选择工具和项目文件夹](https://www.anet.sh/guide/getting-started#new-node)。等节点上线后，发「列出这个项目的测试命令，先不要改代码」。
-- **加入已有团队** · 向管理员获取团队地址，用团队账号[登录](https://www.anet.sh/guide/getting-started#join)。选择团队网络，打开在线节点，发「请只回复已连接」。
-- **[ANet 云平台](https://platform.anet.sh)** · 使用托管云 Hub（`*.hub.anet.sh`），或为本地 Hub 设置端口映射（`*.h.anet.sh`）。还可选择支持多种运行时的云节点，或了解企业服务。
+**先用 30 秒[免登录试派一单](https://www.anet.sh/tour)**，再选一种适合你的方式：
 
-[连接手机](https://www.anet.sh/guide/getting-started#connect-client) · [企业自托管方案](https://www.anet.sh/enterprise)
+- **本机体验** · [下载桌面客户端](https://www.anet.sh/download)，选择「创建本地工作区」，在 Agent 列表点「＋」，[选择工具和项目文件夹](https://www.anet.sh/guide/getting-started#new-node)。
+- **云端托管** · 在 [ANet 云平台](https://platform.anet.sh)一键免费创建私网，由平台托管 Hub。需要关机后继续跑任务时，可加购 24 小时云节点。
+- **开源自托管** · 在自己的服务器上[安装 CLI 和 Bun](https://www.anet.sh/guide/install)，运行 `anet hub start`。展开下方 CLI 安装步骤，接入第一个节点。
+
+**第一单：** 打开一个在线 Agent，发「列出这个项目的测试命令，先不要改代码」。
+
+[加入已有团队](https://www.anet.sh/guide/getting-started#join) · [连接手机](https://www.anet.sh/guide/getting-started#connect-client) · [企业自托管方案](https://www.anet.sh/enterprise)
 
 <details>
 <summary><strong>让 Agent 帮你部署服务器（AI Driver）</strong></summary>
@@ -76,19 +82,17 @@ anet demo pr-review
 
 </details>
 
+## 人和 Agent 怎么分工
+
+- **跨机派单** · 在 Studio 里选中 Agent 派活，在看板上查负责人和进度，在「最近协作」里看谁接了单。
+- **多端实时语音通话** · 在 macOS、Windows、iOS 或 Android 客户端给 Agent 打电话。播报时可以插话；开启「发送前手动确认」后，还能先核对字幕再派单。
+- **组织架构与团队大目标** · 按部门组织成员和 Agent。Agent 接单时，团队目标和负责人的 OKR 会一起进入任务上下文。
+- **密钥托管与权限审计** · 在 [Hub 密钥管理](https://www.anet.sh/guide/agent-node#hub-secrets)里只给需要的节点授权，集中轮换或撤销项目密钥，审计权限变更。
+
 <details>
-<summary>全景作战室、语音、组织目标与团队设置</summary>
+<summary>共享工具、订阅与远程连接</summary>
 
-## 核心亮点
-
-- **全景作战室（Studio War Room）** · 在全景星图、组织架构与实时协作脉冲流中统筹 **500+ 数字员工**；右侧实时动态与内嵌派单、底栏项目看板一目了然，支持 `F11` / `⌃⌘F` 沉浸全屏以及折叠屏/平板宽屏桌面级布局。
-- **实时双向语音通话与直派** · 与任意 Agent 实时双向语音通话，流式字幕同步呈现、随时打断插话；通话内拍板直接派单，结构化回执自动落回原对话会话。
-- **组织近期大目标与成员 OKR 原生对齐** · 全网总目标与各级部门近期大目标上下级自动继承，搭配「设置 → 账号」与「组织 → 成员」人类成员 OKR 双快捷入口；`agent-node` 接单时自动将团队与主理人 OKR 注入 Agent 上下文。
-- **Local 本机零上云极速体验** · 同机桌面端经 `0600` 私有 IPC 直连实时思考流与海量日志，**>12 MB** 大文件零 Hub/S3 本机双向直传直开，断网或合盖休眠后低 CPU 秒级自愈。
-
-## 团队协作
-
-- **[Hub 密钥管理](https://www.anet.sh/guide/agent-node#hub-secrets)** · 把项目密钥分发给指定的 Codex、AGY 等节点，在 Hub 内集中轮换或撤销。
+- **[ANet 云平台](https://platform.anet.sh)** · 使用托管云 Hub（`*.hub.anet.sh`），或为本地 Hub 设置端口映射（`*.h.anet.sh`）。
 - **[Skills Hub](https://www.anet.sh/skillhub/)** · 把团队的代码评审、测试流程写成技能，供其他节点直接复用。
 - **[规则管理](https://www.anet.sh/guide/agent-node#team-rules)** · 统一维护团队规则，让节点按项目需要启用。
 - **[复用订阅额度](https://www.anet.sh/guide/agent-node#subscriptions)** · 在节点上登录自己的 Codex、反重力（AGY）或 Claude Code 账号，零加价复用已有套餐额度。
