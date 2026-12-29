@@ -2,6 +2,26 @@ import assert from 'node:assert/strict'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 
+async function checkHeadline(page, english) {
+  const heading = page.locator('.pitch h1')
+  const text = (await heading.innerText()).replace(/\s+/g, ' ').trim()
+  assert.equal(text, await heading.getAttribute('aria-label'))
+  assert((await page.title()).includes(text))
+  for (const selector of ['meta[property="og:title"]', 'meta[name="twitter:title"]']) {
+    assert.equal(await page.locator(selector).getAttribute('content'), 'Agent Network — ' + text)
+  }
+  const accent = heading.locator('span')
+  assert.equal(await accent.textContent(), english ? 'Multi-Agent' : 'Agent')
+  assert(await accent.evaluate(el => {
+    const style = getComputedStyle(el)
+    const blue = document.createElement('span').style
+    blue.color = style.getPropertyValue('--blue').trim()
+    return style.fontStyle === 'italic' && style.color === blue.color
+  }), 'missing blue italic emphasis')
+  const lines = await heading.evaluate(el => Math.round(el.clientHeight / parseFloat(getComputedStyle(el).lineHeight)))
+  assert.equal(lines, 2, text)
+}
+
 // Exercise the actual handoff before following the first-run link. Both the
 // compact and wide drawings need to end at the selected runtime's control.
 async function checkHandoff(page, mobile) {
@@ -136,8 +156,9 @@ async function checkCases(page, english, mobile) {
   assert(mobile ? a.bottom < b.top : a.right < b.left, 'case layout')
   if (english && !mobile) {
     const original = page.viewportSize()
-    for (const width of [768, 900]) {
+    for (const width of [768, 900, 901]) {
       await page.setViewportSize({ ...original, width })
+      await checkHeadline(page, english)
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'English homepage at ' + width)
     }
     await page.setViewportSize(original)
@@ -220,6 +241,7 @@ export async function checkFirstRun(browser, origin, shots) {
     try {
       await page.goto(origin + lang + '/')
       await checkHandoff(page, mobile)
+      await checkHeadline(page, !!lang)
       await checkGallery(page, width, colorScheme)
       await checkCases(page, !!lang, mobile)
       await page.locator('.pitch .more a[href="' + path + '"]').click()

@@ -193,7 +193,7 @@ for (const [language, path] of [
   }
 }
 
-for (const [i, title] of ["让不同电脑上的 Agent 一起完成一个任务", "One task. Agents across your machines."].entries()) {
+for (const [i, title] of ["企业级多 Agent 多人类协作框架", "Enterprise Multi-Agent &amp; Multi-Human Framework"].entries()) {
   const [language, html] = renderedHomepages[i];
   const heading = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/)?.[1].replace(/<[^>]*>/g, "");
   check(heading === title, `${language} rendered homepage lost the visible slogan`);
