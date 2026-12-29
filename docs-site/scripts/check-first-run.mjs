@@ -169,11 +169,43 @@ async function checkGallery(page, width, mode) {
   const panel = page.locator('#gallery-panel')
   const tabs = page.getByRole('tablist', { name: /工作台|workspace/ }).getByRole('tab')
   const views = ['studio', 'legion', 'voice', 'chat', 'tasks', 'files', 'providers']
-  assert.equal(await tabs.count(), views.length)
+  const compact = width <= 620
+  const more = page.locator('.tabs .more-views')
+  const checkBar = async (expanded = false) => {
+    const ids = await tabs.evaluateAll(items => items.map(item => item.id))
+    assert.deepEqual(ids, views.slice(0, compact && !expanded ? 3 : views.length).map(id => 'view-' + id))
+    assert.equal(await more.isVisible(), compact)
+    if (compact) assert.equal(await more.getAttribute('aria-expanded'), String(expanded))
+    const boxes = await page.locator('.tabs button:visible').evaluateAll(items => items.map(button => {
+      const { top, width, height } = button.getBoundingClientRect()
+      return { top, width, height }
+    }))
+    assert(boxes.every(box => box.width >= 44 && box.height >= 44), 'small workspace target at ' + width)
+    if (!expanded) assert(boxes.every(box => box.top === boxes[0].top), 'workspace tabs wrapped at ' + width)
+  }
+  await checkBar()
+  if (compact) {
+    // The extra row can open just below the fold on a phone.
+    await more.evaluate(el => el.scrollIntoView({ block: 'end' }))
+    await more.press('Enter')
+    await checkBar(true)
+    assert(await tabs.nth(3).evaluate(el => el.matches(':focus') && el.getBoundingClientRect().bottom <= innerHeight))
+    await page.keyboard.press('Escape')
+    assert(await more.evaluate(el => el.matches(':focus')))
+    await checkBar()
+  }
   for (const [index, view] of views.entries()) {
-    const tab = tabs.nth(index)
+    if (compact && index >= 3) {
+      await more.click()
+      await checkBar(true)
+    }
+    const tab = page.locator('#view-' + view)
     if (index === 0) await tab.scrollIntoViewIfNeeded() // Verify the initial Studio view before clicking.
     else await tab.click()
+    if (compact && index >= 3) {
+      await checkBar()
+      assert.equal((await more.innerText()).trim(), (await tab.textContent()).trim())
+    }
     assert.equal(await tab.getAttribute('aria-selected'), 'true')
     assert.equal(await panel.getAttribute('aria-labelledby'), await tab.getAttribute('id'))
     if (view === 'studio') await checkStudio(panel)
@@ -199,6 +231,13 @@ async function checkGallery(page, width, mode) {
       assert.equal(await last.getAttribute('aria-pressed'), 'true')
     }
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), view + ' overflows at ' + width)
+  }
+  if (compact) {
+    await more.press('ArrowRight')
+    assert(await tabs.first().evaluate(tab => tab.matches(':focus[aria-selected="true"]')))
+    await page.keyboard.press('ArrowLeft')
+    await checkBar(true)
+    assert(await tabs.last().evaluate(tab => tab.matches(':focus[aria-selected="true"]')))
   }
   await tabs.last().press('ArrowRight')
   assert(await tabs.first().evaluate(tab => tab.matches(':focus[aria-selected="true"]')))
