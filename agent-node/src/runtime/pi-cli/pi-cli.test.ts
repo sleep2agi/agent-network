@@ -224,8 +224,8 @@ describe("pi-cli readiness probe", () => {
   test("runtime-readiness probeRuntimeReadiness & requiredCliStatus recognize pi-cli", async () => {
     const fakeDeps: ReadinessDeps = {
       platform: "linux",
-      home: "/home/tester",
-      childEnv: { PATH: "/usr/local/bin", HOME: "/home/tester", ANTHROPIC_API_KEY: "sk-test" },
+      home: "/home/user",
+      childEnv: { PATH: "/usr/local/bin", HOME: "/home/user", ANTHROPIC_API_KEY: "sk-test" },
       daemonEnv: { PATH: "/usr/local/bin" },
       fileExists: () => false,
       resolveOnPath: (bin) => (bin === "pi" ? "/usr/local/bin/pi" : null),
