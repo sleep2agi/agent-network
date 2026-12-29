@@ -6,7 +6,7 @@
  * 没有 runtime 会自动做,所以每个 agent 都会这么写。这里在 sendReply 前把这类链接找出来、校验、上传、改写成
  * `/api/files/<id>` 并附上 attachments;上传不了的在链接后注明原因,不吞。纯逻辑在此,上传由调用方注入。
  */
-import { realpathSync, statSync } from "node:fs";
+import { closeSync, constants as fsConstants, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, extname, posix, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -18,6 +18,234 @@ import {
 
 export const REPLY_FILE_MAX_BYTES = 12 * 1024 * 1024; // = hub MAX_UPLOAD_BYTES
 export const REPLY_FILE_MAX_COUNT = 6;
+/** 内容级密钥嗅探上限（仅扫描 ≤ 1 MiB 的文本/配置文件，避免大文件内存开销）。 */
+export const REPLY_FILE_CONTENT_SNIFF_MAX_BYTES = 1024 * 1024;
+
+export const PROTECTED_REPLY_FILE_REASON = "凭据或受保护文件禁止作为附件发送";
+export const SECRET_CONTENT_REPLY_FILE_REASON = "文件内容命中受保护凭据或密钥，禁止作为附件发送";
+export const UNREADABLE_CONTENT_REPLY_FILE_REASON = "无法校验文件内容，禁止作为附件发送";
+
+/** 回复附件自动上传专用受保护文件名（小写精确匹配，含剥离常见备份/编辑器后缀后的基名）。 */
+const REPLY_PROTECTED_EXACT_BASENAMES = new Set([
+  "opencode.json",
+  "opencode.jsonc",
+  "config.json",
+  "config.toml",
+  "auth.json",
+  ".env",
+]);
+
+/** 回复附件自动上传专用受保护文件名前缀（小写匹配）。 */
+const REPLY_PROTECTED_BASENAME_PREFIXES = [
+  "opencode.db",
+  "commhub.db",
+  "id_rsa",
+  "id_ed25519",
+];
+
+const REPLY_BACKUP_STRIP_EXTS = [".bak", ".old", ".backup", ".orig", ".save", ".swp", ".swo"] as const;
+
+/** 需要进行 Fail-Closed 内容级密钥嗅探的小体积文本/配置扩展名（含无扩展名文件）。 */
+const CONTENT_SNIFF_TEXT_EXTS = new Set([
+  "",
+  ".json",
+  ".jsonc",
+  ".json5",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".ini",
+  ".cfg",
+  ".conf",
+  ".properties",
+  ".env",
+  ".txt",
+  ".log",
+  ".md",
+  ".markdown",
+  ".csv",
+  ".tsv",
+  ".xml",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".ps1",
+]);
+
+function stripReplyBackupWrappers(baseLower: string): string[] {
+  const out = new Set<string>([baseLower]);
+  const queue = [baseLower];
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    const candidates: string[] = [];
+    if (cur.endsWith("~") && cur.length > 1) candidates.push(cur.slice(0, -1));
+    if (cur.startsWith("#") && cur.endsWith("#") && cur.length > 2) candidates.push(cur.slice(1, -1));
+    if (cur.startsWith(".#") && cur.length > 2) candidates.push(cur.slice(2));
+    if (cur.startsWith(".") && (cur.endsWith(".swp") || cur.endsWith(".swo")) && cur.length > 5) {
+      candidates.push(cur.slice(1, -4));
+    }
+    for (const ext of REPLY_BACKUP_STRIP_EXTS) {
+      if (cur.endsWith(ext) && cur.length > ext.length) {
+        candidates.push(cur.slice(0, -ext.length));
+      }
+    }
+    for (const next of candidates) {
+      if (next && !out.has(next)) {
+        out.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return [...out];
+}
+
+function isReplyProtectedBasename(rawName: string): boolean {
+  const trimmed = rawName.trim().toLowerCase();
+  if (!trimmed) return false;
+  for (const base of stripReplyBackupWrappers(trimmed)) {
+    if (REPLY_PROTECTED_EXACT_BASENAMES.has(base)) return true;
+    if (base === ".env" || base.startsWith(".env.") || base.endsWith(".env")) return true;
+    if (/^(?:credentials|secrets)[^/\\]*\.json$/.test(base)) return true;
+    if (/\.(?:pem|key|p12|pfx)$/.test(base)) return true;
+    if (REPLY_PROTECTED_BASENAME_PREFIXES.some((prefix) => base.startsWith(prefix))) return true;
+  }
+  return false;
+}
+
+/**
+ * 回复附件自动上传受保护路径判定（组合既有 `isPathSecretAgainstRoots` 与更严格的回复自动上传黑名单）。
+ * 覆盖 `opencode.json` / `opencode.jsonc` / `config.json` / `config.toml` / `.env` / `.env.*` / `*.env` /
+ * `credentials*.json` / `secrets*.json` / `*.pem` / `*.key` / `*.p12` / `*.pfx` / `id_rsa*` / `id_ed25519*` /
+ * `opencode.db*` / `commhub.db*` 以及 `.anet/nodes/<node>/config.json`、`.claude/`、`.codex/` 等受保护路径。
+ */
+export function isProtectedReplyAttachmentPath(
+  realPath: string,
+  roots: readonly string[],
+  rawPath?: string,
+): boolean {
+  if (isPathSecretAgainstRoots(realPath, roots)) return true;
+  if (isReplyProtectedBasename(basename(realPath))) return true;
+  if (rawPath && isReplyProtectedBasename(basename(rawPath))) return true;
+  return false;
+}
+
+const KNOWN_SECRET_TOKEN_PATTERNS: readonly RegExp[] = [
+  /\bsk-[A-Za-z0-9_-]{16,}\b/,
+  /\b(?:ntok|utok)_[A-Za-z0-9_-]{16,}\b/,
+  /\b(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/,
+  /\bAIza[0-9A-Za-z_-]{30,}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----/,
+];
+
+const BEARER_TOKEN_RE = /\bBearer\s+([A-Za-z0-9._~+\x2f-]{20,}=*)(?=$|[\s"'`,;)}\]])/g;
+
+const SECRET_KV_RE = /(?:^|[\s{,;\[])["']?(api[_-]?key|authorization|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|bearer[_-]?token|x-api-key)["']?\s*[:=]\s*(?:"([^"\r\n]{1,512})"|'([^'\r\n]{1,512})'|([^\s"'`,;}\]]{1,512}))/gim;
+
+const PLACEHOLDER_WORDS_RE = /^(?:your[_-]?.*|replace[_-]?me|change[_-]?me|placeholder|example(?:[_-].*)?|dummy(?:[_-].*)?|sample(?:[_-].*)?|test(?:[_-].*)?|fake(?:[_-].*)?|redacted|masked|none|null|undefined|true|false)$/i;
+
+function isPlaceholderSecretValue(rawVal: string): boolean {
+  const val = rawVal.trim();
+  if (!val) return true;
+  // OpenCode `{env:VAR}`, `${VAR}`, `{{VAR}}`, `$VAR`, `<placeholder>`
+  if (/\{env:[^}]+\}/i.test(val)) return true;
+  if (/\$\{[^}]+\}/.test(val) || /\{\{[^}]+\}\}/.test(val)) return true;
+  if (/^(?:(?:Bearer|Token|Basic)\s+)?\$[A-Za-z_][A-Za-z0-9_]*$/i.test(val)) return true;
+  if (/^(?:(?:Bearer|Token|Basic)\s+)?<[^>\s][^>]*>$/i.test(val)) return true;
+  // Masked / redacted strings
+  if (/\*{3,}|•{3,}|\.\.\.|\[redacted\]/i.test(val)) return true;
+  // Pure UPPER_SNAKE_CASE env-var name references (letters + underscore only, zero digits)
+  if (/^[A-Z][A-Z_]{2,63}$/.test(val) && val.includes("_")) return true;
+  if (PLACEHOLDER_WORDS_RE.test(val)) return true;
+  return false;
+}
+
+function shannonEntropy(str: string): number {
+  const counts = new Map<string, number>();
+  for (const ch of str) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const p = count / str.length;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+function isLikelyPlaintextSecretValue(rawVal: string): boolean {
+  const trimmed = rawVal.trim();
+  if (isPlaceholderSecretValue(trimmed)) return false;
+  const authMatch = /^(?:Bearer|Token|Basic)\s+(\S+)$/i.exec(trimmed);
+  const candidate = authMatch ? authMatch[1]! : trimmed;
+  if (isPlaceholderSecretValue(candidate)) return false;
+  if (/\s/.test(candidate)) return false;
+  if (candidate.length < 16) return false;
+  // Reject URLs or file paths stored in a field
+  if (/^https?:\/\//i.test(candidate) || candidate.startsWith("/")) return false;
+  const distinct = new Set(candidate).size;
+  if (distinct < 6) return false;
+  const classes =
+    (/[a-z]/.test(candidate) ? 1 : 0) +
+    (/[A-Z]/.test(candidate) ? 1 : 0) +
+    (/[0-9]/.test(candidate) ? 1 : 0) +
+    (/[^A-Za-z0-9]/.test(candidate) ? 1 : 0);
+  if (shannonEntropy(candidate) >= 3.2) return true;
+  return classes >= 2 && distinct >= 8;
+}
+
+/**
+ * 纯函数：嗅探小体积文本/配置文件内容是否包含明文凭据或密钥。
+ * 命中时返回 `true`（仅返回布尔值，绝不回传匹配的明文片段）。
+ */
+export function containsPlaintextSecret(content: string): boolean {
+  if (!content) return false;
+  for (const re of KNOWN_SECRET_TOKEN_PATTERNS) {
+    if (re.test(content)) return true;
+  }
+  BEARER_TOKEN_RE.lastIndex = 0;
+  let bearerMatch: RegExpExecArray | null;
+  while ((bearerMatch = BEARER_TOKEN_RE.exec(content)) !== null) {
+    const token = bearerMatch[1] ?? "";
+    if (!isPlaceholderSecretValue(token) && new Set(token).size >= 6) {
+      return true;
+    }
+  }
+  SECRET_KV_RE.lastIndex = 0;
+  let kvMatch: RegExpExecArray | null;
+  while ((kvMatch = SECRET_KV_RE.exec(content)) !== null) {
+    const val = kvMatch[2] ?? kvMatch[3] ?? kvMatch[4] ?? "";
+    if (isLikelyPlaintextSecretValue(val)) return true;
+  }
+  return false;
+}
+
+function shouldSniffReplyFileContent(name: string, size: number): boolean {
+  if (size <= 0 || size > REPLY_FILE_CONTENT_SNIFF_MAX_BYTES) return false;
+  return CONTENT_SNIFF_TEXT_EXTS.has(extname(name).toLowerCase());
+}
+
+function readBoundedUtf8ForSecretSniff(realPath: string, maxBytes: number): { ok: true; text: string } | { ok: false } {
+  const noFollowFlag = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+  let fd: number;
+  try {
+    fd = openSync(realPath, fsConstants.O_RDONLY | noFollowFlag);
+  } catch {
+    return { ok: false };
+  }
+  try {
+    const buf = Buffer.alloc(Math.min(maxBytes, REPLY_FILE_CONTENT_SNIFF_MAX_BYTES));
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = readSync(fd, buf, offset, buf.length - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return { ok: true, text: buf.subarray(0, offset).toString("utf8") };
+  } catch {
+    return { ok: false };
+  } finally {
+    try { closeSync(fd); } catch {}
+  }
+}
 /**
  * 扫描上限(只限制「找几个链接」,不限制「能传几个」)。
  * 2026-11-23 真机:Windows 节点一条回复里前 6 个链接全是 `/C:/…`(当时必失败),第 7 个起写得出的文件
@@ -113,8 +341,8 @@ export function checkLocalFile(
     return real === rr || real.startsWith(rr.endsWith(sep) ? rr : rr + sep);
   });
   if (!inside) return { ok: false, reason: "不在节点的工作目录或家目录内" };
-  if (isPathSecretAgainstRoots(real, roots)) {
-    return { ok: false, reason: "凭据或受保护文件禁止作为附件发送" };
+  if (isProtectedReplyAttachmentPath(real, roots, path)) {
+    return { ok: false, reason: PROTECTED_REPLY_FILE_REASON };
   }
   let st; try { st = statSync(real); } catch { return { ok: false, reason: "无法读取" }; }
   if (!st.isFile()) return { ok: false, reason: "不是普通文件" };
@@ -128,6 +356,15 @@ export function checkLocalFile(
     return { ok: false, reason: `超过 ${Math.round(maxBytes / 1024 / 1024)} MB 上限` };
   }
   const name = basename(real);
+  if (shouldSniffReplyFileContent(name, st.size)) {
+    const sample = readBoundedUtf8ForSecretSniff(real, st.size);
+    if (!sample.ok) {
+      return { ok: false, reason: UNREADABLE_CONTENT_REPLY_FILE_REASON };
+    }
+    if (containsPlaintextSecret(sample.text)) {
+      return { ok: false, reason: SECRET_CONTENT_REPLY_FILE_REASON };
+    }
+  }
   return {
     ok: true,
     realPath: real,
