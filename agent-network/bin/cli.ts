@@ -3058,7 +3058,6 @@ import { openWindowsSdkEvidenceSession } from "../src/windows-sdk-stop-evidence"
 import { findEnvironAliasMatches } from "../src/environ-alias";
 import { describeGrokBuildDrift, parseGrokBuildFromLog, parseGrokBuildFromVersionOutput } from "../src/grok-build-drift";
 import { clearLocalCredentials, describeRevokeOutcome, normalizeHubUrl, revokeCurrentLoginSession, sameHub } from "../src/cli-auth-session";
-import { runHubExport, runHubImport } from "../src/hub-export-import";
 import { finalExitCode, markFailed, markUsageError } from "../src/cli-exit";
 import { describeHubRemoval, removeNodeFromHub } from "../src/node-delete-hub";
 import { COMMAND_HELP, NODE_DELETE_USAGE, lookupCommandHelp } from "../src/cli-help";
@@ -12144,6 +12143,8 @@ async function serverCommand() {
     markUsageError(); // #515 — unknown `anet hub <sub>` (bare `anet hub` is `start`)
   }
 }
+
+import { runHubExport, runHubImport } from "../src/hub-export-import";
 
 // #240 — Extracted from serverCommand's else branch so the #215 universal
 // --help intercept can route `anet hub --help` here instead of bouncing to
