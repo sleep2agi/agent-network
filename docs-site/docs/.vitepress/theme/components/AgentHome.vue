@@ -33,7 +33,7 @@ const url = (path: string) => tr('', '/en') + path
 const repo = 'https://github.com/sleep2agi/agent-network'
 const title = computed(() => {
   const text: string = frontmatter.value.hero.text
-  const word = tr('Agent', 'Agents')
+  const word = tr('Agent', 'Multi-Agent')
   const start = text.indexOf(word)
   return start < 0 ? [text, '', ''] : [text.slice(0, start), word, text.slice(start + word.length)]
 })
@@ -742,15 +742,15 @@ const voiceSteps = computed(() => [
 .network :is(a,button,summary,[role=tabpanel]):focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
 .wrap { width: min(1216px,89%); margin: auto; }
 .opening { display:grid; grid-template-columns: 43% 54%; justify-content: space-between; align-items:center; padding: clamp(58px,5vw,78px) 0 clamp(60px,5.3vw,90px); }
-.pitch { min-width: 0; }
+.pitch { min-width:0; container-type:inline-size; }
 .signature,.more,.choices,.engines,.story,.player { display:flex; align-items:center; flex-wrap:wrap; gap:16px; }
 .signature { font-size:14px; color:var(--muted); width:fit-content; gap:10px; line-height:1.6; }
 .signature i { width:1px; height:12px; background:var(--rail); margin-inline:3px; }
 .signature span { color: var(--ink); width:18px; height:18px; }
-h1 { margin: 26px 0 22px; font-size:clamp(36px,3.6vw,54px); font-weight:620; letter-spacing:-.04em; line-height:1.18; text-wrap:balance; }
-h1 em { font-style:normal; }
-h1 span { font-family: Georgia, 'Times New Roman', serif; font-style:italic; font-weight: 500; font-size:1.03em; letter-spacing:-.055em; color:var(--blue); }
-.english h1 { font-size:clamp(38px,4vw,56px); letter-spacing:-.052em; line-height:1.08; }
+h1 { margin: 26px 0 22px; font-size:min(12cqw,60px); font-weight:620; letter-spacing:-.04em; line-height:1.18; text-wrap:balance; }
+h1 em { display:block; font-style:normal; }
+h1 span { white-space:nowrap; font-family: Georgia, 'Times New Roman', serif; font-style:italic; font-weight: 500; font-size:1.03em; letter-spacing:-.055em; color:var(--blue); }
+.english h1 { font-size:min(8.2cqw,48px); letter-spacing:-.052em; line-height:1.08; }
 .pitch p,.split p,.tourHead p { font-size:17px; color:var(--muted); line-height:1.78; text-wrap:pretty; }
 .pitch p { max-width:25.5em; text-wrap:balance; }
 .choices { margin-top:31px; gap:12px; font-weight:560; font-size:16px; }
@@ -813,8 +813,7 @@ h1 span { font-family: Georgia, 'Times New Roman', serif; font-style:italic; fon
   .wrap { width:min(89%,640px); }
   .pitch p { max-width:32em; }
   .pitch p,.split p,.tourHead p { font-size:16px; }
-  h1 { font-size:clamp(36px,9.8vw,55px); margin:18px 0; }
-  .english h1 { font-size:clamp(34px,9.1vw,49px); }
+  h1 { margin:18px 0; }
   .choices { margin-top:22px; }
   .more { margin-top:14px; }
 }
@@ -1201,8 +1200,7 @@ details[open] summary svg:last-child { transform:rotate(180deg); }
   .voice .step-name { font-size:13px; gap:5px; }
   .wrap { width:calc(100% - 40px); }
   .opening { padding:16px 0 24px; gap:15px; }
-  h1 { margin:12px 0; font-size:min(8.3vw,46px); }
-  .english h1 { font-size:min(8.5vw,46px); }
+  h1 { margin:12px 0; }
   .pitch p { font-size:15px; line-height:1.55; text-wrap:pretty; }
   .signature { font-size:13px; }
   .signature span { width:16px; height:16px; }
