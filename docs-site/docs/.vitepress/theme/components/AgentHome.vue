@@ -722,7 +722,7 @@ const voiceSteps = computed(() => [
   --plate: #285ccf;
   --soft: #20252c;
 }
-.anet-front .VPNavBarTitle .title { font-size: 19px; font-weight: 660; letter-spacing: -.04em; }
+.anet-front .VPNavBarTitle .title { font-size: clamp(17px, 2.2vw, 19px); font-weight: 660; letter-spacing: -.04em; }
 .anet-front .VPNavBarTitle .logo { margin-right: 9px; }
 @media (min-width:1151px) { .anet-front .VPNavBarSearch .DocSearch-Button { background: var(--soft); border-radius: 6px; } }
 .anet-front .VPFooter { background: var(--paper); }
