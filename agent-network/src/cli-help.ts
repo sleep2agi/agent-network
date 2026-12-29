@@ -457,6 +457,32 @@ Show or set the server config (~/.anet/server/config.json).`,
   "hub admin": `Usage: anet {cmd} admin reset-user --username <user>
 
 Reset a user's password directly in the local Hub database (run on the Hub host).`,
+  "hub export": `Usage: anet {cmd} export [options]
+
+Export logical Hub or network state as an anet-hub-bundle.v1 archive (gzip by default).
+No plaintext secrets, node tokens, or user credentials are exported.
+
+Options:
+  --hub <url>          Hub URL (default: saved login or ANET_HUB_URL / COMMHUB_URL)
+  --token <tok>        User/admin token (default: saved login or ANET_HUB_TOKEN)
+  -o, --output <file>  Output path (default: ./anet-hub-<YYYYMMDD>.anet-hub.json[.gz])
+  --network <id>       Network ID to export (when --scope network)
+  --scope <scope>      Export scope: network (default) or hub (requires Hub admin)
+  --no-tasks           Exclude task history from the bundle
+  --max-tasks <n>      Maximum number of tasks to export (default: 10000, max: 50000)
+  --json               Write plain uncompressed JSON instead of gzip`,
+  "hub import": `Usage: anet {cmd} import <file> [options]
+
+Import an anet-hub-bundle.v1 archive (.json or .json.gz, max 50 MiB) into a target network.
+
+Options:
+  --hub <url>              Hub URL (default: saved login or ANET_HUB_URL / COMMHUB_URL)
+  --token <tok>            User/admin token (default: saved login or ANET_HUB_TOKEN)
+  --network <id>           Target network ID
+  --source-network <id>    Source network ID (required when importing a multi-network hub bundle)
+  --mode <merge|replace>   Import mode: merge (default) or replace
+  --dry-run                Preview plan, conflicts, warnings, and secrets to refill without writing
+  --yes                    Confirm destructive overwrite when using --mode replace`,
 
   // ── project ──
   "project up": `Usage: anet project up [--stagger <s>] [--only a,b] [--exclude x,y]

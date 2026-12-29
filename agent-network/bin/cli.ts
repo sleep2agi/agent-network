@@ -3058,6 +3058,7 @@ import { openWindowsSdkEvidenceSession } from "../src/windows-sdk-stop-evidence"
 import { findEnvironAliasMatches } from "../src/environ-alias";
 import { describeGrokBuildDrift, parseGrokBuildFromLog, parseGrokBuildFromVersionOutput } from "../src/grok-build-drift";
 import { clearLocalCredentials, describeRevokeOutcome, normalizeHubUrl, revokeCurrentLoginSession, sameHub } from "../src/cli-auth-session";
+import { runHubExport, runHubImport } from "../src/hub-export-import";
 import { finalExitCode, markFailed, markUsageError } from "../src/cli-exit";
 import { describeHubRemoval, removeNodeFromHub } from "../src/node-delete-hub";
 import { COMMAND_HELP, NODE_DELETE_USAGE, lookupCommandHelp } from "../src/cli-help";
@@ -12128,6 +12129,16 @@ async function serverCommand() {
       console.log(`[anet]    Start: anet hub start`);
     }
 
+  } else if (sub === "export") {
+    const outcome = await runHubExport(args.slice(2), { globalConfig: loadGlobal() });
+    if (outcome.exitCode === 2) markUsageError();
+    else if (outcome.exitCode !== 0) markFailed();
+
+  } else if (sub === "import") {
+    const outcome = await runHubImport(args.slice(2), { globalConfig: loadGlobal() });
+    if (outcome.exitCode === 2) markUsageError();
+    else if (outcome.exitCode !== 0) markFailed();
+
   } else {
     printHubHelp();
     markUsageError(); // #515 — unknown `anet hub <sub>` (bare `anet hub` is `start`)
@@ -12148,6 +12159,8 @@ Usage: anet hub <command>
   status [--port <p>] Show hub PID + port + /health version
   dashboard          Start Dashboard UI
   config [options]   Show/set server config
+  export [options]   Export logical Hub/network state to a bundle (.anet-hub.json.gz)
+  import <file>      Import a Hub bundle into a target network (--dry-run / --mode)
 
 Options:
   --port <port>      Port (default: 9200)
@@ -12171,6 +12184,8 @@ Example:
   anet hub start --port 8080     # Custom port
   anet hub start --version <v>   # Run an exact commhub-server version
   anet hub config                # Show config
+  anet hub export -o backup.anet-hub.json.gz
+  anet hub import backup.anet-hub.json.gz --dry-run
 `);
 }
 
