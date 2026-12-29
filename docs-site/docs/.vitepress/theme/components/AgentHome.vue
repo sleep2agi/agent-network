@@ -911,7 +911,7 @@ h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26
   #department-summary { gap:7px; font-size:13px; }
   .legion-people { gap:2px; }
 }
-@container (max-width:460px) {
+@container (max-width:510px) {
   .legion-map .core { width:35%; }
   #department-summary { display:grid; grid-template-columns:1fr auto; padding:12px 14px; gap:4px; }
   .legion-people { justify-self:end; }

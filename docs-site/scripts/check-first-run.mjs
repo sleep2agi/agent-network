@@ -76,6 +76,7 @@ async function checkLegion(panel) {
   const summary = panel.locator('#department-summary')
   const stage = panel.locator('.stage')
   const height = await stage.evaluate(el => el.clientHeight)
+  const summaryHeight = await summary.evaluate(el => el.clientHeight)
   assert.equal(await teams.count(), 6)
   assert.equal(await teams.first().getAttribute('aria-pressed'), 'true')
   // A collapsed map stacks the department buttons even if the page itself doesn't overflow.
@@ -103,6 +104,7 @@ async function checkLegion(panel) {
       const b = button.getBoundingClientRect()
       return Math.abs(tip.x - b.x - b.width / 2) < 2 && Math.abs(tip.y - b.y - b.height / 2) < 3
     }), 'Legion link missed the selected department')
+    assert.equal(await summary.evaluate(el => el.clientHeight), summaryHeight, 'team label moved the map')
     assert.equal(await stage.evaluate(el => el.clientHeight), height, 'team change resized the preview')
   }
   const toggle = panel.locator('.studio-bar button[aria-controls=legion-view]')
@@ -180,7 +182,10 @@ async function checkGallery(page, width, mode) {
 
 export async function checkFirstRun(browser, origin, shots) {
   if (shots) await mkdir(shots, { recursive: true })
-  for (const [lang, width, colorScheme] of [['', 390, 'light'], ['/en', 320, 'dark'], ['', 1440, 'dark'], ['/en', 1280, 'light']]) {
+  for (const [lang, width, colorScheme] of [
+    ['', 390, 'light'], ['/en', 320, 'dark'], ['/en', 510, 'light'],
+    ['', 1440, 'dark'], ['/en', 1280, 'light'],
+  ]) {
     const mobile = width < 600
     const page = await browser.newPage({
       viewport: { width, height: mobile ? 844 : 940 }, colorScheme, isMobile: mobile,
