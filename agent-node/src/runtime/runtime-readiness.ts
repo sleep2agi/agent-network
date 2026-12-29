@@ -209,6 +209,23 @@ const SPECS: Record<string, RuntimeSpec> = {
     loginHint: "",
     endpoint: "https://opencode.ai",
   },
+  "pi-cli": {
+    cli: "pi",
+    installHint: `安装 Pi CLI:npm i -g @mariozechner/pi-coding-agent,${ON_CHILD_PATH}`,
+    authFiles: [".pi/agent/auth.json"],
+    authEnvKeys: [
+      "ANTHROPIC_API_KEY",
+      "OPENAI_API_KEY",
+      "GEMINI_API_KEY",
+      "OPENROUTER_API_KEY",
+      "XAI_API_KEY",
+      "DEEPSEEK_API_KEY",
+      "GROQ_API_KEY",
+    ],
+    authOptional: true,
+    loginHint: "配置对应 Provider 的 API Key 环境变量或在交互模式下运行 `pi` 完成登录",
+    endpoint: "https://api.anthropic.com",
+  },
 };
 
 export const PROBED_RUNTIMES: readonly string[] = Object.keys(SPECS);

@@ -97,7 +97,13 @@ const ANTIGRAVITY_RUNTIME_NAMES = new Set([
   "agy",
 ]);
 
-export type RuntimeBucket = "claude" | "codex" | "grok" | "opencode" | "antigravity" | "unknown";
+const PI_RUNTIME_NAMES = new Set([
+  "pi",
+  "pi-cli",
+  "pi-coding-agent",
+]);
+
+export type RuntimeBucket = "claude" | "codex" | "grok" | "opencode" | "antigravity" | "pi" | "unknown";
 
 /** Map any user-facing runtime name to its canonical bucket (mirrors cli.ts RUNTIME_MAP). */
 export function runtimeBucket(rt: string | undefined | null): RuntimeBucket {
@@ -107,6 +113,7 @@ export function runtimeBucket(rt: string | undefined | null): RuntimeBucket {
   if (GROK_RUNTIME_NAMES.has(rt)) return "grok";
   if (OPENCODE_RUNTIME_NAMES.has(rt)) return "opencode";
   if (ANTIGRAVITY_RUNTIME_NAMES.has(rt)) return "antigravity";
+  if (PI_RUNTIME_NAMES.has(rt)) return "pi";
   return "unknown";
 }
 
