@@ -137,8 +137,8 @@ const handoff = computed(() => [
     result: tr('已把修复分支和测试报告发回原对话。', 'Posted the branch and test report in the original chat.') },
 ] as const)
 const lastStep = computed(() => step.value === handoff.value.length - 1)
-// Local examples only. The screenshot view opens the original Studio capture.
-const showCaptures = ref(false)
+// Local examples only. Studio and Legion keep their own view when switching tabs.
+const captures = ref<Record<string, boolean>>({})
 const memberIndex = ref(0)
 const studioTeam = computed(() => [
   { avatar: '12', name: tr('小雨', 'Mia'), role: tr('设计', 'Design'),
@@ -153,20 +153,40 @@ const studioTeam = computed(() => [
 ])
 const assignee = computed(() => studioTeam.value[memberIndex.value])
 
+// Illustrative portraits. Counts follow the public 6×4 demo in dashboard@8f5fe464,
+// app/legion/3d/demo-data.ts. Positions and traces share a 100×100 coordinate space.
+const departments = computed(() => [
+  { name: tr('研发', 'R&D'), x: 82, y: 32, running: 10, members: ['08', '12', '13', '02'],
+    icon: 'm7 7-5 5 5 5m10-10 5 5-5 5m-3-13-4 16' },
+  { name: tr('设计', 'Design'), x: 82, y: 68, running: 6, members: ['01', '03', '14', '06'],
+    icon: 'm14 5 5 5-3 8-12 2 2-12 8-3Zm0 0 3-3 5 5-3 3M4 20l6-6m3-1.5a2 2 0 1 1-4 0 2 2 0 1 1 4 0' },
+  { name: tr('运营', 'Ops'), x: 50, y: 86, running: 6, members: ['04', '17', '10', '11'],
+    icon: 'M4 19h16M6 15v-4m6 4V5m6 10V8' },
+  { name: tr('市场', 'Marketing'), x: 18, y: 68, running: 6, members: ['18', '15', '05', '19'],
+    icon: 'M8 8H5a3 3 0 0 0 0 6h3l11 5V3L8 8Zm0 0v6m-3 0 2 6h3l-2-6m13-5v4' },
+  { name: tr('客服', 'Support'), x: 18, y: 32, running: 10, members: ['16', '20', '07', '09'],
+    icon: 'M3 15v-4a9 9 0 0 1 18 0v6a4 4 0 0 1-4 4h-5M3 11h4v6H5a2 2 0 0 1-2-2m18-4h-4v6h4' },
+  { name: tr('财务', 'Finance'), x: 50, y: 14, running: 2, members: ['06', '10', '03', '20'],
+    icon: 'M20 8H5a2 2 0 0 1 0-4h12v4M3 6v12a2 2 0 0 0 2 2h15V8m0 4h-5v4h5' },
+])
+const departmentIndex = ref(0)
+const department = computed(() => departments.value[departmentIndex.value])
+
 // Static captures with sample data: app@4b5f4bc1 (studio-overview-6348,
 // Collaboration view) and dashboard@8f5fe464 (/legion/3d?demo=1).
 const shots = computed(() => [
   { id: 'studio', label: 'Studio 2D', icon: 'M3 4h7v6H3zM14 14h7v6h-7zM6.5 10v5a2 2 0 0 0 2 2H14M14 7h6m-3-3v6',
     entry: tr('桌面端 · 协同作战台', 'Desktop · Studio'),
     title: tr('选人、派活、看回执', 'From task to reply'),
-    text: showCaptures.value
+    text: captures.value.studio
       ? tr('选中同事发起「对话派活」，在「最近协作」里看回执。', 'Use “Chat & assign”. See who accepted in Recent activity.')
       : tr('点选头像，查看每位同事接到的任务和交回的结果。', 'Select an avatar to see each teammate’s task and reply.') },
   { id: 'legion', label: tr('3D 军团', '3D Legion'), icon: 'M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5m-9 5v10',
     entry: tr('网页 Dashboard · 军团 · 3D', 'Web Dashboard · Legion · 3D'),
     title: tr('按部门查看 Agent', 'Explore teams in 3D'),
-    text: tr('从中心沿着连线找到各个部门，查看每个部门的成员和 Agent。',
-      'Follow the lines from the center to each department to see its members and agents.'),
+    text: tr('6 个部门，24 位成员，60 个 Agent。', '6 departments, 24 people, 60 agents.') + '\n' + (captures.value.legion
+      ? tr('打开原图，查看完整的军团实拍。', 'Open the full dashboard screenshot.')
+      : tr('点选部门，查看成员和运行状态。', 'Pick a team to see its activity.')),
     alt: tr('Dashboard 军团示例：财务、客服和研发等部门围绕中心排列，外圈显示成员和 Agent。',
       'Dashboard Legion example: Finance, Support and Engineering branch out to members and agents.'),
     width: 2464, height: 1738 },
@@ -189,6 +209,8 @@ const shots = computed(() => [
     text: tr('为 OpenCode V2 选择模型服务商，按任务切换模型。也可以接入自己的推理服务。', 'Choose a provider for OpenCode V2, switch models for different tasks or connect your own inference service.') },
 ])
 const shot = computed(() => shots.value[tab.value])
+const isCapture = computed(() => captures.value[shot.value.id])
+const viewId = computed(() => shot.value.id + '-view')
 function navigateGallery(event: KeyboardEvent) {
   const count = shots.value.length
   if (event.metaKey || event.ctrlKey || event.altKey) return
@@ -311,25 +333,74 @@ const voiceSteps = computed(() => [
             <img :src="item.src" :alt="item.alt" width="756" height="1306" loading="lazy"/>
           </a>
         </div>
-        <div v-else-if="shot.id==='studio'" class="stage studio">
+        <div v-else-if="shot.id==='studio' || shot.id==='legion'" class="stage" :class="shot.id">
           <div class="studio-bar">
             <span>
-              <svg viewBox="0 0 24 24" aria-hidden="true">
+              <svg v-if="shot.id==='legion'" viewBox="0 0 24 24" aria-hidden="true"><path :d="shot.icon"/></svg>
+              <svg v-else viewBox="0 0 24 24" aria-hidden="true">
                 <circle cx="12" cy="5" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/>
                 <path d="m10.5 8-4 7m7-7 4 7M8 18h8"/>
               </svg>
-              {{ showCaptures ? tr('客户端实拍', 'Studio') : tr('协作示例', 'Example') }}
+              <template v-if="shot.id==='legion'">
+                {{ isCapture ? tr('网页实拍', 'Dashboard') : tr('军团示例', '3D example') }}
+              </template>
+              <template v-else>{{ isCapture ? tr('客户端实拍', 'Studio') : tr('协作示例', 'Example') }}</template>
             </span>
-            <button type="button" aria-controls="studio-view" @click="showCaptures=!showCaptures">
+            <button type="button" :aria-controls="viewId" @click="captures[shot.id]=!isCapture">
               <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path v-if="showCaptures" d="M20 12H4m7-7-7 7 7 7"/>
+                <path v-if="isCapture" d="M20 12H4m7-7-7 7 7 7"/>
                 <path v-else d="M4 6.5h3l2-3h6l2 3h3a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8.5a2 2 0 0 1 2-2ZM16 13a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z"/>
               </svg>
-              {{ showCaptures ? tr('返回示例', 'Back to example') : tr('查看实拍', 'Screenshots') }}
+              {{ isCapture ? tr('返回示例', 'Back to example') : tr('查看实拍', 'Screenshots') }}
             </button>
           </div>
-          <div id="studio-view">
-            <div v-if="!showCaptures" class="team-map">
+          <div v-if="shot.id==='legion'" id="legion-view">
+            <div v-if="!isCapture" class="legion-demo">
+              <div class="legion-map" role="group" :aria-label="tr('选择部门', 'Select a department')">
+                <svg class="orbit" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                  <g fill="none" stroke="var(--trace)">
+                    <ellipse cx="50" cy="50" rx="43" ry="43" stroke-dasharray="1 7" stroke-linecap="round"/>
+                    <ellipse cx="50" cy="50" rx="37" ry="36"/>
+                    <path v-for="t in departments" :key="t.name" :d="`M50 50L${t.x} ${t.y}`" />
+                    <path :key="departmentIndex" class="signal" :d="`M50 50L${department.x} ${department.y}`" pathLength="1" />
+                  </g>
+                </svg>
+                <svg class="core" viewBox="-138 -108 276 216" aria-hidden="true">
+                  <ellipse cy="30" rx="127" ry="65" fill="var(--base)" stroke="var(--trace)"/>
+                  <ellipse cy="23" rx="127" ry="65" fill="var(--sheet)" stroke="var(--trace)"/>
+                  <ellipse cy="23" rx="115" ry="58" fill="var(--base)" stroke="var(--trace)" stroke-dasharray="3 5"/>
+                  <use href="#anet-stack" y="-6"/>
+                </svg>
+                <button v-for="(t, i) in departments" :key="t.name" type="button"
+                  :style="{ left: t.x + '%', top: t.y + '%' }" :aria-pressed="departmentIndex === i"
+                  aria-controls="department-summary" @click="departmentIndex = i">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="t.icon"/></svg>
+                  {{ t.name }}
+                </button>
+              </div>
+              <div id="department-summary" role="status" aria-atomic="true">
+                <strong>{{ department.name }}</strong>
+                <div class="legion-people">
+                  <img v-for="id in department.members" :key="id" :src="`/network/avatars/avatar-${id}.webp`" alt="" width="32" height="32">
+                </div>
+                <span>{{ tr('4 位成员', '4 members') }}</span>
+                <span class="legion-running">
+                  <span class="legion-meter" aria-hidden="true">
+                    <i v-for="i in 10" :key="i" :class="{ on: i <= department.running }"/>
+                  </span>
+                  {{ tr(`${department.running} / 10 个 Agent 运行中`, `${department.running} of 10 agents active`) }}
+                </span>
+              </div>
+            </div>
+            <a v-else class="screen original" :href="shotUrl" target="_blank" rel="noopener" :title="zoomLabel">
+              <img :src="shotUrl" :alt="shot.alt" :width="shot.width" :height="shot.height" />
+              <span class="zoom">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></svg>
+              </span>
+            </a>
+          </div>
+          <div v-else id="studio-view">
+            <div v-if="!isCapture" class="team-map">
               <div class="members" role="group" :aria-label="tr('选择同事查看回执', 'Select an agent to see their reply')">
                 <button v-for="(person,i) in studioTeam" :key="person.avatar" type="button"
                   :aria-pressed="memberIndex===i" aria-controls="task-receipt" @click="memberIndex=i">
@@ -389,6 +460,39 @@ const voiceSteps = computed(() => [
           <HeroInteractiveDemo :lang="en ? 'en' : 'zh'"/>
         </details>
       </div>
+    </section>
+    <section id="cases" class="wrap cases" aria-labelledby="cases-title">
+      <h2 id="cases-title">{{ tr('应用案例', 'Use cases') }}</h2>
+      <article>
+        <svg viewBox="0 0 72 64" aria-hidden="true">
+          <g transform="rotate(-9 30 31)">
+            <rect x="9" y="8" width="39" height="48" rx="6"/>
+            <path d="M17 17h23v13H17z" fill="var(--mat)" stroke="none"/>
+            <path d="M18 36h15m-15 6h10m-10 6h8"/>
+          </g>
+          <g transform="rotate(6 49 39)">
+            <rect x="32" y="25" width="35" height="28" rx="6" fill="var(--plate)"/>
+            <path d="M46 33v12l10-6z" fill="white" stroke="white"/>
+          </g>
+        </svg>
+        <div>
+          <h3>{{ tr('机智流', '机智流 (Jizhiliu)') }}</h3>
+          <p>{{ tr('支持微信公众号和视频号日更。', 'Daily updates on WeChat Official Accounts and Channels.') }}</p>
+        </div>
+      </article>
+      <article>
+        <svg viewBox="0 0 72 64" aria-hidden="true">
+          <rect x="6" y="8" width="52" height="42" rx="6"/>
+          <path d="M6 20h52M17 20v30M12 14h.1m5 0h.1m5 0h.1"/>
+          <path d="M24 27h17m-17 6h9m-9 6h6"/>
+          <path d="m50 26 16 8v17l-16 8-16-8V34z" fill="var(--plate)"/>
+          <path d="m34 34 16 8 16-8M50 42v17" stroke="white"/>
+        </svg>
+        <div>
+          <h3>{{ tr('某上市公司', 'A publicly listed company') }}</h3>
+          <p>{{ tr('用 ANet 搭建企业内部系统。', 'Building internal systems with ANet.') }}</p>
+        </div>
+      </article>
     </section>
     <section class="wrap connect" id="ai-driver" aria-labelledby="connect-title">
       <div class="driver">
@@ -571,6 +675,13 @@ const voiceSteps = computed(() => [
 @media (min-width:1151px) { .anet-front .VPNavBarSearch .DocSearch-Button { background: var(--soft); border-radius: 6px; } }
 .anet-front .VPFooter { background: var(--paper); }
 @media (max-width:1100px) { .anet-front { --vp-layout-max-width: 1280px; } }
+/* Keep the last English menu button in view on tablets. */
+@media (min-width:768px) and (max-width:959px) {
+  .anet-front:lang(en) .VPNavBar .wrapper { padding-inline:16px; }
+  .anet-front:lang(en) .VPNavBarTitle .title { font-size:17px; }
+  .anet-front:lang(en) .VPNavBarMenu > a,
+  .anet-front:lang(en) .VPNavBarMenuGroup > button { padding-inline:clamp(5px,1vw - 3px,7px); font-size:13px; }
+}
 @media (max-width:620px) { .anet-front .VPNavBarTitle .title { font-size:17px; } }
 </style>
 
@@ -730,7 +841,7 @@ h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26
 .tour .connector { position:absolute; overflow:visible; stroke-width:2; color:var(--blue); }
 .team .connector { width:9cqw; left:100%; bottom:calc(50% - 16px); }
 .task .connector { width:2cqw; left:calc(50% - 1cqw); top:calc(100% + .75cqw); }
-.stage.studio {
+.stage:is(.studio,.legion) {
   --sheet:#fff;
   --trace:#b5c7e9;
   --mint:#08785d;
@@ -743,7 +854,7 @@ h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26
     linear-gradient(145deg,color-mix(in srgb,var(--sheet) 58%,var(--base)),var(--base));
   box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--blue) 10%,transparent);
 }
-.dark .stage.studio { --sheet:#232e42; --trace:#475b7d; --mint:#6dd9b7; --base:#192337; --dot:#93b4fa38; }
+.dark .stage:is(.studio,.legion) { --sheet:#232e42; --trace:#475b7d; --mint:#6dd9b7; --base:#192337; --dot:#93b4fa38; }
 .studio-bar,.studio-bar span,.studio-bar button,.task-row,.replied,.member-name { display:flex; align-items:center; }
 .studio-bar { align-self:start; justify-content:space-between; gap:8px; padding:12px 16px 0 24px; font-size:14px; line-height:1.4; }
 .studio-bar span { gap:9px; font-weight:620; }
@@ -751,6 +862,95 @@ h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26
 .studio-bar button { min-height:44px; border-radius:10px; gap:7px; padding:0 12px; color:var(--ink); font-weight:500; background:color-mix(in srgb,var(--sheet) 70%,transparent); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--trace) 50%,transparent); }
 .studio-bar button svg { width:17px; }
 .studio-bar button:hover { color:var(--blue); background:var(--sheet); }
+#gallery-panel[aria-labelledby=view-legion] .tourHead p { white-space:pre-line; text-wrap:pretty; }
+#legion-view { position:relative; align-self:stretch; min-width:0; min-height:0; }
+.legion .original { position:absolute; inset:10px 16px 16px; display:grid; }
+.legion .original img { position:absolute; inset:0; margin:auto; object-fit:contain; height:100%; box-shadow:none; }
+@media (max-width:620px) {
+  #legion-view { height:clamp(325px,99cqw,438px); }
+}
+.legion-demo {
+  display:grid; height:100%; grid-template-rows:1fr auto;
+  padding:0 0 clamp(14px,3cqw,24px);
+}
+.legion-map { position:relative; }
+.legion-map .orbit,.legion-map .core { stroke:none; position:absolute; inset:0; width:100%; height:100%; margin:auto; pointer-events:none; }
+.orbit :is(ellipse,path) { vector-effect:non-scaling-stroke; stroke-width:1.4; }
+.orbit .signal { stroke:var(--blue); stroke-width:2.5; }
+.legion-map .core { width:29%; height:auto; filter:drop-shadow(0 9px 9px #00367924); }
+.legion-map button {
+  position:absolute; transform:translate(-50%,-50%); min-width:16%; min-height:44px;
+  display:flex; align-items:center; justify-content:center; gap:9px;
+  padding:clamp(10px,1.6cqw,14px) 16px; border-radius:14px; background:var(--sheet);
+  font-size:clamp(15px,2.3cqw,18px); line-height:1.4; font-weight:580; white-space:nowrap;
+  box-shadow:inset 0 0 0 1px #6e8bb632, 0 4px 0 var(--trace), 0 12px 20px -5px #1d428930;
+}
+.legion-map button svg { width:1.25em; height:1.25em; stroke:var(--blue); stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; fill:none; }
+.legion-map button:hover { color:var(--blue); }
+.legion-map button[aria-pressed=true] { background:var(--plate); color:white; box-shadow:0 4px 0 #14389a, 0 10px 24px -6px #235be49e; }
+.legion-map button[aria-pressed=true] svg { stroke:currentColor; }
+#department-summary {
+  display:flex; align-items:center; gap:14px; margin-inline:4cqw;
+  padding:clamp(12px,2cqw,18px) 3cqw; border-radius:14px; background:var(--sheet);
+  color:var(--muted); font-size:clamp(14px,2cqw,16px); line-height:1.45;
+  box-shadow:0 0 0 1px #6e8bb62b,0 5px 16px -8px #203f7133;
+}
+#department-summary strong { color:var(--ink); font-weight:640; font-size:1.14em; }
+.legion-people { display:flex; gap:4px; }
+.legion-people img { width:clamp(24px,4.4cqw,34px); height:auto; border-radius:50%; background:var(--base); }
+.legion-running { display:flex; align-items:center; gap:8px; color:var(--ink); margin-left:auto; font-variant-numeric:tabular-nums; }
+.legion-meter { display:flex; gap:3px; margin-right:5px; }
+.legion-meter i { width:5px; height:16px; background:var(--trace); border-radius:2px; }
+.legion-meter .on { background:var(--mint); }
+@container (max-width:680px) {
+  .legion-meter { display:none; }
+  .legion-running::before { content:""; width:8px; height:8px; background:var(--mint); border-radius:50%; }
+}
+@container (max-width:580px) {
+  .legion-map button { font-size:14px; gap:5px; padding:8px 10px; border-radius:11px; }
+  #department-summary { gap:7px; font-size:13px; }
+  .legion-people { gap:2px; }
+}
+@container (max-width:460px) {
+  .legion-map .core { width:35%; }
+  #department-summary { display:grid; grid-template-columns:1fr auto; padding:12px 14px; gap:4px; }
+  .legion-people { justify-self:end; }
+  .legion-running { grid-column:1; grid-row:2; margin:0; gap:6px; }
+  .legion-people + span { justify-self:end; }
+  .legion-map button { min-width:23%; }
+}
+@container (max-width:350px) {
+  .legion-map button { flex-direction:column; font-size:13px; line-height:1.25; gap:4px; min-width:26%; padding:6px; }
+  #department-summary { font-size:12px; padding:10px; }
+  .legion-people img { width:21px; }
+}
+@media (prefers-reduced-motion:no-preference) {
+  .legion-map button { transition:background-color .18s, box-shadow .18s, translate .18s; }
+  @media (hover:hover) { .legion-map button:hover { translate:0 -2px; } }
+  .legion-map button:active { translate:0 1px; }
+  .signal { stroke-dasharray:1; animation:connect-department .4s ease-out; }
+  @keyframes connect-department { from { stroke-dashoffset:1; } }
+}
+.cases {
+  display:grid; grid-template-columns:1fr 2.5fr 2.1fr; gap:4%; align-items:center;
+  border-top:1px solid var(--hair); padding-block:clamp(34px,4vw,52px);
+}
+.cases h2 { margin:0; font-size:clamp(23px,2vw,30px); }
+.cases article { display:flex; gap:20px; align-items:center; }
+.cases svg { flex:none; width:clamp(54px,5vw,72px); fill:var(--paper); stroke:var(--ink); stroke-width:1.7; stroke-linejoin:round; stroke-linecap:round; }
+.cases h3 { color:var(--ink); font-size:19px; font-weight:620; line-height:1.45; }
+.cases p { font-size:15px; line-height:1.65; color:var(--muted); margin-top:5px; text-wrap:pretty; }
+@media (max-width:1000px) {
+  .cases { grid-template-columns:repeat(2,1fr); gap:22px 32px; }
+  .cases h2 { grid-column:1/-1; }
+  .cases article { align-items:flex-start; gap:14px; }
+}
+@media (max-width:700px) {
+  .cases { grid-template-columns:1fr; padding-block:28px; }
+  .cases article { align-items:center; }
+  .cases h3 { font-size:17px; }
+  .cases svg { width:48px; }
+}
 #studio-view { min-width:0; padding-block:3cqw 5cqw; }
 .team-map { margin:auto; width:84%; }
 .members { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); }
@@ -920,7 +1120,6 @@ details[open] summary svg:last-child { transform:rotate(180deg); }
   .zoom { top:12px; right:12px; font-size:13px; padding:6px; }
   .screen.chat .zoom { top:12px; bottom:auto; }
   .screen .overview { aspect-ratio:1/1; }
-  .screen.legion .overview { aspect-ratio:4/5; }
   .screen.tasks .overview { aspect-ratio:2/3; object-position:65% center; }
   .screen.files .overview { aspect-ratio:2/3; object-position:right; }
   .screen.providers .overview { aspect-ratio:3/4; }
