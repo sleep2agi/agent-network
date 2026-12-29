@@ -34,6 +34,7 @@ async function checkStudio(panel) {
   const receipt = panel.locator('#task-receipt')
   assert.equal(await members.count(), 3)
   assert.equal(await members.first().getAttribute('aria-pressed'), 'true')
+  const files = ['Welcome.fig', 'Setup.tsx', 'Sign-in.md']
   const assignments = new Set(), replies = new Set()
   const height = await panel.evaluate(el => el.clientHeight)
   for (const [i, member] of (await members.all()).entries()) {
@@ -44,6 +45,9 @@ async function checkStudio(panel) {
     await member.locator('img').evaluate(img => img.decode())
     const name = await receipt.locator('b').textContent()
     assert(name && (await member.innerText()).includes(name))
+    assert((await member.getAttribute('aria-label')).includes(await receipt.locator('.author span').innerText()))
+    assert.equal(await receipt.locator('.work-sample svg').count(), 1)
+    assert.equal(await receipt.locator('.filename').innerText(), files[i])
     const assignment = await receipt.locator('strong').innerText()
     const reply = (await receipt.locator('p').innerText()).replace(name, '').trim()
     assert(assignment && reply)
@@ -62,6 +66,12 @@ async function checkStudio(panel) {
   }
   assert.equal(assignments.size, 3)
   assert.equal(replies.size, 3)
+  // Keep one active owner and matching work sample when navigating without a mouse.
+  for (const [key, index] of [['ArrowRight', 0], ['ArrowLeft', 2], ['Home', 0], ['End', 2]]) {
+    await panel.locator('.members [aria-pressed=true]').press(key)
+    assert(await members.nth(index).evaluate(button => button.matches(':focus[aria-pressed=true]')))
+    assert.equal(await receipt.locator('.filename').innerText(), files[index])
+  }
   const toggle = panel.locator('.studio-bar button')
   const y = () => toggle.evaluate(button => button.getBoundingClientRect().y + scrollY)
   const originalY = await y()

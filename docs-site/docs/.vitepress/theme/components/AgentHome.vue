@@ -17,7 +17,7 @@ import hubEn from '../../../guide/ai-driver/hub-en.txt?raw'
 import nodeZh from '../../../guide/ai-driver/node-zh.txt?raw'
 import nodeEn from '../../../guide/ai-driver/node-en.txt?raw'
 
-// Keep both placements in sync. CSS selects the OpenCode mark before hydration.
+// Keep the runtime marks in sync across the homepage. CSS selects the OpenCode mark before hydration.
 const runtimeLogos = {
   'Claude Code': [claudeCode],
   Codex: [codex],
@@ -141,16 +141,19 @@ const lastStep = computed(() => step.value === handoff.value.length - 1)
 const captures = ref<Record<string, boolean>>({})
 const memberIndex = ref(0)
 const studioTeam = computed(() => [
-  { avatar: '12', name: tr('小雨', 'Mia'), role: tr('设计', 'Design'),
-    task: tr('设计欢迎页', 'Welcome page'), reply: tr('新布局已画好，等你确认。', 'The layout is ready for review.'),
-    route: 'M100 0v16q0 20 20 20h160q20 0 20 20v30' },
-  { avatar: '08', name: tr('小安', 'Ana'), role: tr('开发', 'Dev'),
-    task: tr('精简新手引导', 'Quick setup'), reply: tr('引导从五步缩短到三步。', 'Setup now takes three steps.'),
-    route: 'M300 0v86' },
-  { avatar: '13', name: tr('阿泽', 'Leo'), role: tr('测试', 'QA'),
-    task: tr('验证首次登录', 'First sign-in'), reply: tr('两台手机都能正常登录。', 'Sign-in works on both phones.'),
-    route: 'M500 0v16q0 20-20 20H320q-20 0-20 20v30' },
-])
+  { avatar: '12', name: tr('小雨', 'Mia'), role: tr('设计', 'Design'), runtime: 'Claude Code',
+    task: tr('设计欢迎页', 'Welcome screen'), file: 'Welcome.fig',
+    reply: tr('首屏只留了「开始使用」一个入口。设计稿已交给小安。', 'One clear entry point. I sent the layout to Ana.'),
+    route: 'M100 0 C100 26 300 6 300 36' },
+  { avatar: '08', name: tr('小安', 'Ana'), role: tr('开发', 'Dev'), runtime: 'Codex',
+    task: tr('精简登录流程', 'Shorter setup'), file: 'Setup.tsx',
+    reply: tr('登录从五步减到三步，已请阿泽在两端验证。', 'Setup is down to three steps. Leo will test sign-in.'),
+    route: 'M300 0 V36' },
+  { avatar: '13', name: tr('阿泽', 'Leo'), role: tr('测试', 'QA'), runtime: 'Antigravity',
+    task: tr('验证首次登录', 'First sign-in'), file: 'Sign-in.md',
+    reply: tr('iOS 和 Android 登录测试都通过了。报告已发回原对话。', 'Both platforms passed. The report is in the chat.'),
+    route: 'M500 0 C500 26 300 6 300 36' },
+] as const)
 const assignee = computed(() => studioTeam.value[memberIndex.value])
 
 // Illustrative portraits. Counts follow the public 6×4 demo in dashboard@8f5fe464,
@@ -180,7 +183,7 @@ const shots = computed(() => [
     title: tr('选人、派活、看回执', 'From task to reply'),
     text: captures.value.studio
       ? tr('选中同事发起「对话派活」，在「最近协作」里看回执。', 'Use “Chat & assign”. See who accepted in Recent activity.')
-      : tr('点选头像，查看每位同事接到的任务和交回的结果。', 'Select an avatar to see each teammate’s task and reply.') },
+      : tr('点选成员，查看首次登录的设计稿、代码改动和测试结果。', 'Choose a teammate to see their design, code changes or test report.') },
   { id: 'legion', label: tr('3D 军团', '3D Legion'), icon: 'M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5m-9 5v10',
     entry: tr('网页 Dashboard · 军团 · 3D', 'Web Dashboard · Legion · 3D'),
     title: tr('按部门查看 Agent', 'Explore teams in 3D'),
@@ -212,18 +215,25 @@ const shot = computed(() => shots.value[tab.value])
 const isCapture = computed(() => captures.value[shot.value.id])
 const viewId = computed(() => shot.value.id + '-view')
 function navigateGallery(event: KeyboardEvent) {
-  const count = shots.value.length
+  navigateButtons(event, event.currentTarget as HTMLElement, tab)
+}
+function navigateTeam(event: KeyboardEvent) {
+  const group = (event.currentTarget as HTMLElement).parentElement
+  if (group) navigateButtons(event, group, memberIndex)
+}
+function navigateButtons(event: KeyboardEvent, group: HTMLElement, current: typeof tab) {
+  const buttons = group.querySelectorAll('button')
+  const count = buttons.length
   if (event.metaKey || event.ctrlKey || event.altKey) return
   switch (event.key) {
-    case 'ArrowLeft': tab.value = (tab.value + count - 1) % count; break
-    case 'ArrowRight': tab.value = (tab.value + 1) % count; break
-    case 'Home': tab.value = 0; break
-    case 'End': tab.value = count - 1; break
+    case 'ArrowLeft': current.value = (current.value + count - 1) % count; break
+    case 'ArrowRight': current.value = (current.value + 1) % count; break
+    case 'Home': current.value = 0; break
+    case 'End': current.value = count - 1; break
     default: return
   }
   event.preventDefault()
-  const group = event.currentTarget as HTMLElement
-  group.querySelectorAll('button')[tab.value].focus()
+  buttons[current.value].focus()
 }
 function revealDemo(event: Event) {
   const details = event.currentTarget as HTMLDetailsElement
@@ -320,7 +330,10 @@ const voiceSteps = computed(() => [
       <div id="gallery-panel" role="tabpanel" :aria-labelledby="'view-'+shot.id" tabindex="0">
         <div class="tourHead">
           <small>{{ shot.entry || tr('桌面客户端', 'Desktop app') }}</small>
-          <h2 id="gallery-title">{{ shot.title }}</h2>
+          <h2 v-if="shot.id==='studio'" id="gallery-title" class="studio-title">
+            {{ tr('一项需求，', 'One task, ') }}<span>{{ tr('三人接力', 'three teammates') }}</span>
+          </h2>
+          <h2 v-else id="gallery-title">{{ shot.title }}</h2>
           <p>{{ shot.text }}</p>
           <p v-if="shot.id==='voice'" class="voice-note">{{ tr('还可开启「只识别本人声音」，端侧声纹有助于减少旁人插话误触发。',
             'The optional “Primary speaker only” setting uses an on-device voiceprint to help reduce interruptions from nearby voices.') }}</p>
@@ -403,25 +416,64 @@ const voiceSteps = computed(() => [
             <div v-if="!isCapture" class="team-map">
               <div class="members" role="group" :aria-label="tr('选择同事查看回执', 'Select an agent to see their reply')">
                 <button v-for="(person,i) in studioTeam" :key="person.avatar" type="button"
-                  :aria-pressed="memberIndex===i" aria-controls="task-receipt" @click="memberIndex=i">
-                  <span class="portrait"><img :src="`/network/avatars/avatar-${person.avatar}.webp`" width="80" height="80" alt="" loading="lazy"></span>
+                  :aria-label="[person.name, person.role, person.runtime].join(' · ')" :title="person.runtime"
+                  :tabindex="memberIndex===i ? 0 : -1" :aria-pressed="memberIndex===i" aria-controls="task-receipt"
+                  @click="memberIndex=i" @keydown="navigateTeam">
+                  <span class="portrait"><img :src="runtimeLogos[person.runtime][0]" width="64" height="64" alt="" loading="lazy"></span>
                   <span class="member-name">{{ person.name }}<span>{{ person.role }}</span></span>
                 </button>
+                <svg v-for="i in studioTeam.length - 1" :key="i" class="handover" :style="{ left: i * 100 / studioTeam.length + '%' }" viewBox="0 0 48 16" aria-hidden="true">
+                  <path d="M2 8h43m-6-6 6 6-6 6"/>
+                </svg>
               </div>
-              <svg class="routes" viewBox="0 0 600 86" preserveAspectRatio="none" aria-hidden="true">
-                <path v-for="person in studioTeam" :key="person.avatar" :d="person.route" class="route"/>
-                <path :key="assignee.route" :d="assignee.route" class="chosen-route" pathLength="1"/>
+              <svg class="routes" viewBox="0 0 600 36" preserveAspectRatio="none" aria-hidden="true">
+                <path :key="assignee.route" :d="assignee.route" class="chosen-route"/>
               </svg>
               <div id="task-receipt" role="status" aria-atomic="true">
-                <div class="task-row">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-6 18-4-8-8-4L21 3Zm0 0L11 13"/></svg>
-                  <strong>{{ assignee.task }}</strong>
-                  <span class="replied">
-                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m2 12 5 5L18 6m-6 10 2 2 8-9"/></svg>
-                    {{ tr('已回复', 'Replied') }}
-                  </span>
+                <div class="work-sample" :key="assignee.file" aria-hidden="true">
+                  <svg v-if="memberIndex===0" class="welcome-art" viewBox="0 0 240 144">
+                    <rect width="240" height="144" fill="#1646bc"/>
+                    <g fill="none" stroke="#a6d7ff" stroke-width=".72">
+                      <path v-for="n in 30" :key="n" :d="`M${34+n*3} 150 Q${161+n*2} ${120-n*4} 183 ${48+n*3} T252 ${-60+n*3}`"/>
+                    </g>
+                    <path d="M9 72 28 9 47 72V9L79 72V9" transform="translate(19 17) scale(.22)" stroke="white" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+                    <text x="20" y="71" fill="white" :font-size="en ? 17 : 19" font-weight="660">{{ tr('欢迎使用 ANet', 'Welcome to ANet') }}</text>
+                    <rect x="20" y="88" width="77" height="23" rx="6" fill="#fff"/>
+                    <text x="29" y="103" font-size="10" fill="#173779" font-weight="600">{{ tr('开始使用', 'Start') }}</text>
+                    <path d="M76 99.5h11m-4-4 4 4-4 4" fill="none" stroke="#173779" stroke-width="1.4"/>
+                  </svg>
+                  <svg v-else-if="memberIndex===1" class="code-art" viewBox="0 0 240 144">
+                    <rect width="240" height="144" fill="#202333"/>
+                    <circle v-for="n in 3" :key="n" :cx="n*11+7" cy="17" r="3.2" fill="#84899d"/>
+                    <path d="M0 33h240" stroke="#393f50" stroke-width="1"/>
+                    <text x="17" y="58" fill="#c2beff">const <tspan fill="#fff">setup</tspan> = <tspan fill="#9bcbff">defineFlow</tspan>({</text>
+                    <path d="M0 69h240v22H0z" fill="#4e293b"/><text x="17" y="85" fill="#ffbbc7">−   steps: 5,</text>
+                    <path d="M0 91h240v22H0z" fill="#193f3a"/><text x="17" y="107" fill="#9ff2cc">+   steps: 3,</text>
+                    <text x="17" y="132" fill="#d6e0ef">})</text>
+                  </svg>
+                  <svg v-else class="report-art" viewBox="0 0 240 144">
+                    <rect width="240" height="144" fill="#e0f6ee"/>
+                    <text x="20" y="37" font-size="16" font-weight="640" fill="#144438">{{ tr('登录回归测试', 'Sign-in tests') }}</text>
+                    <g v-for="(system,i) in ['iOS','Android']" :key="system" :transform="`translate(17 ${i*39+52})`">
+                      <rect width="206" height="32" rx="6" fill="white"/>
+                      <text x="12" y="21" font-size="13" fill="#144438">{{ system }}</text>
+                      <circle cx="186" cy="16" r="9" fill="#088061"/>
+                      <path d="m182 16 3 3 5-6" stroke="white" stroke-width="1.8" fill="none"/>
+                    </g>
+                  </svg>
                 </div>
-                <p :key="assignee.avatar"><b>{{ assignee.name }}</b>{{ assignee.reply }}</p>
+                <div class="handoff-copy" :key="assignee.avatar">
+                  <div class="task-row">
+                    <span class="author">
+                      <img :src="`/network/avatars/avatar-${assignee.avatar}.webp`" width="25" height="25" alt="">
+                      <b>{{ assignee.name }}</b><span>{{ assignee.runtime }}</span>
+                    </span>
+                    <span class="replied"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m2 12 5 5L18 6m-6 10 2 2 8-9"/></svg>{{ tr('已回复', 'Replied') }}</span>
+                  </div>
+                  <strong>{{ assignee.task }}</strong>
+                  <p>{{ assignee.reply }}</p>
+                  <span class="filename"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6v18h13V8zM14 3v6h5M9 13h7M9 17h4"/></svg>{{ assignee.file }}</span>
+                </div>
               </div>
             </div>
             <a v-else :href="shotUrl" class="screen captures" target="_blank" rel="noopener" :title="zoomLabel">
@@ -670,7 +722,7 @@ const voiceSteps = computed(() => [
   --plate: #285ccf;
   --soft: #20252c;
 }
-.anet-front .VPNavBarTitle .title { font-size: 19px; font-weight: 660; letter-spacing: -.04em; }
+.anet-front .VPNavBarTitle .title { font-size: clamp(17px, 2.2vw, 19px); font-weight: 660; letter-spacing: -.04em; }
 .anet-front .VPNavBarTitle .logo { margin-right: 9px; }
 @media (min-width:1151px) { .anet-front .VPNavBarSearch .DocSearch-Button { background: var(--soft); border-radius: 6px; } }
 .anet-front .VPFooter { background: var(--paper); }
@@ -812,13 +864,20 @@ h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26
 .capabilities a:is(:hover,:focus-visible) .go { color:var(--blue); }
 .split { padding:clamp(56px,6vw,92px) 0; }
 .tour svg { width:20px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; flex:none; }
-.tabs { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); border-bottom:1px solid var(--hair); }
+.tabs { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:3px; padding:5px; background:var(--soft); border-radius:14px; }
 .tabs button,summary { display:flex; align-items:center; justify-content:center; gap:9px; font-weight:550; min-height:44px; }
-.tabs button { color:var(--muted); border-bottom:2px solid transparent; margin-bottom:-1px; padding-block:12px 16px; font-size:clamp(14px,1.3vw,16px); line-height:1.35; }
+.tabs button { color:var(--muted); border-radius:10px; padding-block:10px; font-size:clamp(14px,1.25vw,16px); line-height:1.35; }
 .tabs button:hover { color:var(--blue); }
-.tabs button[aria-selected=true] { color:var(--blue); border-color:var(--blue); }
+.tabs button[aria-selected=true] { color:var(--blue); background:var(--paper); box-shadow:0 0 0 1px #161f3110,0 2px 5px #161f3110; }
 #gallery-panel { display:grid; grid-template-columns:minmax(0,32%) minmax(0,63%); justify-content:space-between; align-items:center; margin:44px 0; }
 .tourHead p { margin-top:16px; text-wrap:balance; }
+.studio-title span { color:var(--blue); white-space:nowrap; }
+@media (min-width:901px) {
+  .studio-title { font-size:clamp(36px,3.5vw,48px); line-height:1.18; }
+  .english .studio-title { font-size:clamp(28px,2.95vw,42px); }
+  .studio-title span { display:block; }
+  .studio-title + p { max-width:17em; text-wrap:pretty; }
+}
 .tourHead .voice-note { font-size:14px; line-height:1.65; }
 .screen { display:block; cursor:zoom-in; }
 .stage { container-type:inline-size; position:relative; display:grid; grid-template-rows:minmax(0,1fr); align-items:center; aspect-ratio:1.6; border-radius:16px; background:var(--soft); }
@@ -952,72 +1011,84 @@ h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26
   .cases svg { width:48px; }
 }
 #studio-view { min-width:0; padding-block:3cqw 5cqw; }
-.team-map { margin:auto; width:84%; }
-.members { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); }
-.members button { display:grid; justify-items:center; align-content:start; gap:14px; border-radius:12px; }
+.stage:has(.team-map) {
+  background:color-mix(in srgb,var(--soft) 73%,var(--paper));
+  box-shadow:inset 0 0 0 1px var(--hair);
+}
+.team-map { margin:auto; width:91%; }
+.members { position:relative; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); }
+.members button { position:relative; display:grid; justify-items:center; gap:10px; padding-block:4px; border-radius:12px; }
 .portrait {
-  position:relative; display:block; width:clamp(62px,11cqw,88px); aspect-ratio:1;
-  background:#fff; border:4px solid white; border-radius:50%;
-  box-shadow:0 0 0 1px #1a3a7312,0 6px 16px -5px #24396333;
+  position:relative; width:clamp(44px,8.2cqw,64px); aspect-ratio:1;
+  display:grid; place-items:center; border-radius:26%; background:white;
+  box-shadow:0 0 0 1px #232f4514,0 4px 8px -3px #21305016;
 }
-.portrait img { width:100%; height:100%; border-radius:inherit; }
-.portrait::after { content:""; position:absolute; right:0; bottom:0; width:18%; aspect-ratio:1; background:#14af82; border:2px solid var(--sheet); border-radius:50%; }
-.members [aria-pressed=true] .portrait { outline:2px solid var(--blue); outline-offset:3px; box-shadow:0 7px 30px -4px #386ded4d; }
-.member-name { font-size:clamp(15px,2.5cqw,19px); line-height:1.45; gap:8px; font-weight:650; }
-.member-name span { font-weight:460; font-size:14px; color:var(--muted); }
+.portrait img { width:68%; height:68%; }
+.members [aria-pressed=true] .portrait { box-shadow:0 0 0 2px var(--blue),0 4px 12px -3px #174ed132; }
+.member-name { line-height:1.45; gap:7px; font-size:clamp(15px,2.25cqw,17px); font-weight:630; }
+.member-name span { font-size:13px; color:var(--muted); font-weight:450; }
 .members button:is(:hover,[aria-pressed=true]) .member-name { color:var(--blue); }
-.studio .routes { width:100%; aspect-ratio:600/86; display:block; margin-top:10px; overflow:visible; color:var(--trace); }
-.routes path { vector-effect:non-scaling-stroke; }
-.routes .route { stroke-dasharray:4 5; stroke-width:1.35; }
-.chosen-route { stroke:var(--blue); stroke-width:2.3; }
+.network .members button:focus-visible { outline:none; }
+.members button:focus-visible .member-name { text-decoration:underline; text-underline-offset:4px; }
+.members button:focus-visible .portrait { outline:2px solid var(--ink); outline-offset:4px; }
+.members .handover { position:absolute; top:34%; width:7%; transform:translate(-50%,-50%); pointer-events:none; color:var(--rail); }
+.studio .routes { width:100%; height:clamp(20px,4.4cqw,34px); display:block; overflow:visible; }
+.chosen-route { vector-effect:non-scaling-stroke; stroke:var(--blue); stroke-width:1.6; }
 #task-receipt {
-  position:relative; width:min(75%,450px); margin:auto; padding:20px 24px;
-  background:var(--sheet); border-radius:16px;
-  box-shadow:0 0 0 1px #244a8d19,0 2px 4px #20356709,0 14px 34px -12px #193d872e;
+  position:relative; padding:clamp(14px,2.7cqw,22px); display:grid; align-items:center; grid-template-columns:39% minmax(0,1fr); gap:3.6cqw;
+  background:var(--sheet); border:1px solid color-mix(in srgb,var(--hair) 85%,transparent);
+  border-radius:14px; box-shadow:0 2px 3px #17223605,0 14px 27px -16px #17223622;
 }
-#task-receipt::before { content:""; position:absolute; top:0; left:50%; transform:translate(-50%,-50%); width:12px; height:12px; border-radius:50%; background:var(--blue); border:2px solid var(--sheet); }
-.task-row { gap:10px; font-size:clamp(16px,2.65cqw,20px); line-height:1.4; }
-.task-row > svg { width:21px; color:var(--blue); }
-.task-row strong { font-weight:640; letter-spacing:-.02em; }
-.replied { margin-left:auto; flex:none; gap:4px; color:var(--mint); font-size:14px; font-weight:550; }
-.replied svg { width:18px; stroke-width:2; }
-#task-receipt p { margin:12px 0 0; padding-top:12px; border-top:1px solid color-mix(in srgb,var(--trace) 44%,transparent); font-size:clamp(14px,2.15cqw,16px); color:var(--muted); line-height:1.55; }
-#task-receipt b { color:var(--ink); margin-right:.7em; font-weight:600; }
+.dark #task-receipt { background:#262c35; }
+#task-receipt::before { content:""; position:absolute; top:-1px; left:50%; transform:translate(-50%,-50%); width:10px; height:10px; border-radius:50%; background:var(--blue); border:2px solid var(--sheet); }
+.work-sample { border-radius:9px; overflow:hidden; }
+.work-sample svg { display:block; width:100%; stroke:none; }
+.code-art text { font:13px ui-monospace,monospace; white-space:pre; }
+.task-row,.author,.replied,.filename { display:flex; align-items:center; gap:6px; font-size:13px; line-height:1.45; }
+.task-row { justify-content:space-between; }
+.author { color:var(--muted); }
+.author b { color:var(--ink); font-size:14px; font-weight:600; }
+.author img { width:25px; height:25px; border-radius:50%; background:#fff; }
+.replied { color:var(--mint); gap:4px; font-weight:550; }
+.replied svg { width:16px; stroke-width:2; }
+.handoff-copy strong { display:block; margin:12px 0 6px; font-size:clamp(17px,2.75cqw,22px); line-height:1.35; letter-spacing:-.02em; font-weight:640; }
+.handoff-copy p { text-wrap:pretty; color:var(--muted); font-size:clamp(14px,2.1cqw,16px); line-height:1.6; min-height:2lh; }
+.filename { margin-top:12px; color:var(--muted); font-size:13px; }
+.filename svg { width:16px; }
 .captures .zoom { position:static; margin:4cqw auto 0; width:fit-content; }
 @media (prefers-reduced-motion:no-preference) {
   .portrait { transition:transform .18s,box-shadow .18s; }
   @media (hover:hover) { .members button:hover .portrait { transform:translateY(-3px); } }
   .members button:active .portrait { transform:scale(.97); }
-  .chosen-route { stroke-dasharray:1; animation:trace-route .32s ease-out; }
-  @keyframes trace-route { from { stroke-dashoffset:1; } }
-  #task-receipt p { animation:reply-in .24s ease-out; }
-  @keyframes reply-in { from { opacity:.3; transform:translateY(4px); } }
+  .chosen-route { animation:trace-route .26s ease-out; }
+  @keyframes trace-route { from { opacity:.15; } }
+  .handoff-copy,.work-sample { animation:reply-in .24s ease-out; }
+  @keyframes reply-in { from { opacity:.45; transform:translateY(4px); } }
 }
-@container (max-width:580px) {
-  .team-map { width:90%; }
-  #task-receipt { width:min(92%,390px); padding:16px 18px; }
-  .member-name { gap:6px; }
+@container (max-width:620px) {
+  .english .handoff-copy p { min-height:3lh; }
+  .handoff-copy strong { margin-block:7px 4px; }
+  .filename { margin-top:7px; }
 }
-@container (max-width:440px) {
+@container (max-width:520px) {
   .studio-bar { padding:6px 8px 0 16px; font-size:13px; }
   .studio-bar span,.studio-bar button { gap:6px; }
   .studio-bar button { padding:0 9px; }
   .studio-bar svg { width:16px; }
-  .portrait { width:clamp(48px,16cqw,66px); border-width:3px; }
   .member-name { flex-direction:column; gap:0; }
-  .member-name span { font-size:13px; }
-  .members button { gap:10px; }
-  .studio .routes { margin-top:5px; }
-  #studio-view { padding-block:6cqw 7cqw; }
-  #task-receipt { width:100%; padding:16px 14px 14px; border-radius:12px; }
-  #task-receipt p { margin-top:10px; padding-top:10px; }
-  .english #task-receipt p { min-height:calc(2lh + 11px); text-wrap:balance; }
-  .task-row { gap:6px; }
-  .task-row > svg { width:16px; }
-  .replied { font-size:13px; gap:3px; }
-  .replied svg { width:16px; }
+  .members .handover { top:25%; }
+  .members button { gap:8px; }
+  #studio-view { padding-block:14px 18px; }
+  #task-receipt { grid-template-columns:minmax(0,1fr); gap:12px; padding:14px; }
+  .work-sample { width:min(100%,212px); margin:auto; }
+  .english .handoff-copy p { min-height:2lh; }
 }
-@media (max-width:500px) {
+@container (max-width:329px) {
+  .english .handoff-copy p { min-height:3lh; }
+  .task-row,.author,.replied { font-size:12px; gap:4px; }
+  .author img { width:20px; height:20px; }
+}
+@media (max-width:620px) {
   /* Keep the screenshot toggle in place when its accompanying copy changes. */
   #gallery-panel[aria-labelledby=view-studio] .tourHead p { min-height:2lh; }
 }
