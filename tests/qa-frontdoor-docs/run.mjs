@@ -198,6 +198,10 @@ for (const [i, title] of ["企业级多 Agent 多人类协作框架", "Enterpris
   const heading = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/)?.[1].replace(/<[^>]*>/g, "");
   check(heading === title, `${language} rendered homepage lost the visible slogan`);
   check(html.includes(`Agent Network — ${title}`), `${language} social preview lost the slogan`);
+  const tagline = html.match(/<\/h1>\s*<p\b[^>]*>([^<]+)<\/p>/)?.[1] ?? "";
+  const handoff = i === 0 ? /设计师.*开发.*Agent.*测试.*原对话/ : /designer.*developer.*agent.*tests.*same chat/i;
+  check(handoff.test(tagline) && !/Codex|Claude Code|AGY|OpenCode/.test(tagline), `${language} hero lost the team handoff`);
+  check(html.includes(`property="og:description" content="${tagline}"`), `${language} social preview lost the handoff`);
   for (const marker of ["Skills Hub", "Antigravity", "AGY", "#hub-secrets", "#team-rules", "#subscriptions"]) {
     check(html.includes(marker), `${language} rendered homepage lost ${marker}`);
   }

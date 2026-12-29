@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { useData } from 'vitepress'
 import HomeRouting from './HomeRouting.vue'
 import secretsArt from '../art/home-secrets.svg?inline'
@@ -214,26 +214,60 @@ const shots = computed(() => [
 const shot = computed(() => shots.value[tab.value])
 const isCapture = computed(() => captures.value[shot.value.id])
 const viewId = computed(() => shot.value.id + '-view')
+const primaryCount = 3
+const moreOpen = ref(false)
+const viewTabs = ref<HTMLElement>()
+const moreButton = ref<HTMLButtonElement>()
+const showCurrent = computed(() => tab.value >= primaryCount && !moreOpen.value)
+const extraIds = computed(() => shots.value.slice(primaryCount).map(item => 'view-' + item.id).join(' '))
+async function focusView(target: HTMLButtonElement) {
+  // Arrow keys can also reach a folded tab. Reveal it before moving focus.
+  if (!target.offsetWidth) {
+    moreOpen.value = true
+    await nextTick()
+  }
+  target.focus({ preventScroll: true })
+  target.scrollIntoView({ block: 'nearest' })
+}
+function toggleMore() {
+  if (moreOpen.value) return closeMore()
+  const target = viewTabs.value?.querySelectorAll('button')[Math.max(tab.value, primaryCount)]
+  if (target) focusView(target)
+}
+function closeMore() {
+  if (!moreOpen.value) return
+  moreOpen.value = false
+  moreButton.value?.focus({ preventScroll: true })
+}
+function chooseView(index: number) {
+  tab.value = index
+  if (index >= primaryCount) closeMore()
+  else moreOpen.value = false
+}
 function navigateGallery(event: KeyboardEvent) {
-  navigateButtons(event, event.currentTarget as HTMLElement, tab)
+  if (!viewTabs.value) return
+  const target = navigateButtons(event, viewTabs.value, tab)
+  if (target) focusView(target)
 }
 function navigateTeam(event: KeyboardEvent) {
   const group = (event.currentTarget as HTMLElement).parentElement
-  if (group) navigateButtons(event, group, memberIndex)
+  if (group) navigateButtons(event, group, memberIndex)?.focus()
 }
 function navigateButtons(event: KeyboardEvent, group: HTMLElement, current: typeof tab) {
-  const buttons = group.querySelectorAll('button')
+  const buttons = Array.from(group.querySelectorAll('button'))
   const count = buttons.length
   if (event.metaKey || event.ctrlKey || event.altKey) return
+  const focused = buttons.indexOf(event.target as HTMLButtonElement)
+  const index = focused < 0 ? current.value : focused
   switch (event.key) {
-    case 'ArrowLeft': current.value = (current.value + count - 1) % count; break
-    case 'ArrowRight': current.value = (current.value + 1) % count; break
+    case 'ArrowLeft': current.value = (index + count - 1) % count; break
+    case 'ArrowRight': current.value = (index + 1) % count; break
     case 'Home': current.value = 0; break
     case 'End': current.value = count - 1; break
     default: return
   }
   event.preventDefault()
-  buttons[current.value].focus()
+  return buttons[current.value]
 }
 function revealDemo(event: Event) {
   const details = event.currentTarget as HTMLDetailsElement
@@ -320,11 +354,20 @@ const voiceSteps = computed(() => [
       </div>
     </section>
     <section class="wrap tour" :aria-label="tr('工作台预览', 'Workspace preview')">
-      <div class="tabs" role="tablist" :aria-label="tr('切换工作台视图', 'Choose a workspace view')" @keydown="navigateGallery">
-        <button v-for="(item,i) in shots" :key="item.id" :id="'view-'+item.id" :title="item.title" role="tab"
-          aria-controls="gallery-panel" :aria-selected="tab===i" :tabindex="tab===i ? 0 : -1" @click="tab=i">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="item.icon"/></svg>
-          {{ item.label }}
+      <div class="tabs" :class="{ expanded: moreOpen }" @keydown="navigateGallery" @keydown.esc="closeMore">
+        <div ref="viewTabs" role="tablist" :aria-label="tr('切换工作台视图', 'Choose a workspace view')">
+          <button v-for="(item,i) in shots" :key="item.id" :id="'view-'+item.id" :title="item.title" role="tab"
+            :class="{ extra: i >= primaryCount }" aria-controls="gallery-panel"
+            :aria-selected="tab===i" :tabindex="tab===i ? 0 : -1" @click="chooseView(i)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="item.icon"/></svg>
+            {{ item.label }}
+          </button>
+        </div>
+        <button ref="moreButton" class="more-views" :class="{ current: showCurrent }"
+          :aria-label="showCurrent ? tr('更多视图，当前为', 'More views, currently ') + shot.label : undefined"
+          :aria-controls="extraIds" :aria-expanded="moreOpen" @click="toggleMore">
+          {{ showCurrent ? shot.label : moreOpen ? tr('收起', 'Less') : tr('更多', 'More') }}
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
         </button>
       </div>
       <div id="gallery-panel" role="tabpanel" :aria-labelledby="'view-'+shot.id" tabindex="0">
@@ -840,7 +883,7 @@ h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26
 .driver a { padding-block:6px; }
 .parts article > a,.prompt-actions { margin-top:auto; display:flex; min-height:42px; align-items:center; }
 .prompt-actions { flex-wrap:wrap; gap:4px 14px; }
-.parts button { min-height:42px; gap:8px; border:1px solid var(--hair); border-radius:6px; padding:7px 12px; text-align:left; line-height:1.4; }
+.parts button { min-width:44px; min-height:44px; justify-content:center; gap:8px; border:1px solid var(--hair); border-radius:6px; padding:7px 12px; text-align:left; line-height:1.4; }
 .parts [data-copy]:hover { border-color:var(--blue); }
 .parts .show-task { color:var(--muted); border-color:transparent; padding-inline:2px; font-weight:500; }
 .parts .show-task:hover { color:var(--blue); text-decoration:underline; }
@@ -864,6 +907,8 @@ h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26
 .split { padding:clamp(56px,6vw,92px) 0; }
 .tour svg { width:20px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; flex:none; }
 .tabs { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:3px; padding:5px; background:var(--soft); border-radius:14px; }
+.tabs [role=tablist] { display:grid; grid-area:1 / 1 / 2 / -1; grid-template-columns:inherit; gap:inherit; }
+.tabs .more-views { display:none; }
 .tabs button,summary { display:flex; align-items:center; justify-content:center; gap:9px; font-weight:550; min-height:44px; }
 .tabs button { color:var(--muted); border-radius:10px; padding-block:10px; font-size:clamp(14px,1.25vw,16px); line-height:1.35; }
 .tabs button:hover { color:var(--blue); }
@@ -1177,11 +1222,17 @@ details[open] summary svg:last-child { transform:rotate(180deg); }
   .capabilities .go { grid-area:1 / 3; align-self:center; }
   .capabilities h2 { grid-column:2; margin:0; font-size:17px; }
   .capabilities p { grid-column:2 / 4; font-size:14px; }
-  .tabs { grid-template-columns:repeat(12,minmax(0,1fr)); gap:2px; padding:4px; background:var(--soft); border:0; border-radius:12px; }
-  .tabs button { grid-column:span 3; padding:0; margin:0; border:1px solid transparent; border-radius:8px; font-size:14px; }
-  .tabs button:nth-child(-n+3) { grid-column:span 4; }
-  .tabs button[aria-selected=true] { background:var(--paper); border-color:var(--hair); box-shadow:0 2px 4px #191d2710; }
-  .tabs button svg { display:none; }
+  .tabs { grid-template-columns:repeat(4,minmax(0,1fr)); gap:2px; padding:4px; border-radius:12px; }
+  .tabs button { padding:0; border:1px solid transparent; border-radius:8px; font-size:clamp(12px,3.6vw,14px); -webkit-tap-highlight-color:transparent; }
+  .tabs button:active { color:var(--blue); background:var(--paper); }
+  .network .tabs button:focus-visible { outline-offset:-2px; }
+  .tabs button:nth-child(4) { grid-column:1; }
+  .tabs .extra { scroll-margin-bottom:12px; }
+  .tabs:not(.expanded) .extra,.tabs [role=tab] svg { display:none; }
+  .tabs .more-views { display:flex; grid-area:1 / 4; align-self:start; flex-direction:row; gap:2px; }
+  .more-views svg { width:14px; }
+  .more-views[aria-expanded=true] svg { transform:rotate(180deg); }
+  .tabs button:is([aria-selected=true],.current) { color:var(--blue); background:var(--paper); border-color:var(--hair); box-shadow:0 2px 4px #191d2710; }
   .tourHead h2 { margin-top:6px; }
   .tourHead p { font-size:15px; line-height:1.65; }
   .host-modes button { font-size:14px; }
@@ -1201,7 +1252,7 @@ details[open] summary svg:last-child { transform:rotate(180deg); }
   .wrap { width:calc(100% - 40px); }
   .opening { padding:16px 0 24px; gap:15px; }
   h1 { margin:12px 0; }
-  .pitch p { font-size:15px; line-height:1.55; text-wrap:pretty; }
+  .pitch p { font-size:15px; line-height:1.55; }
   .signature { font-size:13px; }
   .signature span { width:16px; height:16px; }
   .choices { margin-top:16px; gap:10px; font-size:14px; }

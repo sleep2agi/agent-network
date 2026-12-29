@@ -7,7 +7,7 @@ title: Agent Network
 hero:
   name: Agent Network
   text: Enterprise Multi-Agent & Multi-Human Framework
-  tagline: Send a task from your phone. Codex checks logs, Claude Code fixes the code, AGY reviews the UI and OpenCode runs tests. Results come back to the same chat.
+  tagline: A designer shares a mockup. A developer builds it. An agent runs the tests and posts the results in the same chat.
 ---
 
 <script setup>
