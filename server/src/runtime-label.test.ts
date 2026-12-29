@@ -14,6 +14,9 @@ describe("session runtime projection", () => {
     expect(normalizeSessionRuntime("agent-node:antigravity")).toBe("antigravity-acp");
     expect(normalizeSessionRuntime("agent-node:antigravity-acp")).toBe("antigravity-acp");
     expect(normalizeSessionRuntime("agent-node:antigravity-sdk")).toBe("antigravity-acp");
+    expect(normalizeSessionRuntime("agent-node:pi")).toBe("pi-cli");
+    expect(normalizeSessionRuntime("agent-node:pi-cli")).toBe("pi-cli");
+    expect(normalizeSessionRuntime("agent-node:pi-coding-agent")).toBe("pi-cli");
     expect(normalizeSessionRuntime("claude-code")).toBe("claude-code-cli");
   });
   test("does not invent unknown runtimes", () => {
@@ -21,6 +24,7 @@ describe("session runtime projection", () => {
     expect(normalizeSessionRuntime("agent-node:codex-app-server-evil")).toBeNull();
     expect(normalizeSessionRuntime("agent-node:grok-build-cli-preview")).toBeNull();
     expect(normalizeSessionRuntime("agent-node:antigravity-evil")).toBeNull();
+    expect(normalizeSessionRuntime("agent-node:pi-evil")).toBeNull();
     expect(normalizeSessionRuntime(null)).toBeNull();
   });
 });

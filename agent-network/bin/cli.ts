@@ -3809,6 +3809,7 @@ function detectInstalledPackages() {
     commhubServer: detectCommandVersion("commhub-server", "commhub-server", "global"),
     claude: detectCommandVersion("claude", "claude CLI"),
     codex: detectCommandVersion("codex", "codex CLI"),
+    pi: detectCommandVersion("pi", "pi CLI"),
     // Bun 不是「可选运行时」,它是本机跑 hub 的硬前置:`anet hub start` 在
     // 缺 bun/bunx 时直接 process.exit(1)(见 hub start 里的前置校验)。
     // 此前自报里完全不提它,用户只能撞上去才知道 —— 这正是本次要修的。
@@ -3982,6 +3983,7 @@ async function setupCommand() {
         name: `claude-agent-sdk — Claude Agent SDK${isInstalled(versions.agentNode) ? "（已就绪 ✅）" : "（需要安装 agent-node）"}`,
         value: "claude-agent-sdk",
       },
+      { name: `pi-cli — Pi Coding Agent${isInstalled(versions.agentNode) && isInstalled(versions.pi) ? "（已就绪 ✅）" : "（需要安装 agent-node + pi CLI）"}`, value: "pi-cli" },
     ],
   });
 
@@ -4005,9 +4007,10 @@ async function setupCommand() {
   if (runtimeSelections.includes("grok-build-acp") && !isInstalled(versions.agentNode) && !runtimeSelections.includes("grok-build-cli")) {
     addPackage("@sleep2agi/agent-node");
   }
-  if (runtimeSelections.includes("antigravity-acp") && !isInstalled(versions.agentNode) && !runtimeSelections.includes("grok-build-cli")) {
+  if ((runtimeSelections.includes("antigravity-acp") || runtimeSelections.includes("pi-cli")) && !isInstalled(versions.agentNode) && !runtimeSelections.includes("grok-build-cli")) {
     addPackage("@sleep2agi/agent-node");
   }
+  if (runtimeSelections.includes("pi-cli") && !isInstalled(versions.pi)) addPackage("@mariozechner/pi-coding-agent");
   if (runtimeSelections.includes("grok-build-cli") && !isInstalled(versions.agentNode)) {
     addPackage("@sleep2agi/agent-node@preview");
   }
@@ -4047,9 +4050,10 @@ async function setupCommand() {
   if (runtimeSelections.includes("claude-code-cli")) {
     console.log(`  ${isInstalled(verified.claude) ? "✅" : "❌"} ${formatDetectedVersion(verified.claude)}`);
   }
-  if (runtimeSelections.includes("codex-sdk") || runtimeSelections.includes("claude-agent-sdk") || runtimeSelections.includes("grok-build-acp") || runtimeSelections.includes("grok-build-cli") || runtimeSelections.includes("antigravity-acp")) {
+  if (runtimeSelections.includes("codex-sdk") || runtimeSelections.includes("claude-agent-sdk") || runtimeSelections.includes("grok-build-acp") || runtimeSelections.includes("grok-build-cli") || runtimeSelections.includes("antigravity-acp") || runtimeSelections.includes("pi-cli")) {
     console.log(`  ${isInstalled(verified.agentNode) ? "✅" : "❌"} ${formatDetectedVersion(verified.agentNode)}`);
   }
+  if (runtimeSelections.includes("pi-cli")) console.log(`  ${isInstalled(verified.pi) ? "✅" : "❌"} ${formatDetectedVersion(verified.pi)}`);
   if (runtimeSelections.includes("codex-sdk")) {
     console.log(`  ${isInstalled(verified.codex) ? "✅" : "❌"} ${formatDetectedVersion(verified.codex)}`);
   }
@@ -4854,6 +4858,7 @@ function checkRuntimeDependency(
     console.warn(`[anet] Warning: agy (Antigravity CLI) not found in PATH.`);
     console.warn(`[anet] Install first: curl -fsSL https://antigravity.google/cli/install.sh | bash`);
   }
+  if (runtime === "pi-cli" && !commandExists(piCliBinary())) for (const l of piMissingCliWarningLines()) console.warn(l);
   // RFC-030 — codex-app-server (codex TUI bridge) runs a standalone
   // `codex app-server`, so it needs the `codex` CLI on PATH (same binary
   // as codex-sdk, but the app-server subcommand). agent-node itself is
@@ -6742,6 +6747,7 @@ function createRuntimeChoices() {
     { value: "grok-build-acp", name: "grok-build-acp — Grok（推荐 / default：headless ACP）, 复用 `grok` CLI 登录态" },
     { value: "antigravity-acp", name: "antigravity-acp — Google Antigravity（headless ACP）, 复用 `agy` 的 Google 登录态（版本钉 1.5.13）" },
     { value: "opencode-cli", name: "opencode-cli — 公版 OpenCode CLI, Anthropic/OpenAI preset (RFC-029)" },
+    { value: "pi-cli", name: "pi-cli — Pi Coding Agent (@mariozechner/pi-coding-agent), 通过 `pi --mode json` 运行" },
     // Owner decision 2026-09-25: Grok co-presence is experimental — listed last,
     // behind the default ACP choice, with its limitations on the same line.
     { value: "grok-build-cli", name: `grok-build-cli — Grok 共存 TUI（实验性 / experimental）— ${GROK_COPRESENCE_EXPERIMENTAL_NOTE_ZH}` },
@@ -6812,7 +6818,7 @@ async function createInteractiveCommand() {
 
 This wizard creates one agent node for this project:
   - node config: .anet/nodes/<node-name>/config.json
-  - runtime: claude-agent-sdk / claude-code-cli / codex-sdk / codex-app-server / grok-build-acp / grok-build-cli / opencode-cli / antigravity-acp
+  - runtime: claude-agent-sdk / claude-code-cli / codex-sdk / codex-app-server / grok-build-acp / grok-build-cli / opencode-cli / antigravity-acp / pi-cli
   - optional Telegram channel: text + images from an allowlist user
 `);
 
@@ -6867,6 +6873,7 @@ This wizard creates one agent node for this project:
     console.log(`[anet] 请确保已安装并登录 Antigravity CLI: agy acp --login（版本钉 1.5.13）`);
   } else if (pickedRuntime === "opencode-cli") {
     await configureOpencodeRuntime(opts, true);
+  } else if (pickedRuntime === "pi-cli") { opts.runtime = "pi-cli"; console.log(`[anet] 请确保已安装 Pi CLI (${PI_CLI_INSTALL_CMD}) 并配置对应 Provider API Key 或登录`);
   } else {
     // claude-agent-sdk — flow continues into vendor + model picker.
     const sel = await selectVendorAndModel();
@@ -7075,7 +7082,7 @@ async function createCommand(idOverride?: string) {
       console.error(`\n  ❌ --batch 与 --runtime 不能同用。`);
       console.error(`\n     --batch 多节点向导的运行时只能来自内置 vendor 预设`);
       console.error(`     (claude-agent-sdk / claude-code-cli / codex-sdk),它无法表达`);
-      console.error(`     opencode-cli、grok-build-acp、grok-build-cli、codex-app-server、antigravity-acp。`);
+      console.error(`     opencode-cli、grok-build-acp、grok-build-cli、codex-app-server、antigravity-acp、pi-cli。`);
       console.error(`\n     要指定这些运行时,去掉 --batch,按单节点创建:`);
       console.error(`       anet node create <name> --runtime <runtime>\n`);
       process.exit(1);
@@ -7087,7 +7094,7 @@ async function createCommand(idOverride?: string) {
   const id = idOverride || args[1];
   if (!id) return createInteractiveCommand();
   if (id.startsWith("--")) {
-    console.error("Usage: anet node create <node-name> [--runtime claude-agent-sdk|claude-code-cli|codex-sdk|codex-app-server|grok-build-acp|grok-build-cli|opencode-cli|antigravity-acp] [--model ...] [--tools ...]");
+    console.error("Usage: anet node create <node-name> [--runtime claude-agent-sdk|claude-code-cli|codex-sdk|codex-app-server|grok-build-acp|grok-build-cli|opencode-cli|antigravity-acp|pi-cli] [--model ...] [--tools ...]");
     console.error("Or run fully interactive: anet node create");
     process.exit(1);
   }
@@ -7141,14 +7148,7 @@ async function createCommand(idOverride?: string) {
   const explicitRuntime = opts.runtime
     ? runtimeForExecution(opts.runtime, "create node")
     : undefined;
-  const runtimeAlreadyExplicit = explicitRuntime === "claude-agent-sdk"
-    || explicitRuntime === "claude-code-cli"
-    || explicitRuntime === "codex-sdk"
-    || explicitRuntime === "codex-app-server"
-    || explicitRuntime === "grok-build-acp"
-    || explicitRuntime === "grok-build-cli"
-    || explicitRuntime === "opencode-cli"
-    || explicitRuntime === "antigravity-acp";
+  const runtimeAlreadyExplicit = Boolean(explicitRuntime);
 
   // #133 selectRuntime — runtime-first, exported as a helper so create paths
   // (interactive single / batch wizard / sci-team demo) can share the picker.
@@ -7195,6 +7195,7 @@ async function createCommand(idOverride?: string) {
     console.log("[anet] 请确保已安装并登录 Antigravity CLI: agy acp --login（版本钉 1.5.13，不跟随自动升级）");
   } else if (opts.runtime === "opencode-cli") {
     await configureOpencodeRuntime(opts, Boolean(process.stdin.isTTY));
+  } else if (opts.runtime === "pi-cli") { console.log(`[anet] 请确保已安装 Pi CLI (${PI_CLI_INSTALL_CMD}) 并配置对应 Provider API Key 或登录`);
   } else {
     // Either claude-agent-sdk (explicit / picker-default) or undefined runtime
     // — fall through to vendor selection. credAlreadyProvided also skips since
@@ -8156,13 +8157,12 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
   }
 
   if (
+    isAgentNodeLaunchRuntime(runtime) ||
     runtime === "codex-sdk" ||
     runtime === "codex-app-server" ||
     runtime === "claude-agent-sdk" ||
-    runtime === "grok-build-acp" ||
-    runtime === "grok-build-cli" ||
-    runtime === "opencode-cli" ||
-    runtime === "antigravity-acp"
+    runtime === "grok-build-acp" || runtime === "grok-build-cli" ||
+    runtime === "opencode-cli" || runtime === "antigravity-acp" || runtime === "pi-cli"
   ) {
     // spawn agent-node
     const agentArgs = [
@@ -20385,6 +20385,8 @@ function findExtractedAgentNodePayloads(): { path: string; uid: number; mode: nu
   return out;
 }
 
+import { isAgentNodeLaunchRuntime, PI_CLI_INSTALL_CMD, piCliBinary, piMissingCliWarningLines, probePiCli } from "../src/pi-runtime-cli";
+
 async function doctorCommand() {
   const fix = args.includes("--fix");
   console.log(`\nanet doctor — System Diagnostic${fix ? " (auto-fix mode)" : ""}\n`);
@@ -20685,6 +20687,9 @@ async function doctorCommand() {
   const cliVer = (cmd: string) => formatCliVersion(String(execSync(cmd, { stdio: "pipe" })));
   try { check("Claude Code CLI", true, cliVer("claude --version")); } catch { warning("Claude Code CLI", "not found (needed for claude-code-cli runtime)"); }
   try { check("Codex CLI", true, cliVer("codex --version")); } catch { warning("Codex CLI", "not found (needed for codex-sdk runtime)"); }
+  const piProbe = probePiCli();
+  if (piProbe.installed) check("Pi CLI", true, piProbe.detail);
+  else warning("Pi CLI", piProbe.detail);
   // #514 — existing nodes that already share one codex login are warned, never
   // refused; doctor is where an operator sees all such groups at once. Reads
   // only the published 8-hex fingerprint files (#1918), never a credential.

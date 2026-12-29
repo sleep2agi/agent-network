@@ -74,6 +74,8 @@ const RUNTIME_LABEL_ALIASES: Readonly<Record<string, string>> = {
   antigravity: "antigravity-acp",
   "antigravity-cli": "antigravity-acp",
   agy: "antigravity-acp",
+  pi: "pi-cli",
+  "pi-coding-agent": "pi-cli",
   "codex-app-server-sdk": "codex-app-server",
   "grok-build-cli-sdk": "grok-build-cli",
 };
@@ -84,7 +86,7 @@ const AMBIGUOUS_RUNTIME_LABELS: Readonly<Record<string, readonly string[]>> = {
   "grok-sdk": ["grok-build-acp", "grok-build-cli"],
 };
 
-type RuntimeFamily = "claude" | "codex" | "grok" | "opencode" | "antigravity";
+type RuntimeFamily = "claude" | "codex" | "grok" | "opencode" | "antigravity" | "pi";
 
 function runtimeFamily(raw: string | null | undefined): RuntimeFamily | null {
   if (!raw) return null;
@@ -95,6 +97,7 @@ function runtimeFamily(raw: string | null | undefined): RuntimeFamily | null {
   if (v === "grok-build-acp" || v === "grok-build-cli" || v === "grok-sdk" || v === "grok-build-cli-sdk" || v === "grok") return "grok";
   if (v === "opencode-cli" || v === "opencode-sdk" || v === "opencode") return "opencode";
   if (v === "antigravity-acp" || v === "antigravity-sdk" || v === "antigravity" || v === "antigravity-cli" || v === "agy") return "antigravity";
+  if (v === "pi-cli" || v === "pi" || v === "pi-coding-agent") return "pi";
   return null;
 }
 
@@ -276,6 +279,13 @@ export function sessionContractForRuntime(runtime: string): SessionContract {
       mode: "unsupported",
       runtime,
       detail: "Antigravity (agy) has no independent session fork API. The cloned node starts a fresh session and receives a conversation handoff summary instead of reusing the source conversation id.",
+    };
+  }
+  if (runtime === "pi-cli") {
+    return {
+      mode: "unsupported",
+      runtime,
+      detail: "Pi Coding Agent (pi-cli) starts a fresh session when cloned instead of reusing the source conversation id.",
     };
   }
   return {

@@ -21,7 +21,8 @@ export type RuntimeName =
   | "grok-build-cli"
   | "opencode-cli"
   | "codex-app-server"
-  | "antigravity-acp";
+  | "antigravity-acp"
+  | "pi-cli";
 
 /** 一个 runtime 复用的是哪种**外部登录态**，而不是 API key。 */
 export type ReusedLogin = "claude" | "codex" | "grok" | "antigravity";
@@ -62,6 +63,7 @@ export const SUPPORTED_RUNTIME_NAMES: readonly RuntimeName[] = [
   "grok-build-cli",
   "opencode-cli",
   "antigravity-acp",
+  "pi-cli",
 ] as const;
 
 // Subset of Profile fields this helper inspects. Keeping it narrow so
@@ -110,6 +112,8 @@ function canonicalizeRuntime(runtime: string): RuntimeName | undefined {
   // `opencode` (short), `opencode-cli` (canonical, matches
   // claude-code-cli precedent).
   if (runtime === "opencode" || runtime === "opencode-cli") return "opencode-cli";
+  // Pi Coding Agent (`@mariozechner/pi-coding-agent` / `pi --mode json`).
+  if (runtime === "pi" || runtime === "pi-cli" || runtime === "pi-coding-agent") return "pi-cli";
   return undefined;
 }
 

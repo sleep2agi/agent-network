@@ -17,6 +17,9 @@ export function normalizeSessionRuntime(agent: unknown): string | null {
     antigravity: "antigravity-acp",
     "antigravity-acp": "antigravity-acp",
     "antigravity-sdk": "antigravity-acp",
+    pi: "pi-cli",
+    "pi-cli": "pi-cli",
+    "pi-coding-agent": "pi-cli",
   };
   if (exact[reported]) return exact[reported];
   if (agent === "http-api" || agent === "http" || agent === "api") return "http-api";
