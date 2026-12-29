@@ -12,6 +12,7 @@ A runtime runs tasks on the machine that holds your project. Start with a tool y
 | Use a team API provider | [Claude Agent SDK](#claude-agent-sdk) | An Anthropic Messages endpoint, model and credentials |
 | Run Antigravity with your Google account | [Antigravity](#antigravity) | A signed-in `agy` and a compatible release |
 | Reuse an OpenCode configuration | [OpenCode](#opencode) | A model, provider and compatible CLI version |
+| Run tasks with Pi and follow up in the same session | [Pi Coding Agent](#pi-cli) | The `pi` CLI and local model credentials |
 | Use Grok in the background or share a terminal | [Grok](#grok-build-acp) | A local Grok sign-in or supported service credentials |
 
 <span id="cheat-sheet"></span><span id="verified-vs-not"></span>
@@ -22,7 +23,7 @@ The [support matrix](/en/guide/support-matrix#verified-pairs) distinguishes the 
 Replace the bracketed values in this prompt and give it to an agent that can work on your project machine.
 :::
 
-> Create an ANet node on this machine using [Codex / Claude Code / AGY / OpenCode / Grok] and connect it to [my Hub URL]. Check the OS, CLI, node package and chosen tool for compatibility, then verify the account in use. Pause for me to sign in or grant additional permissions. Tell me the node name, send it a task from the client asking for the single word “connected”, and check that the reply arrives. Keep credentials private.
+> Create an ANet node on this machine using [Codex / Claude Code / AGY / OpenCode / Pi / Grok] and connect it to [my Hub URL]. Check the OS, CLI, node package and chosen tool for compatibility, then verify the account in use. Pause for me to sign in or grant additional permissions. Tell me the node name, send it a task from the client asking for the single word “connected”, and check that the reply arrives. Keep credentials private.
 
 The examples below assume you have [connected to a Hub](/en/guide/agent-node) on Linux or macOS. Choose one example and run it in a trusted project directory. Check who can send the node tasks before giving it access to files or commands.
 
@@ -84,6 +85,28 @@ anet node start researcher
 ## OpenCode {#opencode}
 
 `opencode-cli` defaults to V1, which supports background tasks and shared terminals. V2 only supports co-presence and requires explicit permission to use local tools. Check [OpenCode versions and permissions](/en/guide/opencode) before installing a second CLI. Avoid overwriting a working V1 installation. The [support matrix](/en/guide/support-matrix#verified-pairs) covers connections to an existing V2 service on Windows.
+
+## Pi Coding Agent {#pi-cli}
+
+Support for `pi-cli` starts with `agent-node@2.5.13` and `agent-network@2.3.13`. Once both packages are published to npm, install these versions or later.
+
+Install Pi under the operating system account that runs the node. `anet doctor` runs `pi --version` to check that the CLI is available.
+
+```bash
+npm i -g @mariozechner/pi-coding-agent
+anet doctor
+```
+
+Pi can reuse your local credentials in `~/.pi/agent/auth.json` or read your model provider’s API key from the node process’s environment. Your provider’s rates apply. ANet adds no markup.
+
+Select **Pi** in the ANet client’s new node wizard, or run these commands. The `--runtime` flag also accepts `pi` and `pi-coding-agent`.
+
+```bash
+anet node create my-pi --runtime pi-cli
+anet node start my-pi
+```
+
+ANet runs `pi --mode json` to stream Pi’s thinking updates and tool progress to the client. You can stop the current task at any time. When you follow up in the same chat, ANet uses `--session` to resume the existing Pi session.
 
 ## Grok {#grok-build-acp}
 

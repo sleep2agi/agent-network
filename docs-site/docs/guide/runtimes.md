@@ -12,6 +12,7 @@ Runtime 决定谁在项目电脑上执行任务。先选你已登录的工具，
 | 让团队使用统一的 API 服务 | [Claude Agent SDK](#claude-agent-sdk) | 兼容 Anthropic Messages 的接口、模型和凭据 |
 | 用 Google 账号运行反重力 | [Antigravity](#antigravity) | 已登录的 `agy` 和支持这个选项的版本 |
 | 复用 OpenCode 的配置 | [OpenCode](#opencode) | 模型、服务商和匹配的 CLI 版本 |
+| 用 Pi 执行任务并接着上次的会话追问 | [Pi Coding Agent](#pi-cli) | `pi` CLI 和本机模型凭据 |
 | 在后台用 Grok 或与人共享终端 | [Grok](#grok-build-acp) | 本机 Grok 登录或受支持的服务凭据 |
 
 <span id="取舍-cheat-sheet"></span><span id="已验证-vs-未验证"></span>
@@ -22,7 +23,7 @@ Runtime 决定谁在项目电脑上执行任务。先选你已登录的工具，
 把下面这段发给能操作项目电脑的 Agent，将方括号里的内容换成你的选择。
 :::
 
-> 请在这台电脑上用 [Codex / Claude Code / AGY / OpenCode / Grok] 建一个 ANet 节点，连接 [我的 Hub 地址]。先确认系统、CLI、节点程序和所选工具是否匹配，再检查当前账号。遇到登录或扩大权限时等我操作。完成后告诉我节点名，在客户端发一条只回复「已连接」的任务，确认我能收到回信。不要显示凭据。
+> 请在这台电脑上用 [Codex / Claude Code / AGY / OpenCode / Pi / Grok] 建一个 ANet 节点，连接 [我的 Hub 地址]。先确认系统、CLI、节点程序和所选工具是否匹配，再检查当前账号。遇到登录或扩大权限时等我操作。完成后告诉我节点名，在客户端发一条只回复「已连接」的任务，确认我能收到回信。不要显示凭据。
 
 以下命令适合已经[连接 Hub](/guide/agent-node)的 Linux 或 macOS 用户。请选择一个例子，在可信项目目录中执行。授权前确认谁能向该节点发任务，尤其是需要读写文件或执行命令时。
 
@@ -84,6 +85,28 @@ anet node start researcher
 ## OpenCode {#opencode}
 
 `opencode-cli` 默认走 V1，可在后台运行或共享终端。V2 只支持共存，必须明确同意开放本机工具。先按 [OpenCode 版本与权限](/guide/opencode)核对程序，不要覆盖正在工作的 V1。Windows 上可连接已有的本机 V2 服务，具体条件见[支持矩阵](/guide/support-matrix#verified-pairs)。
+
+## Pi Coding Agent {#pi-cli}
+
+`pi-cli` 从 `agent-node@2.5.13` 和 `agent-network@2.3.13` 起支持。两个版本发布到 npm 后，请安装这两个版本或更高版本。
+
+在运行节点的系统账号下安装 Pi。`anet doctor` 会调用 `pi --version` 检查 CLI 是否可用。
+
+```bash
+npm i -g @mariozechner/pi-coding-agent
+anet doctor
+```
+
+Pi 可复用本机 `~/.pi/agent/auth.json` 中的登录凭据，也可从节点进程的环境变量读取模型服务商的 API Key。ANet 不加价，模型用量按服务商的规则计费。
+
+在 ANet 客户端的新建节点向导中选择 **Pi**，或运行以下命令（`--runtime` 也接受 `pi` 和 `pi-coding-agent`）：
+
+```bash
+anet node create my-pi --runtime pi-cli
+anet node start my-pi
+```
+
+ANet 通过 `pi --mode json` 接收 Pi 返回的思考片段和工具调用进度，实时显示在客户端。你可以随时停止当前任务。在同一对话里追问时，ANet 会用 `--session` 续接已有的 Pi 会话。
 
 ## Grok {#grok-build-acp}
 
