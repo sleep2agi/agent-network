@@ -337,6 +337,7 @@ import { SIDE_THREAD_FEATURE_FLAG, SideThreadCoordinator, SideThreadPortRegistry
 import { handleSideThreadHttpRequest } from "./side-thread-http.js";
 import { handlePlanRestRequest } from "./plan-rest.js";
 import { handlePlanGatewayRequest } from "./plan-gateway.js";
+import { handleHubExportImportRequest, MAX_HUB_BUNDLE_BYTES } from "./hub-export-import.js";
 import { getHubCapabilities, isCloudMode, normalizeCloudRegisterFailure, resolveDefaultNetworkId, sharedCloudRegisterRateLimiter, verifyCloudTurnstile } from "./cloud-onboarding.js";
 import { releaseExpiredHolds } from "./plan-ledger.js";
 import { isPlanEnabled } from "./plan-schema.js";
@@ -2685,6 +2686,8 @@ const served = Bun.serve({
     }
     const url = new URL(rawReq.url, `http://localhost:${PORT}`);
     const isUploadRelayPut = rawReq.method === "PUT" && UPLOAD_RELAY_PUT_PATH_RE.test(url.pathname);
+    const isHubImportPost = rawReq.method === "POST" && url.pathname === "/api/hub/import";
+    const routeMaxRequestBytes = isHubImportPost ? MAX_HUB_BUNDLE_BYTES : MAX_REQUEST_CONTENT_LENGTH;
     let bodyLimitExceeded = false;
     let cappedRawReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     let req: Request = rawReq;
@@ -2693,7 +2696,7 @@ const served = Bun.serve({
       const rawCl = rawReq.headers.get("content-length");
       if (rawCl !== null) {
         const declaredCl = Number(rawCl);
-        if (Number.isFinite(declaredCl) && declaredCl > MAX_REQUEST_CONTENT_LENGTH) {
+        if (Number.isFinite(declaredCl) && declaredCl > routeMaxRequestBytes) {
           return recordRouteTiming(rawReq, performance.now(), await drainAndEarlyReject(rawReq, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 })));
         }
       }
@@ -2710,7 +2713,7 @@ const served = Bun.serve({
               }
               if (!value || value.byteLength === 0) return;
               seenBytes += value.byteLength;
-              if (seenBytes > MAX_REQUEST_CONTENT_LENGTH) {
+              if (seenBytes > routeMaxRequestBytes) {
                 bodyLimitExceeded = true;
                 controller.error(new PayloadTooLargeError());
                 return;
@@ -4670,6 +4673,21 @@ const served = Bun.serve({
     if (url.pathname === "/api/admin/cloud" || url.pathname.startsWith("/api/admin/cloud/")) {
       const cloudAdminToken = requestToken(req, { allowQueryToken: false });
       return withCors(req, await handleAdminCloudRequest({ req, url, rawToken: cloudAdminToken, db, resolveToken, isHubAdminCredential }));
+    }
+
+    if (url.pathname === "/api/hub/export" || url.pathname === "/api/hub/import") {
+      const bundleToken = requestToken(req, { allowQueryToken: false });
+      return withCors(req, await handleHubExportImportRequest({
+        req,
+        url,
+        rawToken: bundleToken,
+        hubVersion: SERVER_VERSION,
+        db,
+        resolveToken,
+        isHubAdminCredential,
+        logAudit,
+        clientIP: getClientIP(req, server),
+      }));
     }
 
     // ── V3: Admin APIs (require auth) ──
