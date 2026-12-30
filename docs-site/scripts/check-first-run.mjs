@@ -150,6 +150,10 @@ async function checkLegion(panel) {
 async function checkCases(page, english, mobile) {
   const cases = page.locator('.tour + #cases article')
   assert.equal(await cases.count(), 2)
+  const path = (english ? '/en' : '') + '/cases'
+  assert.equal(await page.locator('#cases-title a').getAttribute('href'), path)
+  assert.deepEqual(await cases.locator('a').evaluateAll(links => links.map(a => a.getAttribute('href'))),
+    [path + '#jizhiliu', path + '#internal-systems'])
   assert.match(await cases.first().innerText(), english ? /Jizhiliu[\s\S]*WeChat.*Channels/ : /机智流[\s\S]*公众号.*视频号.*日更/)
   assert.match(await cases.last().innerText(), english ? /listed company[\s\S]*internal systems/ : /某上市公司[\s\S]*内部系统/)
   const [a, b] = await cases.evaluateAll(items => items.map(item => item.getBoundingClientRect().toJSON()))
@@ -283,6 +287,20 @@ export async function checkFirstRun(browser, origin, shots) {
       await checkHeadline(page, !!lang)
       await checkGallery(page, width, colorScheme)
       await checkCases(page, !!lang, mobile)
+      await page.locator('.cases a[href$="#jizhiliu"]').click()
+      await page.waitForURL(origin + lang + '/cases#jizhiliu')
+      for (const id of ['jizhiliu', 'internal-systems']) {
+        await page.locator('.casebook nav a[href="#' + id + '"]').click()
+        const section = page.locator('.casebook section#' + id)
+        const options = section.getByRole('button')
+        await options.last().click()
+        assert.equal(await options.last().getAttribute('aria-pressed'), 'true')
+        assert.equal(await section.locator(id === 'jizhiliu' ? '.scenes p' : '.system li').count(), 3)
+        await shot(id)
+        await options.first().press('Enter')
+        assert.equal(await options.first().getAttribute('aria-pressed'), 'true')
+      }
+      await page.goto(origin + lang + '/')
       await page.locator('.pitch .more a[href="' + path + '"]').click()
       await page.locator('.start-paths[data-active="desktop"]').waitFor()
       await shot('desktop')

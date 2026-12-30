@@ -133,6 +133,7 @@ export default withMermaid(defineConfig({
           {
             text: '资源',
             items: [
+              { text: '应用案例', link: '/cases' },
               { text: 'SkillHub', link: '/skillhub/' },
               { text: '2027 共建', link: '/contributor' },
               { text: '社区与生态', link: '/community' },
@@ -240,6 +241,7 @@ export default withMermaid(defineConfig({
           {
             text: 'Resources',
             items: [
+              { text: 'Use cases', link: '/en/cases' },
               { text: 'SkillHub', link: '/en/skillhub/' },
               { text: 'Co-Build 2027', link: '/en/contributor' },
               { text: 'Community', link: '/en/community' },

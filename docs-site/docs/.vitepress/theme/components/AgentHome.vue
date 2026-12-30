@@ -559,7 +559,7 @@ const voiceSteps = computed(() => [
       </div>
     </section>
     <section id="cases" class="wrap cases" aria-labelledby="cases-title">
-      <h2 id="cases-title">{{ tr('应用案例', 'Use cases') }}</h2>
+      <h2 id="cases-title"><a :href="url('/cases')">{{ tr('应用案例', 'Use cases') }} <span aria-hidden="true">→</span></a></h2>
       <article>
         <svg viewBox="0 0 72 64" aria-hidden="true">
           <g transform="rotate(-9 30 31)">
@@ -573,7 +573,7 @@ const voiceSteps = computed(() => [
           </g>
         </svg>
         <div>
-          <h3>{{ tr('机智流', '机智流 (Jizhiliu)') }}</h3>
+          <h3><a :href="url('/cases#jizhiliu')">{{ tr('机智流', '机智流 (Jizhiliu)') }}</a></h3>
           <p>{{ tr('支持微信公众号和视频号日更。', 'Daily updates on WeChat Official Accounts and Channels.') }}</p>
         </div>
       </article>
@@ -586,7 +586,7 @@ const voiceSteps = computed(() => [
           <path d="m34 34 16 8 16-8M50 42v17" stroke="white"/>
         </svg>
         <div>
-          <h3>{{ tr('某上市公司', 'A publicly listed company') }}</h3>
+          <h3><a :href="url('/cases#internal-systems')">{{ tr('某上市公司', 'A publicly listed company') }}</a></h3>
           <p>{{ tr('用 ANet 搭建企业内部系统。', 'Building internal systems with ANet.') }}</p>
         </div>
       </article>
@@ -1109,9 +1109,14 @@ h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26
   border-top:1px solid var(--hair); padding-block:clamp(34px,4vw,52px);
 }
 .cases h2 { margin:0; font-size:clamp(23px,2vw,30px); }
-.cases article { display:flex; gap:20px; align-items:center; }
+.cases h2 a { display:inline-flex; align-items:center; gap:10px; min-height:44px; }
+.cases h2 span { color:var(--blue); font-size:.8em; }
+.cases article { position:relative; display:flex; gap:20px; align-items:center; }
 .cases svg { flex:none; width:clamp(54px,5vw,72px); fill:var(--paper); stroke:var(--ink); stroke-width:1.7; stroke-linejoin:round; stroke-linecap:round; }
 .cases h3 { color:var(--ink); font-size:19px; font-weight:620; line-height:1.45; }
+.cases article a::after { content:''; position:absolute; inset:0; border-radius:8px; }
+.cases article:hover a, .cases h2 a:hover { color:var(--blue); }
+.cases a:focus-visible { outline:2px solid var(--blue); outline-offset:4px; }
 .cases p { font-size:15px; line-height:1.65; color:var(--muted); margin-top:5px; text-wrap:pretty; }
 @media (max-width:1000px) {
   .cases { grid-template-columns:repeat(2,1fr); gap:22px 32px; }
