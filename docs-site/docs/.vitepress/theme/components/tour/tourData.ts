@@ -32,6 +32,7 @@ export const TOOLS: Record<Runtime, { name: string, prefix: string, models: stri
 
 export interface Turn {
   prompt: string
+  time?: string
   reply?: string
   waiting?: Waiting
   forwarded?: boolean

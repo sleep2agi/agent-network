@@ -11,6 +11,7 @@ const tour = useTour(props.lang, props.embedded)
 const { t } = tour
 const stage = ref<InstanceType<typeof TourStage>>()
 const replayId = ref(0)
+const showSteps = ref(false)
 const acts = [
   { id: 1, label: t('新建节点', 'New node') },
   { id: 2, label: t('发任务', 'Send task') },
@@ -95,14 +96,16 @@ watch(() => tour.act, async act => {
 </script>
 
 <template>
-  <component :is="embedded ? 'section' : 'main'" class="tour-page" :class="{ embedded }" :data-tour-lang="lang">
+  <component :is="embedded ? 'section' : 'main'" class="tour-page" :class="{ embedded, expanded: showSteps }" :data-tour-lang="lang">
     <div class="tour-wrap">
       <header v-if="!embedded" class="tour-hero">
         <div class="hero-copy">
           <h1>{{ t('在 ANet 发出第一条任务', 'Your first task in ANet') }}</h1>
           <p>{{ t('浏览器模拟 · 免登录，无需密钥，不访问本机文件。', 'Browser simulation · No login, API key or file access.') }}</p>
         </div>
-        <!-- Mode & Device Controls -->
+        <button class="steps-toggle" type="button" :aria-expanded="showSteps" aria-controls="tour-steps" @click="showSteps = !showSteps">
+          {{ t('模拟体验', 'Simulation') }} · {{ tour.act }}/4 <span aria-hidden="true">{{ showSteps ? '⌃' : '⌄' }}</span>
+        </button>
         <div class="hero-controls">
           <div class="seg-group" role="group" :aria-label="t('切换体验模式', 'Switch interaction mode')">
             <button
@@ -149,10 +152,10 @@ watch(() => tour.act, async act => {
       </header>
 
 
-      <nav v-if="!embedded" class="act-stepper" :aria-label="t('体验步骤', 'Tour steps')">
+      <nav v-if="!embedded" id="tour-steps" class="act-stepper" :aria-label="t('体验步骤', 'Tour steps')">
         <button v-for="item in acts" :key="item.id" type="button"
           :aria-current="tour.act === item.id ? 'step' : undefined" :disabled="tour.createStep === 'creating'"
-          :class="['act-step', { 'is-current': tour.act === item.id }]" @click="tour.jump(item.id)">
+          :class="['act-step', { 'is-current': tour.act === item.id }]" @click="tour.jump(item.id); showSteps = false">
           <span class="act-num">{{ item.id }}</span>
           <strong>{{ item.label }}</strong>
         </button>
@@ -165,12 +168,12 @@ watch(() => tour.act, async act => {
             <div><strong>{{ guide.title }}</strong><p>{{ guide.hint }}</p></div>
           </div>
           <div class="guide-bar-actions">
-            <button type="button" class="ctrl-btn" :disabled="tour.createStep === 'creating' || (tour.act === 1 && !tour.createStep)" @click="back">
-              ← {{ t('上一步', 'Back') }}
+            <button type="button" class="ctrl-btn" :aria-label="t('上一步', 'Back')" :disabled="tour.createStep === 'creating' || (tour.act === 1 && !tour.createStep)" @click="back">
+              ← <span>{{ t('上一步', 'Back') }}</span>
             </button>
             <button v-if="tour.act !== 4" type="button" class="ctrl-btn is-primary" :disabled="!tour.target"
               @click="stage?.advance()">{{ guide.action }} →</button>
-            <button type="button" class="ctrl-btn" @click="tour.replay(); replayId++">↺ {{ t('重播', 'Replay') }}</button>
+            <button type="button" class="ctrl-btn" :aria-label="t('重播', 'Replay')" @click="tour.replay(); replayId++">↺ <span>{{ t('重播', 'Replay') }}</span></button>
           </div>
         </section>
 
@@ -213,7 +216,7 @@ watch(() => tour.act, async act => {
   --an-violet: #7852af;
   --vp-c-brand-1: var(--an-brand);
   --vp-c-brand-soft: var(--an-tonal);
-  padding: 18px 0 52px;
+  padding: 12px 0 52px;
   color: var(--an-ink);
 }
 .dark .tour-page {
@@ -242,7 +245,8 @@ watch(() => tour.act, async act => {
   align-items: center;
 }
 .tour-hero, .guide-bar { justify-content: space-between; gap: 12px; }
-.tour-hero h1 { margin: 0; font-size: clamp(23px, 2.4vw, 30px); font-weight: 680; line-height: 1.28; letter-spacing: -.026em; }
+.steps-toggle { display: none; }
+.tour-hero h1 { margin: 0; font-size: clamp(21px, 2vw, 25px); font-weight: 680; line-height: 1.28; letter-spacing: -.026em; }
 .tour-hero p, .guide-bar p { color: var(--an-muted); margin: 3px 0 0; font-size: 13px; line-height: 1.5; }
 .hero-controls, .guide-bar-actions { gap: 8px; flex: none; }
 .guide-bar-actions { max-width: 100%; }
@@ -255,7 +259,7 @@ watch(() => tour.act, async act => {
 .ctrl-btn.is-primary { background: var(--an-brand); color: var(--an-on-brand); border-color: transparent; }
 .ctrl-btn:disabled { opacity: .49; cursor: not-allowed; }
 .tour-page :deep(button:focus-visible), .tour-page :deep(a:focus-visible) { outline: 2px solid var(--an-brand); outline-offset: 2px; }
-.act-stepper { display: flex; align-items: center; margin: 14px 0 11px; }
+.act-stepper { display: flex; align-items: center; margin: 8px 0; }
 .act-step { gap: 9px; min-width: 0; color: var(--an-muted); font-size: 14px; line-height: 1.35; }
 .act-step strong { font-weight: 550; }
 .act-step:not(:last-child) { flex: 1; }
@@ -275,7 +279,7 @@ watch(() => tour.act, async act => {
 .act-step.is-current .act-num { color: var(--an-on-brand); background: var(--an-brand); }
 .step-pill { color: var(--an-brand); background: var(--an-tonal); }
 .step-pill { padding: 0 10px; flex: none; font-variant-numeric: tabular-nums; }
-.guide-bar { min-height: 64px; padding: 10px 14px; margin-bottom: 12px; background: var(--an-canvas); border-radius: 14px; border: 1px solid var(--an-border); }
+.guide-bar { min-height: 54px; padding: 6px 12px; margin-bottom: 9px; background: var(--an-canvas); border-radius: 14px; border: 1px solid var(--an-border); }
 .guide-bar-copy { min-width: 0; overflow-wrap: anywhere; gap: 14px; font-size: 14px; line-height: 1.4; }
 .guide-bar-copy strong { font-weight: 650; }
 .guide-bar p { margin-top: 2px; }
@@ -285,22 +289,35 @@ watch(() => tour.act, async act => {
   .guide-bar { flex-wrap: wrap; }
 }
 @media (max-width: 720px) {
-  .tour-page { padding: 17px 0 36px; }
-  .tour-wrap { width: auto; margin: 0 12px; }
+  .tour-page { padding: 0 0 36px; }
+  .tour-wrap { width: auto; margin: 0 8px; }
+  .tour-hero { gap: 0; padding: 0 3px; }
+  .hero-copy { flex: 1; }
+  .tour-hero h1 { font-size: clamp(15px, 4vw, 18px); }
+  .steps-toggle { display: flex; align-items: center; gap: 6px; min-height: 44px; color: var(--an-brand); font-size: 12px; }
   .hero-controls { display: grid; width: 100%; grid-template-columns: 1.12fr 1fr; }
-  .seg-group { min-width: 0; }
+  .seg-group { min-width: 0; padding: 0 2px; }
   .seg-btn { flex: 1; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; padding: 6px 1px; min-height: 44px; }
-  .act-stepper { margin: 8px 0 9px; }
-  .act-step { flex: 1; justify-content: center; flex-direction: column; font-size: 12px; gap: 4px; position: relative; padding-top: 4px; min-height: 44px; }
-  .act-step:not(:last-child)::after { position: absolute; top: 17px; left: calc(50% + 18px); width: calc(100% - 36px); margin: 0; }
-  .guide-bar { align-items: stretch; flex-direction: column; padding: 10px; gap: 8px; }
-  .guide-bar-copy { gap: 8px; align-items: flex-start; }
-  .step-pill { min-width: 0; padding: 0; background: none; height: 21px; }
-  .guide-bar-actions { gap: 6px; }
-  .guide-bar-actions .ctrl-btn { flex: 1; display: inline-flex; align-items: center; justify-content: center; padding: 5px 2px; font-size: 12px; min-height: 44px; }
+  .act-stepper { margin: 8px 0; }
+  .act-step { flex: 1; justify-content: center; flex-direction: column; font-size: 12px; gap: 4px; position: relative; min-height: 48px; }
+  .act-step:not(:last-child)::after { position: absolute; top: 14px; left: calc(50% + 18px); width: calc(100% - 36px); margin: 0; }
+  .guide-bar { margin: 7px 0; padding: 4px 4px 4px 10px; flex-wrap: nowrap; gap: 4px; }
+  .guide-bar-copy { font-size: 13px; gap: 4px; }
+  .step-pill { display: none; }
+  .guide-bar-actions { gap: 2px; }
+  .guide-bar-actions .ctrl-btn { display: inline-flex; align-items: center; justify-content: center; padding: 4px 7px; font-size: 12px; min-height: 44px; min-width: 44px; }
+  .guide-bar-actions .ctrl-btn:not(.is-primary) { font-size: 18px; background: transparent; border: none; box-shadow: none; padding: 0; }
+  .guide-bar-actions .is-primary { max-width: 30vw; }
+  .tour-page:not(.embedded, .expanded) :is(.hero-copy p, .act-stepper, .guide-bar-copy p), .ctrl-btn span { display: none; }
+  .expanded .hero-copy { padding: 10px 0; }
+  .expanded .guide-bar, .embedded .guide-bar { flex-direction: column; padding: 10px; align-items: flex-start; }
+  .expanded .guide-bar-actions { align-self: flex-end; }
 }
 @media (max-width: 700px) and (min-height: 760px) {
-  .guided-phone .guide-bar { position: sticky; top: 48px; z-index: 2; box-shadow: 0 3px 8px #1f1a150d; }
+  .tour-page:not(.expanded) .guided-phone .guide-bar { position: sticky; top: 64px; z-index: 2; box-shadow: 0 3px 8px #1f1a150d; }
+}
+@media (max-width: 406px) {
+  .tour-page:not(.embedded) :deep(.frame-mobile) { width: calc(100% + 16px); margin-inline: -8px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .tour-page :deep(*), .tour-page :deep(*::before), .tour-page :deep(*::after) {
@@ -308,5 +325,16 @@ watch(() => tour.act, async act => {
     animation: none !important;
     scroll-behavior: auto !important;
   }
+}
+</style>
+
+<style>
+@media (min-width:768px) and (max-width:959px) {
+  .Layout:has(.tour-page:not(.embedded)) .VPNavBar .wrapper { padding-inline:14px; }
+  .Layout:has(.tour-page:not(.embedded)) .VPNavBarTitle .title { font-size:16px; letter-spacing:-.035em; }
+  .Layout:has(.tour-page:not(.embedded)) .VPNavBarTitle .logo { height:26px; margin-right:6px; }
+  .Layout:has(.tour-page:not(.embedded)) .VPNavBarSearch { padding-left:8px; }
+  .Layout:has(.tour-page:not(.embedded)) .VPNavBarMenu > a,
+  .Layout:has(.tour-page:not(.embedded)) .VPNavBarMenuGroup > button { padding-inline:clamp(4px,1vw - 4px,7px); font-size:13px; }
 }
 </style>

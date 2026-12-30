@@ -179,6 +179,32 @@ try {
       sc.mobile ? ['agents', 'tasks', 'org', 'scheduled', 'settings']
         : ['agents', 'tasks', 'scheduled', 'messages', 'server', 'org', 'studio', 'settings'])
     assert(await row('Architect').locator('img').evaluate(img => img.complete && img.naturalWidth > 0))
+    // Compare rendered client landmarks, not just labels or route names.
+    const frame = await page.locator('.stage-outer').boundingBox()
+    assert(frame.y + frame.height <= sc.height + 1, sc.name + ': simulator cut off before the bottom navigation')
+    const navBox = await page.locator('.navigation').boundingBox()
+    const roster = await page.locator('.roster').boundingBox()
+    assert.equal(sc.mobile ? navBox.height : navBox.width, sc.mobile ? 60 : 64)
+    if (!sc.mobile) assert.equal(roster.width, 310)
+    assert(await target('nav-agents').locator('use').evaluate(el => el.getBBox().width > 0))
+    const groups = page.locator('.group-head')
+    assert.deepEqual(await groups.locator('strong').allTextContents(), ['Ar', 'QA', 'Release'])
+    await groups.first().press('Enter')
+    assert.equal(await row('Architect').count(), 0)
+    await groups.first().click()
+    const groupBy = page.locator('.group-by select')
+    await groupBy.selectOption('server')
+    assert.deepEqual(await groups.locator('strong').allTextContents(), ['dev-linux', 'Mac mini'])
+    await groupBy.selectOption('flat')
+    assert.equal(await groups.count(), 0)
+    assert.equal(await page.locator('.emp-row').count(), 3)
+    await groupBy.selectOption('name')
+    if (sc.mobile) {
+      await page.locator('.steps-toggle').click()
+      assert.equal(await page.locator('.act-step:visible').count(), 4)
+      await page.locator('.steps-toggle').click()
+      await expectRing('add-employee')
+    }
     await target('nav-tasks').click()
     assert.equal(await page.locator('.board strong').count(), 4)
     await expectRing('nav-agents')
@@ -316,6 +342,15 @@ try {
     const reply = await replies.textContent()
     assert.match(reply, /^1\..*\n2\..*\n3\./)
     await expectRing('reply-menu')
+    assert.equal(await page.locator('.quote').textContent(), 'tester: ' + draft)
+    assert(await page.locator('.message-list').evaluate(el => {
+      const box = sel => el.querySelector(sel).getBoundingClientRect()
+      const own = box('.user-bubble .avatar'), agent = box('.agent-card .avatar')
+      const prompt = box('.user-bubble p'), reply = box('.agent-text')
+      return own.width === 36 && agent.width === 36 && own.left >= prompt.right && agent.right <= reply.left
+        && own.bottom > prompt.top && agent.bottom > reply.top
+    }), sc.name + ': message avatars must sit beside their own bubbles')
+    assert(await page.locator('.model-chip .glyph-codex use').evaluate(el => el.getBBox().width > 0))
     await shot('reply')
 
     // Exercise the real gesture, not just the coach. Forwarding sends the original

@@ -3,35 +3,61 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import TourChat from './TourChat.vue'
 import TourCreate from './TourCreate.vue'
 import { CHAT_TOOLS, DESKTOP_TABS, HOSTS, MOBILE_TABS, TOOLS, avatarFile, hostName, suggestName, type Agent } from './tourData'
-import type { Tour } from './useTour'
+import { TourIcon, avatarRing, type Tour } from './useTour'
 
 const { tour } = defineProps<{ tour: Tour }>()
 const { t } = tour
 const tabs = computed(() => tour.mobile ? MOBILE_TABS : DESKTOP_TABS)
-const schedule = { label: t('定时任务', 'Schedules'), icon: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 6v6h5' }
+const schedule = { label: t('定时任务', 'Schedules'), icon: 'time' }
 const navigation = {
-  agents: { label: t('Agent', 'Agents'), icon: 'M10 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM2 20a8 6 0 0 1 16 0ZM17 5a3 3 0 0 1 0 6m2 3q3 1 3 5' },
-  tasks: { label: t('任务', 'Tasks'), icon: 'M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1' },
+  agents: { label: t('Agent', 'Agents'), icon: 'people' },
+  tasks: { label: t('任务', 'Tasks'), icon: 'list' },
   scheduled: schedule,
-  messages: { label: t('消息', 'Messages'), icon: 'M7 19 3 21l1-5a10 9 0 1 1 3 3ZM8 11h.1m4 0h.1m4 0h.1' },
-  server: { label: t('服务器', 'Server'), icon: 'M4 6a8 4 0 1 1 16 0A8 4 0 1 1 4 6Zm0 0v12a8 4 0 0 0 16 0V6M4 12a8 4 0 0 0 16 0' },
-  org: { label: t('组织', 'Org'), icon: 'M3 4h6v6H3zM15 4h6v6h-6zM9 16h6v5H9zM6 10v3h12v-3M12 13v3' },
-  studio: { label: t('协同作战台', 'Studio'), icon: 'M2 12h5l3-9 4 18 3-9h5' },
-  settings: { label: t('设置', 'Settings'), icon: 'M9 5l1-3h4l1 3 3 1 3 1 1 3-2 2 1 4-2 3-4 0-1 3h-4l-1-3-4-1-2-3 1-3-2-3 2-3 3 .5ZM8 12a4 4 0 1 1 8 0 4 4 0 1 1-8 0Z' },
+  messages: { label: t('消息', 'Messages'), icon: 'newspaper' },
+  server: { label: t('服务器', 'Server'), icon: 'server' },
+  org: { label: t('组织', 'Org'), icon: 'git-network' },
+  studio: { label: t('协同作战台', 'Studio'), icon: 'pulse' },
+  settings: { label: t('设置', 'Settings'), icon: 'settings' },
 }
 const filters = { all: t('全部', 'All'), unread: t('未读', 'Unread'), working: t('进行中', 'In progress') }
 const working = (a: Agent) => a.turns.some(turn => turn.waiting)
 const status = (a: Agent) => working(a) ? t('工作中', 'Working') : t('在线', 'Online')
 const visibleAgents = computed(() => tour.agents.filter(agent => tour.filter === 'all'
   || (tour.filter === 'unread' ? agent.unread > 0 : working(agent))))
+const grouping = ref<'name' | 'server' | 'flat'>('name')
+const groupLabels = { name: t('名称前缀', 'Prefix'), server: t('服务器', 'Server'), flat: t('不分组', 'None') }
+const folded = ref(new Set<string>())
+function groupKey(a: Agent) {
+  if (grouping.value === 'flat') return ''
+  if (grouping.value === 'server') return hostName(a.host)
+  const prefix = a.alias.split(/[-_]/)[0]
+  return prefix && prefix !== a.alias ? prefix : a.alias.slice(0, 2)
+}
+const groups = computed(() => {
+  const byKey = new Map<string, Agent[]>()
+  for (const agent of visibleAgents.value) {
+    const key = groupKey(agent)
+    if (!byKey.has(key)) byKey.set(key, [])
+    byKey.get(key)!.push(agent)
+  }
+  return [...byKey]
+})
+watch(grouping, () => folded.value.clear())
+const announcement = t('群发消息', 'Broadcast')
+function zoom() {
+  if (document.fullscreenElement) return document.exitFullscreen()
+  const unavailable = () => tour.explain(t('全屏', 'Full screen'))
+  if (!stageRoot.value?.requestFullscreen) return unavailable()
+  stageRoot.value.requestFullscreen().catch(unavailable)
+}
 const inspector = ref<typeof CHAT_TOOLS[number]>()
 const tools = {
-  tasks: { label: t('任务', 'Tasks'), icon: 'M3 3h18v18H3zM7 12l4 4 6-9' },
+  tasks: { label: t('任务', 'Tasks'), icon: 'checkbox' },
   schedules: schedule,
-  rules: { label: t('规则', 'Rules'), icon: 'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14' },
-  skills: { label: t('技能', 'Skills'), icon: 'm9 5 2 6 6 2-6 2-2 6-2-6-6-2 6-2ZM18 1v8m-4-4h8' },
-  files: { label: t('文件', 'Files'), icon: 'M2 5h7l3 3h10v12H2zM2 10h20' },
-  logs: { label: t('日志', 'Logs'), icon: 'M5 2h10l4 4v16H5ZM9 11h6m-6 5h6' },
+  rules: { label: t('规则', 'Rules'), icon: 'book' },
+  skills: { label: t('技能', 'Skills'), icon: 'sparkles' },
+  files: { label: t('文件', 'Files'), icon: 'folder' },
+  logs: { label: t('日志', 'Logs'), icon: 'document-text' },
 }
 const board = [
   { label: t('需求池', 'Backlog'), name: '#104 · ' + t('核对发布清单', 'Review launch checklist'), agent: 'QA-Design' },
@@ -124,12 +150,17 @@ onMounted(() => {
 })
 onBeforeUnmount(() => observer?.disconnect())
 watch(() => [tour.guided, tour.target, tour.frame, tour.active, tour.createStep, tour.picking,
-  tour.filter, tour.form.runtime, tour.form.host, tour.matches], async () => {
+  tour.filter, tour.form.runtime, tour.form.host, tour.matches, grouping.value, folded.value.size], async () => {
+  if (tour.guided && tour.target === 'open-agent' && tour.destination) folded.value.delete(groupKey(tour.destination))
   await nextTick()
   positionSpotlight()
-  if (target && tour.target !== 'add-employee') {
-    target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }
+  if (!target || tour.target === 'add-employee') return
+  // A sticky submit button already has its own place. Scrolling it also shifts
+  // the form under the phone header and hides the current wizard step.
+  if (target.closest('footer')) {
+    const rect = target.getBoundingClientRect()
+    if (rect.bottom > window.innerHeight || rect.top < 64) stageRoot.value?.scrollIntoView({ block: 'nearest' })
+  } else target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 })
 
 // The guide activates the same control as a manual click. Only the phone gesture,
@@ -166,26 +197,41 @@ defineExpose({ advance })
   <div ref="stageRoot" class="stage-outer" :class="'frame-' + tour.frame" @scroll.capture="positionSpotlight" @toggle.capture="positionSpotlight">
     <div :class="tour.mobile ? 'mobile-shell' : 'desktop-window'" role="region"
       :aria-label="tour.mobile ? t('ANet 手机客户端模拟视图', 'ANet mobile simulator') : t('ANet 桌面客户端模拟窗口', 'ANet desktop simulator')">
-      <div v-if="tour.mobile" class="mobile-statusbar" aria-hidden="true">
-        <span>9:41</span><span class="mobile-notch" /><span>5G · 100%</span>
-      </div>
       <TourCreate v-if="tour.mobile && tour.createStep" :tour="tour" />
       <template v-else>
         <nav v-if="!tour.mobile || !tour.showingChat" :inert="!!tour.menu || tour.createStep === 'creating'" class="navigation"
           :aria-label="t('客户端导航栏', 'Client navigation')">
           <img v-if="!tour.mobile" src="/network/mark.svg" alt="ANet" />
-          <button v-for="key in tabs" :key="key" type="button" :title="navigation[key].label" :aria-label="navigation[key].label"
-            :data-tour-target="'nav-' + key" :aria-pressed="tour.tab === key" @click="tour.showTab(key)">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="navigation[key].icon" /></svg>
-            <span v-if="tour.mobile">{{ navigation[key].label }}</span>
-          </button>
+          <template v-for="key in tabs" :key="key">
+            <div v-if="key === 'settings' && !tour.mobile" class="rail-bottom">
+              <button type="button" :aria-label="t('切换引导教学', 'Toggle guide')" @click="tour.guided = !tour.guided"><TourIcon name="help-circle-outline" :size="18" /></button>
+              <button type="button" :aria-label="t('切换全屏', 'Toggle full screen')" @click="zoom"><TourIcon name="expand-outline" :size="18" /></button>
+              <span class="account" :title="t('示例账号', 'Demo account')">T</span>
+            </div>
+            <button type="button" :title="navigation[key].label" :aria-label="navigation[key].label"
+              :data-tour-target="'nav-' + key" :aria-pressed="tour.tab === key" @click="tour.showTab(key)">
+              <TourIcon :name="navigation[key].icon + (tour.tab === key ? '' : '-outline')" :size="tour.mobile ? 23 : 22" />
+              <span v-if="tour.mobile">{{ navigation[key].label }}</span>
+            </button>
+          </template>
+          <small v-if="!tour.mobile">{{ t('演示', 'DEMO') }}</small>
         </nav>
 
         <template v-if="tour.tab === 'agents'">
           <aside v-if="!tour.mobile || tour.list" class="roster" :inert="!!tour.menu || tour.createStep === 'creating'" :aria-label="t('Agent 列表', 'Agent list')">
             <header>
-              <strong>{{ tour.agents.length }} {{ t('个 agent', 'agents') }}</strong>
-              <button type="button" class="add-btn" data-tour-target="add-employee" :disabled="!!tour.createStep" :aria-label="t('新建节点', 'New node')" @click="tour.openCreate()">＋</button>
+              <button v-if="tour.mobile" type="button" class="account" :aria-label="t('示例账号', 'Demo account')" @click="tour.showTab('settings')">T</button>
+              <span class="count">{{ tour.agents.length }} {{ tour.mobile ? t('个', 'agents') : t('个 agent', 'agents') }}</span>
+              <button type="button" class="broadcast" :aria-label="announcement" @click="tour.explain(announcement)"><TourIcon name="megaphone-outline" :size="18" /></button>
+              <div class="roster-actions">
+                <label class="group-by">
+                  {{ tour.mobile ? '' : t('分组 · ', 'Group · ') }}{{ groupLabels[grouping] }} <TourIcon v-if="tour.mobile" name="chevron-down" :size="12" />
+                  <select v-model="grouping" :aria-label="t('分组方式', 'Group agents by')">
+                    <option v-for="(label, key) in groupLabels" :key="key" :value="key">{{ label }}</option>
+                  </select>
+                </label>
+                <button type="button" class="add-btn" data-tour-target="add-employee" :disabled="!!tour.createStep" :aria-label="t('新建节点', 'New node')" @click="tour.openCreate()"><TourIcon name="add-outline" :size="22" /></button>
+              </div>
             </header>
             <div class="roster-filters" role="group" :aria-label="t('会话筛选', 'Conversation filter')">
               <button v-for="(label, key) in filters" :key="key" type="button" :aria-pressed="tour.filter === key"
@@ -193,17 +239,27 @@ defineExpose({ advance })
             </div>
             <div class="roster-list">
               <p v-if="!visibleAgents.length" class="no-results">{{ tour.filter === 'unread' ? t('暂无未读消息', 'No unread messages') : t('暂无进行中的任务', 'No active tasks') }}</p>
-              <button v-for="agent in visibleAgents" :key="agent.alias" class="emp-row" type="button"
-                :data-agent="agent.alias" :data-tour-target="agent === tour.destination ? 'open-agent' : undefined"
-                :aria-pressed="tour.showingChat && agent === tour.active" @click="tour.openChat(agent)">
-                <span class="avatar" aria-hidden="true"><img :src="'/network/avatars/' + avatarFile(agent.alias)" alt="" /><i :class="{ working: working(agent) }" /></span>
-                <span class="agent-info">
-                  <strong>{{ agent.alias }}</strong>
-                  <small>{{ status(agent) }} · {{ TOOLS[agent.runtime].name }}</small>
-                  <small v-if="agent.draft.trim()" class="draft">{{ t('[草稿] ', '[Draft] ') }}{{ agent.draft }}</small>
-                </span>
-                <span v-if="agent.unread" class="unread">{{ agent.unread }}</span>
-              </button>
+              <div v-for="[key, members] in groups" :key="key" class="agent-group">
+                <button v-if="key" class="group-head" type="button" :aria-expanded="!folded.has(key)"
+                  @click="folded.has(key) ? folded.delete(key) : folded.add(key)">
+                  <TourIcon :name="folded.has(key) ? 'chevron-forward' : 'chevron-down'" :size="14" />
+                  <strong>{{ key }}</strong>
+                  <small>{{ members.length }}/{{ members.length }} {{ tour.mobile ? t('在线', 'online') : '' }}</small>
+                </button>
+                <template v-if="!folded.has(key)">
+                  <button v-for="agent in members" :key="agent.alias" class="emp-row" type="button" :title="agent.alias + ' · ' + status(agent)"
+                    :data-agent="agent.alias" :data-tour-target="agent === tour.destination ? 'open-agent' : undefined"
+                    :aria-pressed="tour.showingChat && agent === tour.active" @click="tour.openChat(agent)">
+                    <span class="avatar" :style="{ borderColor: avatarRing(agent.alias) }" aria-hidden="true"><img :src="'/network/avatars/' + avatarFile(agent.alias)" alt="" /><i :class="{ working: working(agent) }" /></span>
+                    <span class="agent-info">
+                      <span class="agent-line"><strong>{{ agent.alias }}</strong><small>{{ hostName(agent.host) }}</small></span>
+                      <small v-if="working(agent)" class="draft">{{ status(agent) }}</small>
+                      <small v-else-if="agent.draft.trim()" class="draft">{{ t('[草稿] ', '[Draft] ') }}{{ agent.draft }}</small>
+                    </span>
+                    <span v-if="agent.unread" class="unread">{{ agent.unread }}</span>
+                  </button>
+                </template>
+              </div>
             </div>
           </aside>
 
@@ -243,7 +299,7 @@ defineExpose({ advance })
                 :disabled="key === 'files' || key === 'logs'"
                 :title="tools[key].label + (key === 'files' || key === 'logs' ? t(' · 需连接真实节点', ' · Requires a connected node') : '')"
                 @click="inspector = inspector === key ? undefined : key">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="tools[key].icon" /></svg>
+                <TourIcon :name="tools[key].icon + '-outline'" :size="18" />
               </button>
             </div>
           </aside>
@@ -314,6 +370,7 @@ defineExpose({ advance })
         </div>
       </template>
     </div>
+    <div v-if="tour.notice" class="preview-tip" role="status">{{ tour.notice }}</div>
     <div ref="spotlight" class="spotlight" hidden aria-hidden="true">
       <svg viewBox="0 0 26 30"><path d="M2 2 23 16 13 17 8 26Z"/></svg>
     </div>
@@ -324,6 +381,7 @@ defineExpose({ advance })
 .stage-outer {
   width: 100%;
   position: relative;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
   isolation: isolate;
   line-height: 1.45;
   scroll-margin-block: 80px 14px;
@@ -331,7 +389,7 @@ defineExpose({ advance })
 .stage-outer :is(button, textarea) { font-family: inherit; }
 .stage-outer button:not(:disabled) { cursor: pointer; }
 .stage-outer { font-size: 14px; }
-.stage-outer :deep(.avatar) {
+.stage-outer :deep(:where(.avatar)) {
   position: relative; width: 36px; height: 36px; flex: none; border-radius: 50%;
   display: grid; place-items: center; background: var(--an-tonal); color: var(--an-brand);
   border: 1px solid var(--an-border); font-size: 12px; font-weight: 650;
@@ -339,58 +397,68 @@ defineExpose({ advance })
 .stage-outer :deep(.avatar img) { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
 .avatar i { position: absolute; right: -1px; bottom: 0; width: 11px; height: 11px; background: var(--an-green); border: 2px solid var(--an-surface); border-radius: 50%; }
 .avatar i.working { background: var(--an-brand); }
+/* Match the client's warm WindowGlowRoot under its transparent panes. */
 .desktop-window {
-  position: relative; display: flex; width: 100%; height: clamp(636px, 100svh - 290px, 780px);
-  border-radius: 18px; border: 1px solid var(--an-border); background: var(--an-canvas);
+  --wash: 248,218,184; --near: .52; --far: .2; --extent: 75% 80%;
+  position: relative; display: flex; width: 100%; height: clamp(620px, 100svh - 254px, 820px);
+  border-radius: 16px; border: 1px solid var(--an-border);
+  background:
+    radial-gradient(ellipse var(--extent) at 8% 10%, rgba(var(--wash), var(--near)), rgba(var(--wash), var(--far)) 40%, transparent 72%),
+    radial-gradient(ellipse var(--extent) at 94% 92%, rgba(var(--wash), var(--near)), rgba(var(--wash), var(--far)) 40%, transparent 72%), var(--an-canvas);
   color: var(--an-ink); overflow: hidden; box-shadow: 0 16px 48px -32px #0f172a50;
 }
+.dark .desktop-window { --wash: 255,190,130; --near: .09; --far: .03; --extent: 60% 65%; }
+.stage-outer:fullscreen .desktop-window { height: 100%; border: 0; border-radius: 0; }
+.stage-outer :deep(.glyph) { flex: none; display: block; }
+.stage-outer :deep(.glyph-claude) { color: #df7956; }
+.stage-outer :deep(.glyph-agy) { color: #448aff; }
+.preview-tip { position: absolute; z-index: 27; bottom: 14%; left: 50%; transform: translateX(-50%); pointer-events: none; width: max-content; max-width: 90%; background: var(--an-ink); color: var(--an-canvas); padding: 10px 14px; border-radius: 14px; font-size: 13px; }
 .mobile-shell {
-  position: relative;
-  width: 100%;
-  max-width: 396px;
-  margin: 0 auto;
-  border-radius: 30px;
-  border: 6px solid #1e2430;
-  background: var(--an-canvas);
-  color: var(--an-ink);
-  box-shadow: 0 24px 60px -24px rgba(15, 23, 42, 0.36);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  height: clamp(640px, 100svh - 210px, 810px);
+  position: relative; display: flex; flex-direction: column; width: 100%; max-width: 390px; margin: auto;
+  border-radius: 22px; border: 1px solid var(--an-border); background: var(--an-canvas); color: var(--an-ink);
+  overflow: hidden; height: clamp(600px, 100svh - 236px, 810px); box-shadow: 0 14px 48px -25px #24170845;
 }
-.mobile-statusbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 8px 16px 4px;
-  font-size: 11px;
-  font-weight: 650;
-  background: var(--an-chrome);
-}
-.mobile-notch {
-  width: 72px;
-  height: 16px;
-  border-radius: 999px;
-  background: #11151d;
-}
-.navigation { display: flex; flex-direction: column; background: var(--an-chrome); border-right: 1px solid var(--an-border); width: 68px; gap: 10px; align-items: center; padding: 16px 5px; }
-.navigation img { width: 24px; margin-bottom: 10px; }
-.navigation button { display: flex; align-items: center; flex-direction: column; padding: 8px 0; gap: 4px; width: 100%; font-size: 11px; color: var(--an-muted); border-radius: 10px; }
-.navigation svg, .forward svg, .tool-rail svg { width: 21px; height: 21px; stroke: currentColor; fill: none; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
-.navigation button:is(:hover, [aria-pressed=true]), .emp-row:is(:hover, [aria-pressed=true]) { background: var(--an-tonal); color: var(--an-brand); }
-.desktop-window .navigation button:last-child { margin-top: auto; }
-.roster { display: flex; flex-direction: column; width: clamp(234px, 23vw, 310px); background: var(--an-sidebar); }
-.roster { border-right: 1px solid var(--an-border); }
+.navigation { display: flex; flex-direction: column; flex: none; border-right: 1px solid var(--an-border); width: 64px; gap: 12px; align-items: center; padding: 20px 0 8px; }
+.navigation img { width: 22px; height: 22px; margin-bottom: 13px; }
+.navigation button, .broadcast, .add-btn, .account { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 44px; height: 44px; border-radius: 12px; }
+.navigation button { flex-direction: column; width: 40px; height: 40px; font-size: 11px; color: var(--an-muted); }
+.navigation button:is(:hover, [aria-pressed=true]) { background: color-mix(in srgb, var(--an-brand) 8%, transparent); color: var(--an-brand); }
+.rail-bottom { display: grid; justify-items: center; margin-top: auto; gap: 5px; }
+.navigation small { font-size: 10px; color: var(--an-muted); margin-top: -6px; }
+.account { width: 30px; height: 30px; background: #f6e8e9; border: 1px solid var(--an-border); color: #743149; font-size: 13px; font-weight: 650; border-radius: 50%; }
+.dark .account { background: #371e28; color: #f6c6d9; }
+.forward svg { width: 21px; height: 21px; stroke: currentColor; fill: none; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+.roster { display: flex; flex-direction: column; width: clamp(286px, 25vw, 310px); border-right: 1px solid var(--an-border); flex: none; }
 header { display: flex; align-items: center; justify-content: space-between; min-height: 54px; padding: 0 10px 0 16px; }
-header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+header strong, .group-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.roster header { justify-content: flex-start; min-height: 60px; padding-inline: 12px 8px; gap: 10px; }
+.roster-actions { display: contents; }
+.count { font-size: 12px; color: var(--an-muted); white-space: nowrap; }
+.broadcast { order: 2; margin-left: auto; }
+.broadcast:hover { background: var(--an-tonal); }
+.group-by { position: relative; color: var(--an-muted); font-size: 11px; white-space: nowrap; background: var(--an-chrome); padding: 3px 8px; border-radius: 20px; }
+.group-by select { position: absolute; cursor: pointer; inset: 0; width: 100%; opacity: 0; }
+.group-by:focus-within { outline: 2px solid var(--an-brand); }
+.add-btn { order: 3; }
 .add-btn, .close { min-width: 44px; min-height: 44px; font-size: 24px; color: var(--an-brand); border-radius: 12px; }
 .add-btn:hover, .close:hover { background: var(--an-tonal); }
-.roster-filters, .tool-tabs { display: flex; padding: 3px; margin: 10px 10px 8px; background: var(--an-chrome); border-radius: 20px; }
-.roster-filters button, .tool-tabs button { flex: 1 0 auto; min-height: 31px; font-size: 12px; border-radius: 18px; padding: 2px 6px; color: var(--an-muted); }
-.roster-filters [aria-pressed=true], .tool-tabs [aria-pressed=true] { font-weight: 600; background: var(--an-surface); box-shadow: 0 1px 3px #412a1910; color: var(--an-brand); }
-.roster-list, .panel { overflow-y: auto; padding: 6px 9px; scroll-padding-block: 12px; }
-.emp-row { display: flex; align-items: center; gap: 10px; padding: 12px 9px; border-radius: 12px; text-align: left; width: 100%; }
+.roster-filters, .tool-tabs { display: flex; padding: 3px; margin: 15px 12px 6px; background: var(--an-chrome); border-radius: 20px; }
+.roster-filters button, .tool-tabs button { flex: 1; white-space: nowrap; min-height: 30px; font-size: 13px; border-radius: 18px; padding: 0 4px; color: var(--an-muted); }
+.roster-filters [aria-pressed=true], .tool-tabs [aria-pressed=true] { font-weight: 600; background: var(--an-surface); color: var(--an-ink); }
+.desktop-window .roster-filters [aria-pressed=true] { background: var(--an-canvas); }
+.roster-list, .panel { overflow-y: auto; padding: 6px 12px; scroll-padding-block: 12px; }
+.agent-group + .agent-group { margin-top: 8px; }
+.group-head { display: flex; align-items: center; gap: 6px; min-height: 44px; width: calc(100% - 12px); margin-left: 12px; padding: 0 14px 0 2px; color: var(--an-muted); }
+.group-head[aria-expanded=true] { border-bottom: 1px solid var(--an-border); }
+.group-head strong { font-size: 14px; font-weight: 600; color: var(--an-ink); }
+.group-head small { font-size: 12px; margin-left: auto; white-space: nowrap; }
+.emp-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 12px; text-align: left; width: 100%; }
+.emp-row:is(:hover, [aria-pressed=true]) { background: color-mix(in srgb, var(--an-user-bubble) 68%, var(--an-border)); }
+.emp-row .avatar { width: 34px; height: 34px; }
+.agent-line { display: flex; align-items: center; gap: 6px; }
+.roster .agent-line strong { font-size: 13px; }
+.roster .agent-line small { margin-top: 0; font-size: 10px; flex: none; }
+
 .agent-info { min-width: 0; flex: 1; }
 .agent-info strong, .agent-info small { display: block; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .agent-info strong { font-size: 14px; font-weight: 630; }
@@ -401,7 +469,7 @@ header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; 
 .inspector { display: flex; border-left: 1px solid var(--an-border); }
 .panel { width: 228px; background: var(--an-sidebar); border-right: 1px solid var(--an-border); }
 .panel header { padding: 0 5px; }
-.tool-rail { width: 44px; padding: 8px 2px; }
+.tool-rail { width: 43px; padding: 6px 1.5px; }
 .tool-rail button { display: grid; place-items: center; width: 40px; height: 40px; color: var(--an-muted); border-radius: 10px; }
 .tool-rail button:is([aria-pressed=true], :enabled:hover) { background: var(--an-tonal); color: var(--an-brand); }
 .tool-rail button:disabled { opacity: .45; }
@@ -413,7 +481,8 @@ header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; 
 .panel { font-size: 13px; overflow-wrap: anywhere; }
 .panel p { margin: 6px 0; }
 .panel article p, .excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; margin: 0; }
-.panel article, .board article, .team button { background: var(--an-surface); padding: 12px; border-radius: 12px; border: 1px solid var(--an-border); margin-top: 10px; }
+.panel article, .board article, .template-task label { display: flex; gap: 7px; padding: 6px 0; font-size: 13px; cursor: pointer; }
+.team button { background: var(--an-surface); padding: 12px; border-radius: 12px; border: 1px solid var(--an-border); margin-top: 10px; }
 .overview { flex: 1; min-width: 0; padding: 20px; overflow: auto; }
 .overview h3 { font-size: 18px; margin: 0; }
 .board, .team { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 14px; margin: 20px 0; }
@@ -426,16 +495,32 @@ header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; 
 .menu-card input { display: block; width: 100%; height: 44px; padding: 8px 12px; color: var(--an-ink); background: var(--an-canvas); border: 1px solid var(--an-border); border-radius: 10px; margin-bottom: 8px; font-size: 16px; }
 .excerpt { color: var(--an-muted); overflow-wrap: anywhere; margin-bottom: 14px; }
 .forward { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 8px 12px; width: 100%; color: var(--an-brand); background: var(--an-tonal); border-radius: 10px; }
-.mobile-shell .navigation { gap: 2px; width: 100%; flex-direction: row; padding: 4px 8px; border: none; border-top: 1px solid var(--an-border); order: 3; }
+.mobile-shell .navigation { gap: 0; width: 100%; flex-direction: row; padding: 0; border: none; border-top: 1px solid var(--an-border); order: 3; }
+.mobile-shell .navigation button { flex: 1; height: 59px; }
+.mobile-shell .navigation [aria-pressed=true] { background: transparent; font-weight: 650; }
 .mobile-shell .roster { width: 100%; flex: 1; min-height: 0; border: 0; }
+.mobile-shell .roster header { padding: 2px 16px 0; min-height: 46px; gap: 8px; }
+.mobile-shell .roster-actions { margin-left: auto; display: flex; height: 38px; border: 1px solid var(--an-border); border-radius: 22px; align-items: center; background: var(--an-surface); }
+.mobile-shell .broadcast { order: 0; margin: 0; }
+.mobile-shell .count { order: 1; }
+.mobile-shell .roster-actions { order: 2; }
+.mobile-shell .group-by { display: flex; align-items: center; padding: 0 11px; height: 44px; gap: 5px; font-size: 13px; background: none; }
+.mobile-shell .group-by::after { content: ''; height: 16px; border-right: 1px solid var(--an-border); margin-left: 6px; }
+.mobile-shell .roster-filters { margin: 10px 16px 6px; }
+.mobile-shell .roster-list { padding-inline: 16px; }
+.mobile-shell .agent-group { border-radius: 16px; background: var(--an-surface); }
+.mobile-shell .emp-row { padding: 12px 16px; }
+.mobile-shell .emp-row .avatar { width: 44px; height: 44px; }
+.mobile-shell .agent-line strong { font-size: 16px; font-weight: 450; }
+.mobile-shell .agent-line small { font-size: 12px; }
 .mobile-shell .menu-card { align-self: end; margin-bottom: 8px; }
 /* The ring and pointer are visual only. The target remains the actual button. */
 .spotlight {
   pointer-events: none;
   position: absolute;
   z-index: 25;
-  outline: 2px solid var(--an-brand);
-  box-shadow: 0 0 0 5px color-mix(in srgb, var(--an-brand) 14%, transparent);
+  outline: 1.5px solid var(--an-brand);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--an-brand) 12%, transparent);
   transition: top .2s ease, left .2s ease, width .2s ease, height .2s ease, border-radius .2s ease;
 }
 .spotlight svg {
@@ -458,26 +543,52 @@ header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; 
 @media (max-width: 1100px) {
   .inspector { display: none; }
 }
-@media (max-width: 840px) {
-  .desktop-window .roster { width: 210px; }
+@media (max-width: 960px) {
+  .desktop-window .roster { width: 234px; }
+  .desktop-window .roster header { gap: 3px; padding-inline: 6px; }
+  .desktop-window .broadcast { display: none; }
+  .desktop-window .roster-actions .add-btn { margin-left: auto; }
   .roster-filters button { font-size: 11px; padding: 0 2px; }
 }
 @media (max-width: 700px) {
   .desktop-window { flex-direction: column; height: 876px; }
   .desktop-window .navigation { width: 100%; flex-direction: row; padding: 4px; gap: 0; }
-  .desktop-window .navigation img { display: none; }
+  .desktop-window .navigation :is(img, .rail-bottom, small) { display: none; }
+  .desktop-window .navigation button { width: auto; flex: 1; }
+  .desktop-window .roster header { min-height: 48px; padding-inline: 12px; }
+  .desktop-window .roster-filters { margin-block: 10px 0; }
+  .desktop-window .roster-list { gap: 4px; }
+  .desktop-window .agent-group + .agent-group { margin: 0; }
+  .desktop-window .agent-group { min-width: 0; }
+  .desktop-window .group-head { min-height: 28px; margin-left: 0; padding: 0; width: 100%; }
+  .desktop-window .group-head small { display: none; }
   .desktop-window .roster { width: 100%; max-height: 184px; }
   .desktop-window .roster-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .desktop-window .emp-row { padding: 4px; }
   .desktop-window .emp-row .avatar, .desktop-window .emp-row small { display: none; }
 }
-@media (max-width: 700px) and (min-height: 760px) {
-  .stage-outer.frame-mobile { scroll-margin-block: 198px 10px; }
+@media (max-width: 700px) {
+  .mobile-shell { height: clamp(416px, 100svh - 233px, 820px); box-shadow: none; border-radius: 16px; }
+  .stage-outer.frame-mobile { scroll-margin-block: 124px 10px; }
 }
-@media (max-width: 700px) and (max-height: 759px) {
-  .mobile-shell { height: clamp(570px, 100svh - 72px, 640px); }
+@media (min-width: 701px) and (max-width: 890px) {
+  .desktop-window { height: clamp(510px, 100svh - 310px, 820px); }
 }
-@media (max-width: 540px) {
-  .mobile-shell { border-width: 2px; border-radius: 22px; }
+@media (min-width: 701px) and (max-height: 869px) {
+  .desktop-window { height: clamp(510px, 100svh - 258px, 614px); }
+  .desktop-window .navigation { gap: 3px; padding-block: 8px 6px; }
+  .desktop-window .navigation img { margin-bottom: 6px; }
+  .desktop-window .navigation button { height: 38px; }
+  .desktop-window .rail-bottom { gap: 1px; }
+  .desktop-window .navigation small { margin: 0; }
+}
+@media (max-width: 406px) {
+  .mobile-shell { border-inline: none; border-radius: 0; }
+}
+@media (max-width: 365px) {
+  .mobile-shell .roster header { padding-inline: 10px; gap: 3px; }
+  .mobile-shell .group-by { padding-inline: 7px; font-size: 12px; }
+  .mobile-shell .roster-list { padding-inline: 12px; }
+  .mobile-shell .roster-filters { margin-inline: 12px; }
 }
 </style>
