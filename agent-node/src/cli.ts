@@ -2052,6 +2052,7 @@ import {
   type LocalIpcServerHandle,
 } from "./runtime/local-ipc-server";
 import { classifyModelAuthError, copresenceTmuxSession, createCodexHealthMonitor, describeModelAuthBlock, gateStatusOnModelAuth, healthIntervalFromEnv, ModelAuthTracker, probeAppServerWs, type ModelAuthState, type NodeHealthReport } from "./runtime/codex-health";
+import { createCodexLoginRecovery, type CodexLoginRecovery } from "./runtime/codex-login-recovery.js";
 import { probeWindowsTuiHealth, readWindowsTuiIdentity } from "./runtime/windows-tui-health";
 import { systemdSupervisionSnapshot } from "./runtime/systemd-supervision-snapshot.js";
 import { consumePlannedRestart, currentBootId, writeRestartIntent } from "./runtime/restart-intent.js";
@@ -2175,6 +2176,7 @@ let codexLoginHealth: ReturnType<typeof createCodexLoginHealth> | null = null;
 // #6131 —— 本节点的 codex 脱敏登录态监控 + 单节点隔离 Device Code 登录控制器（仅 codex / codex-app-server）。
 let codexLoginStateMonitor: CodexLoginStateMonitor | null = null;
 let codexLoginManager: CodexLoginManager | null = null;
+let codexLoginRecovery: CodexLoginRecovery | null = null;
 // #5937 / #6162 —— 本节点的 codex 5h/周额度监控（仅 codex / codex-app-server；与 agyQuotaInitialReportReady 对齐，零早推）。
 let codexQuotaMonitor: CodexQuotaMonitor | null = null;
 let codexQuotaInitialReportReady = false;
@@ -3393,7 +3395,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
           : (hasRevokedMissingKey && !hasNeverSetMissingKey
             ? "运行所需密钥已被吊销（请联系管理员重新授权）"
             : "缺少运行所需密钥（含已吊销与未配置项，请联系管理员处理）")))
-      : (respawnScopedReadError ? "密钥存储读取失败（节点保持在线等待恢复）" : baseTask))
+      : (respawnScopedReadError ? "密钥存储读取失败（节点保持在线等待恢复）" : (rawTask === "" ? "" : baseTask)))
     : baseTask;
   const activeSessionId = resolveReportedSessionId({
     phase: "report_status",
@@ -4869,7 +4871,14 @@ async function ensureCodexAppServerSession(): Promise<
     opened.bridge.on("timed_out_turn_finished", (ev: { taskId?: string; turnId?: string; status?: string }) => {
       lastTimedOutResumeReportAt = 0;
       log(`[codex-app-server] timed-out turn finished task=${ev?.taskId ?? "?"} turn=${ev?.turnId ?? "?"} status=${ev?.status ?? "completed"}; slot unlocked`);
-      if (activeTurnReports.length === 0) void reportStatus("idle").catch(() => {});
+      if (activeTurnReports.length === 0) {
+        void (async () => {
+          if (codexLoginRecovery?.hasPendingRecycle()) {
+            await codexLoginRecovery.flushPendingOnIdle().catch(() => false);
+          }
+          await reportStatus("idle").catch(() => {});
+        })();
+      }
     });
     // #461 —— 共存拓扑没有 exit 事件(app-server 不是我们的子进程):ws 被对端断开(1006)就当它可能没了。
     opened.client.on("close", (ev: { code?: number }) => {
@@ -4887,6 +4896,27 @@ async function ensureCodexAppServerSession(): Promise<
     seedCodexUsageFromRollout(session.threadId, { push: true });
   }
   return session;
+}
+
+async function recycleOwnedCodexAppServer(reason: string): Promise<void> {
+  if (RUNTIME !== "codex-app-server" || codexAppServerUrl) return;
+  const session = codexAppServerSessionManager.current();
+  if (session) {
+    codexHotReloadGuard.beginIntentionalStop(session);
+    lastCodexAppServerUrl = undefined;
+    codexAppServerWatchdog?.noteIntentionalStop();
+    if (session.threadId) writebackCodexThread(session.threadId);
+    codexAppServerSessionManager.invalidate(session);
+    try { session.client.close(); } catch { /* noop */ }
+    await terminateOwnedCodexChild(session.proc);
+    log(`[codex-app-server] recycled owned app-server (${reason}); next turn will reopen with fresh auth`);
+  }
+  if (sideThreadOwnedSession?.proc) {
+    const ownedSide = sideThreadOwnedSession;
+    sideThreadOwnedSession = null;
+    try { ownedSide.client.close(); } catch { /* noop */ }
+    await terminateOwnedCodexChild(ownedSide.proc);
+  }
 }
 
 // #6198 — Graceful no-kill embedded `codex app-server` reloader for Hub Provider <-> Official Account switching.
@@ -10163,6 +10193,9 @@ async function processTask(
       if (codexProviderReloader?.hasPending()) {
         await codexProviderReloader.flushPendingOnIdle().catch(() => false);
       }
+      if (codexLoginRecovery?.hasPendingRecycle()) {
+        await codexLoginRecovery.flushPendingOnIdle().catch(() => false);
+      }
       await reportStatus("idle").catch(() => {});
     } else if (activeTurnTask) {
       await reportStatus("working", activeTurnTask).catch(() => {});
@@ -13286,18 +13319,38 @@ if (RUNTIME === "codex" || RUNTIME === "codex-app-server") {
       },
     });
     codexQuotaMonitor.start();
-    codexLoginManager = createCodexLoginManager({
-      codexHome: codexHomeForCheck,
-      getBinary: () => getCodexBinResolution().path,
-      onLoginSuccess: async () => {
-        codexModelAuth.reconsiderAfterLogin(Date.now());
+    codexLoginRecovery = createCodexLoginRecovery({
+      isBusy: () => activeTurnReports.length > 0 || Boolean(activeTurnTask) || Boolean(activeCodexTimedOutTurn()),
+      canRecycleAppServer: () => RUNTIME === "codex-app-server" && !codexAppServerUrl,
+      recycleAppServer: recycleOwnedCodexAppServer,
+      reconsiderModelAuth: () => codexModelAuth.reconsiderAfterLogin(Date.now() + 1),
+      refreshLoginMonitors: () => {
         codexLoginHealth?.refresh();
         codexLoginStateMonitor?.refresh();
+      },
+      clearCatalogCache: () => {
+        codexLiveCatalog = null;
+        codexDiskCatalogCache = null;
+      },
+      refreshQuota: async () => {
         codexQuotaMonitor?.clear({ notifyOnChange: false });
         if (!isCodexQuotaAuthUnavailable()) {
           await codexQuotaMonitor?.refresh({ notifyOnChange: false, ignoreStaleCache: true }).catch(() => {});
         }
-        await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+      },
+      getLastReportedStatus: () => lastReportedStatus,
+      reportStatus: async (status, task) => {
+        await reportStatus(status, task).catch(() => {});
+      },
+      syncHealthMonitor: () => codexHealthMonitor?.noteModelAuthMaybeChanged(),
+      log,
+      warn,
+    });
+    codexLoginManager = createCodexLoginManager({
+      codexHome: codexHomeForCheck,
+      getBinary: () => getCodexBinResolution().path,
+      onLoginSuccess: async () => {
+        await codexLoginRecovery?.onLoginSuccess();
       },
     });
     // 另一台节点后起、或本节点重新登录后,不等 3 分钟心跳:值一变就补报一次。
