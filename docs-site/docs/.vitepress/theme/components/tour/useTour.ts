@@ -34,6 +34,7 @@ export function useTour(lang: TourLang, embedded: boolean) {
   const frame = ref<DeviceFrame>('desktop')
   const mobile = computed(() => frame.value === 'mobile')
   const agents = ref(exampleAgents(lang))
+  const plans = ref<{ title: string, goal: string, steps: string[], checked: boolean[] }[]>([])
   const active = ref(agents.value[embedded ? 1 : 0])
   const tab = ref<Tab>('agents')
   const list = ref(false)
@@ -72,6 +73,7 @@ export function useTour(lang: TourLang, embedded: boolean) {
   }
   function replay() {
     cancelTimers()
+    plans.value = []
     notice.value = ''
     createStep.value = undefined
     agents.value = exampleAgents(lang)
@@ -286,7 +288,7 @@ export function useTour(lang: TourLang, embedded: boolean) {
     return active.value.turns.length ? 'composer' : 'starter-chip'
   })
   return reactive({
-    lang, t, explain, notice, guided, frame, mobile, switchFrame, agents, active, list, tab, filter, showingChat,
+    lang, t, explain, notice, guided, frame, mobile, switchFrame, agents, plans, active, list, tab, filter, showingChat,
     showTab, openChat, form, host, models, error, wizard, createStep, selectHost, selectTool,
     openCreate, backCreate, nextCreate, starter, send, menu, picking, search, matches, ignoreReleaseClick, openMenu, closeMenu, forward,
     act, goal, jump, replay, destination, defaultRecipient, latestReply, target,

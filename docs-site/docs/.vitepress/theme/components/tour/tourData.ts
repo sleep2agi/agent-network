@@ -168,3 +168,45 @@ export function exampleAgents(lang: TourLang): Agent[] {
     },
   ]
 }
+
+/** Client template examples (GuidedSetupScreen). Never send the plan to a provider. */
+export function taskTemplates(t: Translate) {
+  return [
+    {
+      title: t('内容创作', 'Content studio'),
+      goal: t('把一条产品更新变成公众号文章和 60 秒视频号脚本，发出前由我确认。', 'Turn a product update into a newsletter and a 60-second video script for my approval.'),
+      steps: [
+        t('梳理读者、核心变化和待核实的事实，给出三个选题', 'Identify readers, changes and facts to verify. Propose three angles.'),
+        t('按最合适的选题写出标题、导语和公众号正文初稿', 'Choose an angle and draft a headline, introduction and newsletter.'),
+        t('把文章拆成 60 秒分镜、口播和字幕，整理待我审核的清单', 'Produce a 60-second storyboard, narration, captions and review checklist.'),
+      ],
+    },
+    {
+      title: t('开发与测试', 'Build & test'),
+      goal: t('为我的应用设计一个登录页，列出实现步骤和上线前的测试用例。', 'Plan a login page for my app with implementation steps and release tests.'),
+      steps: [
+        t('明确使用场景、异常情况和验收标准', 'Identify scenarios, error cases and acceptance criteria.'),
+        t('给出最小实现方案、文件改动范围和风险', 'Outline a minimal implementation, affected files and risks.'),
+        t('列出可复现的测试用例、预期结果和回滚步骤', 'List reproducible tests, expected outcomes and rollback steps.'),
+      ],
+    },
+    {
+      title: t('选型调研', 'Research'),
+      goal: t('对比本地推理和云端 API，为小团队选一个试用方案。', 'Compare local inference with a cloud API and recommend a small-team pilot.'),
+      steps: [
+        t('列出使用量、数据范围、预算和已知限制', 'Outline volume, data scope, budget and constraints.'),
+        t('制作成本、上手难度与维护负担对照表，标记待核实数据', 'Compare cost, setup and maintenance. Flag unverified data.'),
+        t('给出建议、适用条件和一周试用清单', 'Recommend an option, its prerequisites and a one-week trial plan.'),
+      ],
+    },
+    {
+      title: t('日常协作', 'Team planning'),
+      goal: t('把一次项目例会整理成团队可以执行的行动清单。', 'Turn a project meeting into an actionable team checklist.'),
+      steps: [
+        t('整理目标、已有资料和缺少的信息', 'Summarize goals, source material and missing information.'),
+        t('按先后顺序拆解工作，列出依赖和建议分工', 'Break down the work in order with dependencies and proposed owners.'),
+        t('按交付物列出验收标准和下一步跟进时间', 'List acceptance criteria and follow-up dates by deliverable.'),
+      ],
+    },
+  ]
+}
