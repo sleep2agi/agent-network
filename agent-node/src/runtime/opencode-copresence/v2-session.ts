@@ -45,11 +45,12 @@ import { rmSync } from "fs";
 import { join } from "path";
 import {
   OpenCodeCopresenceTimeoutError,
+  OpenCodeModelNotConfiguredError,
   appendBounded,
   fetchOpenCodeJson,
   normalizeNoticeSender,
   parseModelRef,
-  requireOpenCodeCopresenceModel,
+  resolveOpenCodeCopresenceModel,
   reserveLoopbackPort,
   stopProcessGroup,
   writeAttachScript,
@@ -622,8 +623,8 @@ export async function openVettedOpenCodeV2Copresence(
 ): Promise<OpenCodeCopresenceSession> {
   const backend = opts.backend;
   if (!backend || backend.generation !== "v2") throw new Error("OpenCode v2 core requires the v2 backend");
-  const requiredModel = requireOpenCodeCopresenceModel(opts.model);
-  const model = parseModelRef(requiredModel)!;
+  const normalizedModel = resolveOpenCodeCopresenceModel(opts.model, { allowUnconfigured: !opts.sharedServer });
+  const initialModel = normalizedModel ? parseModelRef(normalizedModel)! : undefined;
   const log = opts.log ?? (() => {});
   const warn = opts.warn ?? (() => {});
   const shared = opts.sharedServer;
@@ -750,54 +751,58 @@ export async function openVettedOpenCodeV2Copresence(
         throw error;
       }
     }
-    if (!created && requestedResume === undefined) {
+    if (!created && requestedResume === undefined && initialModel) {
       created = await fetchOpenCodeJson(url, password, "/api/session", {
         method: "POST",
         body: JSON.stringify({
           title: opts.title ?? "Agent Network shared TUI",
           location: { directory: resolve(opts.cwd) },
-          model: { providerID: model.providerID, id: model.modelID },
+          model: { providerID: initialModel.providerID, id: initialModel.modelID },
         }),
       });
     }
-    const sessionId = created?.data?.id;
-    if (typeof sessionId !== "string" || !/^ses_[A-Za-z0-9]+$/.test(sessionId)) {
-      throw new Error(`OpenCode v2 ${requestedResume === undefined ? "POST /api/session" : "session resume response"} returned an invalid session id`);
-    }
-    if (requestedResume !== undefined && sessionId !== requestedResume) {
-      throw new Error("OpenCode v2 resumed session id does not match the requested session");
-    }
-    if (!isWithinWorkspace(created?.data?.location?.directory, resolve(opts.cwd))) {
-      throw new Error("OpenCode v2 session directory does not match the node workspace");
-    }
-    const resumedModelDiffers = shared && opts.resumeSessionId &&
-      (created?.data?.model?.providerID !== model.providerID || created?.data?.model?.id !== model.modelID);
-    if (resumedModelDiffers && opts.reconcileResumedModel) {
-      await fetchOpenCodeJson(url, password, `/api/session/${sessionId}/model`, {
-        method: "POST",
-        body: JSON.stringify({ model: { providerID: model.providerID, id: model.modelID } }),
-      });
-      const updated = await fetchOpenCodeJson(url, password, `/api/session/${sessionId}`);
-      if (updated?.data?.model?.providerID !== model.providerID || updated?.data?.model?.id !== model.modelID) {
-        throw new Error("OpenCode v2 resumed session model did not match the node configuration");
-      }
-    } else if (resumedModelDiffers) {
-      warn("[opencode-copresence] keeping the resumed session's selected model; node config model differs");
-    }
-    clearLaunchHealth = shared
-      ? publishSharedLaunchHealth(opts.workDir, sessionId, serverPid)
-      : publishLaunchHealth(opts.workDir, sessionId, child!.pid!);
-    // Windows: the attach script is a bash script and the catalog record holds a copy of the server
-    // password protected only by a mode bit. Neither exists there: the bridge does not need them to
-    // serve tasks, and a person joins the session with the command logged below.
+    let sessionId = "";
     const windows = process.platform === "win32";
-    if (!windows) {
-      writeAttachScript(backend, attachScriptPath, opts.binary, opts.env, url, password, sessionId, opts.cwd, opts.workDir,
-        opts.sharedServer?.passwordFile, {
-          excludedEnvNames: opts.attachExcludedEnvNames,
-          outerEnv: opts.attachOuterEnv,
+    if (created || requestedResume !== undefined || initialModel) {
+      const resolvedId = created?.data?.id;
+      if (typeof resolvedId !== "string" || !/^ses_[A-Za-z0-9]+$/.test(resolvedId)) {
+        throw new Error(`OpenCode v2 ${requestedResume === undefined ? "POST /api/session" : "session resume response"} returned an invalid session id`);
+      }
+      if (requestedResume !== undefined && resolvedId !== requestedResume) {
+        throw new Error("OpenCode v2 resumed session id does not match the requested session");
+      }
+      if (!isWithinWorkspace(created?.data?.location?.directory, resolve(opts.cwd))) {
+        throw new Error("OpenCode v2 session directory does not match the node workspace");
+      }
+      sessionId = resolvedId;
+      const resumedModelDiffers = Boolean(shared && opts.resumeSessionId && initialModel &&
+        (created?.data?.model?.providerID !== initialModel.providerID || created?.data?.model?.id !== initialModel.modelID));
+      if (resumedModelDiffers && initialModel && opts.reconcileResumedModel) {
+        await fetchOpenCodeJson(url, password, `/api/session/${sessionId}/model`, {
+          method: "POST",
+          body: JSON.stringify({ model: { providerID: initialModel.providerID, id: initialModel.modelID } }),
         });
-      attachScriptWritten = true;
+        const updated = await fetchOpenCodeJson(url, password, `/api/session/${sessionId}`);
+        if (updated?.data?.model?.providerID !== initialModel.providerID || updated?.data?.model?.id !== initialModel.modelID) {
+          throw new Error("OpenCode v2 resumed session model did not match the node configuration");
+        }
+      } else if (resumedModelDiffers) {
+        warn("[opencode-copresence] keeping the resumed session's selected model; node config model differs");
+      }
+      clearLaunchHealth = shared
+        ? publishSharedLaunchHealth(opts.workDir, sessionId, serverPid)
+        : publishLaunchHealth(opts.workDir, sessionId, child!.pid!);
+      // Windows: the attach script is a bash script and the catalog record holds a copy of the server
+      // password protected only by a mode bit. Neither exists there: the bridge does not need them to
+      // serve tasks, and a person joins the session with the command logged below.
+      if (!windows) {
+        writeAttachScript(backend, attachScriptPath, opts.binary, opts.env, url, password, sessionId, opts.cwd, opts.workDir,
+          opts.sharedServer?.passwordFile, {
+            excludedEnvNames: opts.attachExcludedEnvNames,
+            outerEnv: opts.attachOuterEnv,
+          });
+        attachScriptWritten = true;
+      }
     }
     if (!windows) try {
       writeOpenCodeV2CatalogEndpoint(opts.workDir, {
@@ -809,9 +814,13 @@ export async function openVettedOpenCodeV2Copresence(
     } catch {
       warn("[opencode-copresence] v2 catalog endpoint was not recorded");
     }
-    log(`[opencode-copresence] v2 ${shared ? "shared" : "private"} ready version=${version} session=${sessionId.slice(0, 12)} attach=${
-      windows ? `opencode ${backend.attachArgs({ url, sessionId, cwd: opts.cwd }).join(" ")}` : attachScriptPath}`);
-    relaunchPreviousAttach(opts.workDir, attachScriptPath, { log, warn, respawn: opts.tmuxRespawn, tmux: opts.tmuxRunner });
+    if (sessionId) {
+      log(`[opencode-copresence] v2 ${shared ? "shared" : "private"} ready version=${version} session=${sessionId.slice(0, 12)} attach=${
+        windows ? `opencode ${backend.attachArgs({ url, sessionId, cwd: opts.cwd }).join(" ")}` : attachScriptPath}`);
+      relaunchPreviousAttach(opts.workDir, attachScriptPath, { log, warn, respawn: opts.tmuxRespawn, tmux: opts.tmuxRunner });
+    } else {
+      log(`[opencode-copresence] v2 private loopback ready (no initial model; session deferred) version=${version} url=${url}`);
+    }
 
     const directory = resolve(opts.cwd);
     const USAGE_SNAPSHOT_BUDGET_MS = 2_000;
@@ -906,13 +915,58 @@ export async function openVettedOpenCodeV2Copresence(
       }
       return !o.isBusy();
     };
+    let deferredSessionOpening: Promise<string> | null = null;
+    const createDeferredSession = async (target: { providerID: string; modelID: string }): Promise<string> => {
+      if (sessionId) return sessionId;
+      if (deferredSessionOpening) return await deferredSessionOpening;
+      deferredSessionOpening = (async () => {
+        const nextCreated = await fetchOpenCodeJson(url, password, "/api/session", {
+          method: "POST",
+          body: JSON.stringify({
+            title: opts.title ?? "Agent Network shared TUI",
+            location: { directory },
+            model: { providerID: target.providerID, id: target.modelID },
+          }),
+        });
+        const nextId = nextCreated?.data?.id;
+        if (typeof nextId !== "string" || !/^ses_[A-Za-z0-9]+$/.test(nextId)) {
+          throw new Error("OpenCode v2 POST /api/session returned an invalid session id");
+        }
+        if (!isWithinWorkspace(nextCreated?.data?.location?.directory, directory)) {
+          throw new Error("OpenCode v2 session directory does not match the node workspace");
+        }
+        const requestedRef = `${target.providerID}/${target.modelID}`;
+        const actualRef = openCodeV2SessionModelRef(nextCreated)
+          ?? openCodeV2SessionModelRef(await fetchOpenCodeJson(url, password, `/api/session/${nextId}`, {}, 2_000));
+        if (actualRef !== requestedRef) {
+          throw new Error("OpenCode v2 session model did not match requested model");
+        }
+        sessionId = nextId;
+        clearLaunchHealth = publishLaunchHealth(opts.workDir, sessionId, child!.pid!);
+        if (!windows) {
+          writeAttachScript(backend, attachScriptPath, opts.binary, opts.env, url, password, sessionId, opts.cwd, opts.workDir,
+            opts.sharedServer?.passwordFile, {
+              excludedEnvNames: opts.attachExcludedEnvNames,
+              outerEnv: opts.attachOuterEnv,
+            });
+          attachScriptWritten = true;
+        }
+        log(`[opencode-copresence] v2 private session created lazily session=${sessionId.slice(0, 12)} model=${requestedRef}`);
+        relaunchPreviousAttach(opts.workDir, attachScriptPath, { log, warn, respawn: opts.tmuxRespawn, tmux: opts.tmuxRunner });
+        await opts.onDeferredSession?.(sessionId);
+        return sessionId;
+      })();
+      try { return await deferredSessionOpening; }
+      finally { deferredSessionOpening = null; }
+    };
+    let backgroundControlCache: ReturnType<typeof createSessionBackgroundControl> | undefined;
     const session: OpenCodeCopresenceSession = {
       url,
-      sessionId,
+      get sessionId() { return sessionId; },
       ...(shared ? { sharedServerMeta: { url, version, pid: serverPid } } : {}),
       ...(shared ? { async forkSession(sourceSessionId: string): Promise<import("./v2-fork").V2ForkResult> {
         // Runtime guard only, not authorization or atomic Server generation pinning.
-        if (!shared || !session.isRunning || sourceSessionId !== sessionId) {
+        if (!shared || !session.isRunning || !sessionId || sourceSessionId !== sessionId) {
           return { status: "rejected", reason: "scope" };
         }
         const result = await forkV2Session({ sourceSessionId, expectedDirectory: resolve(opts.cwd), request: (path, init = {}) =>
@@ -920,11 +974,11 @@ export async function openVettedOpenCodeV2Copresence(
         return session.isRunning ? result : { status: "unknown", reason: "verification_failed" };
       } } : {}),
       attachScriptPath,
-      get variantConfigCapable() { return session.isRunning; },
+      get variantConfigCapable() { return Boolean(sessionId) && session.isRunning; },
       // Historical interface name: identified TEST-ONLY build, NOT Server ownership.
       get variantConfigTestOwned() { return variantTestBuild; },
       async variantConfigReadback() {
-        if (!session.isRunning) return undefined;
+        if (!sessionId || !session.isRunning) return undefined;
         if (variantTestBuild && !await testIdentityCurrent()) return undefined;
         try {
           const selected = await readVariantSelection();
@@ -948,22 +1002,27 @@ export async function openVettedOpenCodeV2Copresence(
       },
       async admissionState() {
         if (inFlight) return "busy";
+        if (!sessionId) return session.isRunning ? "idle" : "unknown";
         const state = await v2Admission(sessionId, scopedRequest);
         return !session.isRunning ? "unknown" : inFlight ? "busy" : state;
       },
-      backgroundControl: createSessionBackgroundControl({
-        sessionId,
-        directory: resolve(opts.cwd),
-        isCurrent: () => session.isRunning,
-        request: (path, init) => fetchOpenCodeSessionControlJson(url, password, path, init),
-      }),
+      get backgroundControl() {
+        if (!sessionId) return undefined;
+        backgroundControlCache ??= createSessionBackgroundControl({
+          sessionId,
+          directory: resolve(opts.cwd),
+          isCurrent: () => session.isRunning,
+          request: (path, init) => fetchOpenCodeSessionControlJson(url, password, path, init),
+        });
+        return backgroundControlCache;
+      },
       /** V2 only —— 显式 steer：把新指令并入**正在跑的那一轮**。
        *  与 submit 的 delivery:"queue" 相反；只发不读（结果从那轮回复里出来）。 */
       async steer(prompt: string, sender: string) {
         const text = prompt.trim();
         if (!text) throw new Error("steer needs a non-empty instruction");
         const turn = livePrompt;
-        if (!session.isRunning || !turn || !sender || turn.sender !== sender || turn.posting) return false;
+        if (!sessionId || !session.isRunning || !turn || !sender || turn.sender !== sender || turn.posting) return false;
         // A queued Hub prompt may still be waiting behind a human at the TUI.
         // Confirm the native turn and its most recent user entry before writing.
         const active = await scopedRequest("/api/session/active");
@@ -990,26 +1049,26 @@ export async function openVettedOpenCodeV2Copresence(
         }
       },
       async selectedModel() {
-        if (!session.isRunning) return undefined;
+        if (!sessionId || !session.isRunning) return undefined;
         const body = await fetchOpenCodeJson(url, password, `/api/session/${sessionId}`, {}, 2_000);
         return openCodeV2SessionModelRef(body);
       },
       async selectedSessionModel(targetSessionId) {
-        if (!session.isRunning || targetSessionId !== sessionId) return undefined;
+        if (!sessionId || !session.isRunning || targetSessionId !== sessionId) return undefined;
         if (variantTestBuild) return readVariantSelection();
         const body = await scopedRequest(`/api/session/${sessionId}`);
         if (!session.isRunning || !isV2SessionScope(body, sessionId, directory)) return undefined;
         return readV2ModelSelection(body);
       },
       selectSessionModel(targetSessionId, model) {
-        if (targetSessionId !== sessionId) return Promise.resolve({ status: "rejected", reason: "scope" });
+        if (!sessionId || targetSessionId !== sessionId) return Promise.resolve({ status: "rejected", reason: "scope" });
         return selectSessionModel(model);
       },
       // Agent（Build）选择：POST /api/session/<ses_>/agent 实测 204，且 GET 回读
       // 真的变成新值。代价是这里必须自己回读——204 本身不代表任何事
       // （PATCH /api/session/{id} 也对未知字段回 204 却什么都不做）。
       async selectedSessionAgent(targetSessionId) {
-        if (!session.isRunning || targetSessionId !== sessionId) return undefined;
+        if (!sessionId || !session.isRunning || targetSessionId !== sessionId) return undefined;
         const body = await scopedRequest(`/api/session/${sessionId}`);
         if (!session.isRunning || !isV2SessionScope(body, sessionId, directory)) return undefined;
         const data = (body as any)?.data ?? body;
@@ -1017,7 +1076,7 @@ export async function openVettedOpenCodeV2Copresence(
         return typeof agent === "string" && agent.length > 0 ? agent : undefined;
       },
       async selectSessionAgent(targetSessionId, agent) {
-        if (targetSessionId !== sessionId || !session.isRunning) return { status: "rejected", reason: "scope" } as const;
+        if (!sessionId || targetSessionId !== sessionId || !session.isRunning) return { status: "rejected", reason: "scope" } as const;
         if (typeof agent !== "string" || agent.length === 0) return { status: "rejected", reason: "invalid" } as const;
         if (agentSwitching) return { status: "rejected", reason: "concurrent" } as const;
         agentSwitching = true;
@@ -1042,7 +1101,7 @@ export async function openVettedOpenCodeV2Copresence(
       // #3952 / #6047 —— 会话累计用量、费用与当前上下文窗口快照（严格 2s 总限时，旁路失败静默降级）。
       // 调用方负责将累计 tokens/cost 转成增量后再上报，避免历史总量重复记账。
       async usageSnapshot() {
-        if (!session.isRunning) return undefined;
+        if (!sessionId || !session.isRunning) return undefined;
         const deadline = Date.now() + USAGE_SNAPSHOT_BUDGET_MS;
         const remaining = () => Math.max(0, deadline - Date.now());
         try {
@@ -1115,6 +1174,10 @@ export async function openVettedOpenCodeV2Copresence(
               throw new Error(`variant_busy (in_flight=${inFlight}, turn_age_ms=${turnStartedAt ? Date.now() - turnStartedAt : -1})`);
             }
           }
+          if (!sessionId) {
+            if (!target) throw new Error("OpenCode v2 session model is not configured");
+            await createDeferredSession(target);
+          }
           const body = await scopedRequest(`/api/session/${sessionId}`);
           if (!session.isRunning || !isV2SessionScope(body, sessionId, directory)) throw new Error("OpenCode v2 session scope unavailable");
           const current = readV2ModelSelection(body);
@@ -1146,6 +1209,10 @@ export async function openVettedOpenCodeV2Copresence(
         const parsed = parseModelRef(modelRef);
         if (!parsed || modelRef !== `${parsed.providerID}/${parsed.modelID}`) {
           throw new Error("OpenCode model must use provider/model form");
+        }
+        if (!sessionId) {
+          await createDeferredSession(parsed);
+          return;
         }
         if (variantTestBuild) {
           const current = await session.selectedSessionModel!(sessionId);
@@ -1179,6 +1246,7 @@ export async function openVettedOpenCodeV2Copresence(
       submit(prompt, timeoutMs = OPENCODE_DEFAULT_TASK_TIMEOUT_MS, sender, evidence) {
         const operation = queue.then(async () => {
           if (!session.isRunning) throw new Error("OpenCode copresence server is not running");
+          if (!sessionId) throw new OpenCodeModelNotConfiguredError();
           const budgetMs = timeoutMs > 0 ? timeoutMs : 0;
           const admissionMs = admissionBudgetFor(budgetMs, resolveAdmissionCapMs({
             env: opts.env.OPENCODE_ADMISSION_CAP_MS ?? process.env.OPENCODE_ADMISSION_CAP_MS,

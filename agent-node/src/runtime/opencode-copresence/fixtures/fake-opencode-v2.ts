@@ -95,6 +95,16 @@ Bun.serve({
     if (path === "/api/model" && process.env.TEST4822_PARTIAL_MODEL === "1") return json({ location: { directory }, data: [
       { providerID: "stub", id: "other", variants: [{ id: "low" }, { id: "high" }] },
     ] });
+    if (path === "/api/model" && process.env.TEST7036_CATALOG === "1") return json({ location: { directory }, data: [
+      { providerID: "stub", id: "stub-model", name: "Stub Model", variants: [] },
+    ] });
+    if (path === "/api/provider" && process.env.TEST7036_CATALOG === "1") return json({ location: { directory }, data: [
+      { id: "stub", activation: "enabled" },
+    ] });
+    if (path === "/api/model/default" && process.env.TEST7036_CATALOG === "1") return json({ location: { directory }, data: null });
+    if (path === "/api/credential" && process.env.TEST7036_CATALOG === "1") return json({ data: [
+      { id: "cred_stub_1", providerID: "stub", label: "Stub Key", kind: "api_key", active: true },
+    ] });
     const projectConfig = directory && existsSync(join(directory, "opencode.json"))
       ? JSON.parse(readFileSync(join(directory, "opencode.json"), "utf8")) : {};
     if (path === "/api/config") return json(directory

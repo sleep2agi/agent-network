@@ -3593,6 +3593,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // the bound-session writer, so the hub can fail closed for everything else.
       ...(RUNTIME === "opencode" && OPENCODE_GENERATION === "v2"
         && opencodeCopresenceSession?.isRunning === true
+        && Boolean(opencodeCopresenceSession.sessionId)
         && typeof opencodeCopresenceSession.selectSessionAgent === "function"
         ? { opencode_agent_config_capable: true } : {}),
       ...(RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" ? opencodeModelEffectiveSnapshot({
@@ -6765,6 +6766,9 @@ async function processWithOpencode(
   debug(`[${OPENCODE_PROCESS_BUNDLE_MARKER}] dispatch`);
   if (opencodeMode === "copresence") {
     const runtime = await ensureOpencodeCopresenceRuntime();
+    if (OPENCODE_GENERATION === "v2" && !runtime.sessionId && MODEL && runtime.setSelectedModel) {
+      await runtime.setSelectedModel(MODEL);
+    }
     if (opencodeSkippedProviders.length > 0) {
       let activeModel: string | undefined = opencodeEffectiveModel || MODEL;
       try {
@@ -7165,7 +7169,7 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
     if (OPENCODE_GENERATION === "v2") void pollOpencodeSessionModel();
     // #5123 —— 启动恢复：配置里存过档位就尽力应用一次（best-effort，绝不阻断启动；
     // busy/unsupported 只记一行，不重试 —— 共享 server 下并发启动按「最后写者生效」处理）。
-    if (OPENCODE_GENERATION === "v2") void (async () => {
+    if (OPENCODE_GENERATION === "v2" && opened.sessionId) void (async () => {
       try {
         const configured = typeof fileConfig?.modelVariant === "string" ? fileConfig.modelVariant : undefined;
         const session: any = opened;
@@ -7192,7 +7196,7 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
     }
     // No attach script is written on Windows; the "ready" line above already carries the command.
     if (borrowed) log("[opencode-copresence] borrowed existing V1 session; Host/TUI lifecycle remains with its Owner");
-    else if (process.platform !== "win32") log(`[opencode-copresence] human TUI launcher: ${opened.attachScriptPath}`);
+    else if (process.platform !== "win32" && opened.sessionId) log(`[opencode-copresence] human TUI launcher: ${opened.attachScriptPath}`);
     return opened;
   });
 }
@@ -12281,21 +12285,24 @@ async function processConfigUpdate(): Promise<void> {
         // 方向与 #2050 不冲突：那条是「hot 能力缺失不得否决 hub 请求的重启」，这里是反方向。
         mode = "restart";
       }
-      const backup = backupOpencodeConfig(configFilePath);
-      const merged = mergePatch(fileConfig, { model: update.patch.model });
-      writeOpencodeConfig(configFilePath, merged);
-      writebackOpencodeConfiguredModel(configFilePath, update.patch.model);
-      opencodeEffectiveModel = update.patch.model;
-      fileConfig = merged;
-      currentConfigRevision += 1;
-      await callCommHub("ack_config_update", {
-        update_id: updateId,
-        status: "applied",
-        new_revision: currentConfigRevision,
-      });
+      if (mode === "hot") {
+        const backup = backupOpencodeConfig(configFilePath);
+        const merged = mergePatch(fileConfig, { model: update.patch.model });
+        writeOpencodeConfig(configFilePath, merged);
+        writebackOpencodeConfiguredModel(configFilePath, update.patch.model);
+        MODEL = update.patch.model;
+        opencodeEffectiveModel = update.patch.model;
+        fileConfig = merged;
+        currentConfigRevision += 1;
+        await callCommHub("ack_config_update", {
+          update_id: updateId,
+          status: "applied",
+          new_revision: currentConfigRevision,
+        });
         log(`[config-apply] OpenCode V2 session model=${update.patch.model} (no restart, .prev backedUp=${backup.backedUp})`);
         void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
         return;
+      }
       }
     }
     const backup = RUNTIME === "opencode"
