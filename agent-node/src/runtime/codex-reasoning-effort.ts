@@ -63,3 +63,29 @@ export function applyReasoningEffortToCodexHome(codexHome: string, effort: Reaso
   writeFileSync(path, next, { encoding: "utf8", mode: 0o600 });
   try { chmodSync(path, 0o600); } catch { /* win32 */ }
 }
+
+export type SyncCodexHomeReasoningEffortResult =
+  | { written: true; path: string }
+  | { written: false; reason: "no_codex_home" | "invalid_effort" };
+
+/**
+ * Sync `model_reasoning_effort` into `<codexHome>/config.toml` only when the
+ * node owns a dedicated `codexHome` directory. When `codexHome` is null/empty,
+ * skip writing (never crash with ERR_INVALID_ARG_TYPE and never touch shared
+ * `~/.codex/config.toml`); per-turn `getTurnOverrides` applies the flag via `turn/start`.
+ */
+export function syncReasoningEffortToCodexHome(
+  codexHome: string | null | undefined,
+  effort: unknown,
+  writeFn: (codexHome: string, effort: ReasoningEffortValue) => void = applyReasoningEffortToCodexHome,
+): SyncCodexHomeReasoningEffortResult {
+  if (!isReasoningEffortValue(effort)) {
+    return { written: false, reason: "invalid_effort" };
+  }
+  const trimmed = typeof codexHome === "string" ? codexHome.trim() : "";
+  if (!trimmed) {
+    return { written: false, reason: "no_codex_home" };
+  }
+  writeFn(trimmed, effort);
+  return { written: true, path: join(trimmed, "config.toml") };
+}

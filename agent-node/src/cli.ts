@@ -2033,7 +2033,7 @@ import { buildCommitOfThisInstall } from "./build-info";
 // 所以标识由**打包时**写下（prepack），运行期只读。读不到就是 undefined（老制品/源码检出）。
 const AGENT_NODE_BUILD_COMMIT: string | undefined = buildCommitOfThisInstall();
 import { applyNodeCodexHome, resolveNodeCodexHome } from "./codex-home-enforce";
-import { applyReasoningEffortToCodexHome, isReasoningEffortValue } from "./runtime/codex-reasoning-effort.js";
+import { isReasoningEffortValue, syncReasoningEffortToCodexHome } from "./runtime/codex-reasoning-effort.js";
 import { parseCodexModelsCatalog, readCodexModelsCatalog, type CodexCatalogSnapshot } from "./runtime/codex-catalog.js";
 import { installTeamSkills } from "./runtime/node-skills";
 import { createTeamSkillsSyncController } from "./runtime/team-skills-sync";
@@ -12277,9 +12277,11 @@ async function processConfigUpdate(): Promise<void> {
     if (effort !== undefined && merged.runtime === "codex-app-server" && configFilePath) {
       const nodeDir = dirname(configFilePath);
       const { codexHome } = resolveNodeCodexHome({ nodeDir, config: merged, exists: existsSync });
-      if (isReasoningEffortValue(effort)) {
-        applyReasoningEffortToCodexHome(codexHome, effort);
-        log(`[config-apply] wrote ${join(codexHome, "config.toml")} (model_reasoning_effort)`);
+      const syncResult = syncReasoningEffortToCodexHome(codexHome, effort);
+      if (syncResult.written) {
+        log(`[config-apply] wrote ${syncResult.path} (model_reasoning_effort)`);
+      } else if (syncResult.reason === "no_codex_home") {
+        log(`[config-apply] skipped config.toml sync (no dedicated codexHome; model_reasoning_effort=${String(effort)} applied via turn/start)`);
       }
     }
     log(`[config-apply] wrote ${configFilePath} (.prev backedUp=${backup.backedUp})`);
