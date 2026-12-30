@@ -320,6 +320,8 @@ export interface OpenVettedOpenCodeCopresenceOptions {
   tmuxRespawn?: (pane: string, scriptPath: string) => void;
   /** #1957 test seam: tmux command runner (tests bind it to a throwaway `-L` server). */
   tmuxRunner?: import("./attach-tui").TmuxRunner;
+  /** #7036 — V2 deferred-session hook invoked when a model-less loopback runtime lazily creates its first session. */
+  onDeferredSession?: (sessionId: string) => void | Promise<void>;
   log?: (message: string) => void;
   warn?: (message: string) => void;
 }
@@ -811,10 +813,42 @@ export function parseModelRef(model: string | undefined): { providerID: string; 
   return { providerID: model.slice(0, separator), modelID: model.slice(separator + 1) };
 }
 
+export class OpenCodeModelNotConfiguredError extends Error {
+  readonly code = "opencode_model_not_configured";
+  readonly userReplyText: string;
+  constructor() {
+    const userReplyText =
+      "该 OpenCode 节点尚未配置默认模型（provider/model），暂无法开始对话。"
+      + "请先在客户端节点设置中绑定 Provider 并选择默认模型后再重试。";
+    super("OpenCode V2 node has no model configured (configure a Provider and default provider/model in the client first)");
+    this.name = "OpenCodeModelNotConfiguredError";
+    this.userReplyText = userReplyText;
+  }
+}
+
 export function requireOpenCodeCopresenceModel(model: string | undefined): string {
   const normalized = model?.trim();
   if (!normalized) {
     throw new Error("OpenCode copresence requires an explicit provider/model");
+  }
+  parseModelRef(normalized);
+  return normalized;
+}
+
+/**
+ * #7036 — Validate optional `provider/model` for owned OpenCode V2 loopback
+ * startup. A provided non-empty value is STILL strictly validated via
+ * `parseModelRef`; only an absent/blank model is permitted when
+ * `allowUnconfigured` is true (owned V2 loopback standby).
+ */
+export function resolveOpenCodeCopresenceModel(
+  model: string | undefined,
+  opts: { allowUnconfigured?: boolean } = {},
+): string | undefined {
+  const normalized = model?.trim();
+  if (!normalized) {
+    if (opts.allowUnconfigured) return undefined;
+    return requireOpenCodeCopresenceModel(model);
   }
   parseModelRef(normalized);
   return normalized;
@@ -1121,7 +1155,6 @@ export function writeAttachScript(
 export async function openVettedOpenCodeCopresence(
   opts: OpenVettedOpenCodeCopresenceOptions,
 ): Promise<OpenCodeCopresenceSession> {
-  const requiredModel = requireOpenCodeCopresenceModel(opts.model);
   const backend = opts.backend ?? OPENCODE_V1_BACKEND;
   // #543 — OpenCode V2 has a different server API (async prompt queue, idle
   // turn markers, no TUI toast); it gets its own core. V1 continues below,
@@ -1131,6 +1164,7 @@ export async function openVettedOpenCodeCopresence(
     const { openVettedOpenCodeV2Copresence } = await import("./v2-session");
     return await openVettedOpenCodeV2Copresence({ ...opts, backend });
   }
+  const requiredModel = requireOpenCodeCopresenceModel(opts.model);
   const log = opts.log ?? (() => {});
   const warn = opts.warn ?? (() => {});
   const borrowedOptions = opts.borrowedV1;
@@ -1731,17 +1765,18 @@ async function openWindowsSharedRuntime(
 export async function openOpenCodeCopresenceRuntime(
   opts: OpenOpenCodeCopresenceOptions,
 ): Promise<OpenCodeCopresenceSession> {
-  const model = requireOpenCodeCopresenceModel(opts.model);
   const backend = opts.backend ?? OPENCODE_V1_BACKEND;
   if (opts.sharedServer && backend.generation !== "v2") {
     throw new Error("Shared OpenCode Server requires the V2 backend");
   }
+  const allowUnconfiguredModel = backend.generation === "v2" && !opts.sharedServer && !opts.borrowedV1;
+  const model = resolveOpenCodeCopresenceModel(opts.model, { allowUnconfigured: allowUnconfiguredModel });
   if (opts.borrowedV1) {
     if (backend.generation !== "v1" || opts.unsafeTools || opts.commhubToken || opts.commhubMcpUrl || opts.providerEnvKeys?.length) {
       throw new Error("Borrowed V1 uses its explicit scoped admission; owned credential/environment options are forbidden");
     }
     const { sharedServer: _shared, resumeSessionId: _resume, reconcileResumedModel: _reconcile, ...borrowedOpts } = opts;
-    const core = await openVettedOpenCodeCopresence({ ...borrowedOpts, model, backend,
+    const core = await openVettedOpenCodeCopresence({ ...borrowedOpts, model: requireOpenCodeCopresenceModel(model), backend,
       binary: opts.borrowedV1.attestation.binary, env: {}, cwd: resolve(opts.cwd), workDir: resolve(opts.workDir) });
     try { await opts.onSession?.(core.sessionId); return core; }
     catch (error) { await core.close(); throw error; }
@@ -1753,7 +1788,7 @@ export async function openOpenCodeCopresenceRuntime(
   // before anything is probed or spawned. V1 is never refused here.
   const generationRefusal = opencodeGenerationRefusal(backend.generation, { unsafeTools, mode: "copresence" });
   if (generationRefusal) throw new Error(generationRefusal);
-  if (process.platform === "win32") return await openWindowsSharedRuntime(opts, backend, model, workDir, projectCwd);
+  if (process.platform === "win32") return await openWindowsSharedRuntime(opts, backend, requireOpenCodeCopresenceModel(model), workDir, projectCwd);
   const forbiddenRoots = [workDir, ...discoverOpencodeForbiddenRoots(projectCwd)];
   const probeEnv = backend.buildChildEnv({
     workDir,
@@ -1812,7 +1847,7 @@ export async function openOpenCodeCopresenceRuntime(
     instructions = undefined;
   };
   try {
-    wireOpenCodeDefaultModel(childEnv, model);
+    if (model) wireOpenCodeDefaultModel(childEnv, model);
     const attachExcludedEnvNames = new Set<string>(
       opts.attachExcludedEnvNames !== undefined
         ? opts.attachExcludedEnvNames
@@ -1896,10 +1931,11 @@ export async function openOpenCodeCopresenceRuntime(
       reconcileResumedModel: opts.reconcileResumedModel,
       tmuxRespawn: opts.tmuxRespawn,
       tmuxRunner: opts.tmuxRunner,
+      onDeferredSession: opts.onSession,
       log: opts.log,
       warn: opts.warn,
     });
-    await opts.onSession?.(core.sessionId);
+    if (core.sessionId) await opts.onSession?.(core.sessionId);
     const wrapped: OpenCodeCopresenceSession = wrapSharedCopresenceSession(core!, {
       afterClose: async () => {
         await sharedMcp?.close();
