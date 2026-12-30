@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import {
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -432,6 +433,59 @@ describe("#6131 codex-login Device Code parser & isolated single-node controller
     expect(ctrlMgr.status("id-3").status).toBe("expired");
     expect(children[2]!.killedSignals).toContain("SIGTERM");
     ctrlMgr.close();
+  });
+
+  test("#7033 start() creates missing codexHome (0700) before spawning and rejects symlink or file targets", async () => {
+    const parent = makeTempDir();
+    const missingHome = join(parent, "nested", ".codex");
+    let existedAtSpawn = false;
+    const child = new FakeChild();
+
+    const mgr = createCodexLoginManager({
+      codexHome: missingHome,
+      getBinary: () => "codex",
+      nextId: () => "id-mkdir",
+      challengeTimeoutMs: 500,
+      spawnImpl: (() => {
+        const st = lstatSync(missingHome);
+        existedAtSpawn = !st.isSymbolicLink() && st.isDirectory();
+        queueMicrotask(() => {
+          child.stdout.emit("data", Buffer.from("https://auth.openai.com/codex/device\nABCD-56789\n"));
+        });
+        return child as unknown as ChildProcess;
+      }) as any,
+    });
+
+    const started = await mgr.start();
+    expect(started.ok).toBe(true);
+    expect(existedAtSpawn).toBe(true);
+    if (started.ok) expect(started.challenge.userCode).toBe("ABCD-56789");
+    if (process.platform !== "win32") {
+      expect(lstatSync(missingHome).mode & 0o777).toBe(0o700);
+    }
+    mgr.close();
+
+    // Symlink (existing target + dangling) and regular file must fail closed without spawning.
+    const realDir = join(parent, "real-dir");
+    mkdirSync(realDir, { recursive: true });
+    const dirLink = join(parent, "dir-link");
+    const danglingLink = join(parent, "dangling-link");
+    const regularFile = join(parent, "plain-file");
+    symlinkSync(realDir, dirLink);
+    symlinkSync(join(parent, "does-not-exist"), danglingLink);
+    writeFileSync(regularFile, "not a dir", "utf8");
+
+    for (const badHome of [dirLink, danglingLink, regularFile]) {
+      let spawned = false;
+      const badMgr = createCodexLoginManager({
+        codexHome: badHome,
+        spawnImpl: (() => { spawned = true; return new FakeChild() as unknown as ChildProcess; }) as any,
+      });
+      const res = await badMgr.start();
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.reason).toBe("missing_codex_home");
+      expect(spawned).toBe(false);
+    }
   });
 
   test("cli.ts declares codexLoginStateMonitor / codexLoginManager before use, reports codex_login_* in config_snapshot, and closes on shutdown", () => {

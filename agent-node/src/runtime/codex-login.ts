@@ -17,7 +17,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { accessTokenExpiry, fingerprintRefreshToken } from "../codex-auth-fingerprint.js";
@@ -350,6 +350,29 @@ interface ActiveLogin {
   killTimer: ReturnType<typeof setTimeout> | null;
 }
 
+/**
+ * Idempotently ensure `codexHome` exists as a private (0700) real directory
+ * before spawning `codex login --device-auth`. Refuses symlinks and non-dirs
+ * (fail closed) so we never follow a planted symlink or overwrite a file.
+ */
+export function ensureCodexHomeDir(codexHome: string): boolean {
+  try {
+    const st = lstatSync(codexHome);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch (err: any) {
+    if (err?.code !== "ENOENT") return false;
+  }
+  try {
+    mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+    const st = lstatSync(codexHome);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    try { chmodSync(codexHome, 0o700); } catch { /* win32 */ }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function createCodexLoginManager(deps: CodexLoginManagerDeps) {
   const spawnImpl = deps.spawnImpl ?? spawn;
   const now = deps.now ?? Date.now;
@@ -423,7 +446,7 @@ export function createCodexLoginManager(deps: CodexLoginManagerDeps) {
       | { ok: false; reason: CodexDeviceLoginError; view: CodexDeviceLoginView }
     > {
       const codexHome = deps.codexHome?.trim();
-      if (!codexHome) {
+      if (!codexHome || !ensureCodexHomeDir(codexHome)) {
         return {
           ok: false,
           reason: "missing_codex_home",
