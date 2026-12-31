@@ -3237,6 +3237,12 @@ export const FEDERATION_SCHEMA_SQL = `
     exposed_aliases TEXT NOT NULL DEFAULT '[]', allowed_senders TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (peer_hub_id, direction, local_network_id)
   );
+  CREATE TABLE IF NOT EXISTS federation_deliveries (
+    task_id TEXT PRIMARY KEY NOT NULL, peer_id TEXT NOT NULL, network_id TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK(direction IN ('inbound','outbound')),
+    origin_task_id TEXT NOT NULL, request_hash TEXT NOT NULL, reply_hash TEXT,
+    visited TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0, UNIQUE(peer_id, direction, origin_task_id)
+  );
   CREATE TABLE IF NOT EXISTS federation_nonces (
     scope TEXT NOT NULL, nonce_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, enrollment TEXT,
     PRIMARY KEY (scope, nonce_hash)
@@ -3251,11 +3257,3 @@ for (const ddl of [
 ]) {
   try { db.exec(ddl); } catch (err) { if (!isDuplicateColumnError(err)) throw err; }
 }
-
-// RFC-044 PR3. Trusted correlation never comes from caller-controlled task metadata.
-db.exec(`CREATE TABLE IF NOT EXISTS federation_deliveries (
-  task_id TEXT PRIMARY KEY NOT NULL, peer_id TEXT NOT NULL, network_id TEXT NOT NULL,
-  direction TEXT NOT NULL CHECK(direction IN ('inbound','outbound')),
-  origin_task_id TEXT NOT NULL, request_hash TEXT NOT NULL, reply_hash TEXT,
-  visited TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0, UNIQUE(peer_id, direction, origin_task_id)
-)`);

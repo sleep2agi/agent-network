@@ -1,3 +1,4 @@
+import { externalWork } from "./federation-security.js";
 import { federatedReply, federatedSend } from "./federation-messaging.js";
 import { reportedOsUser } from "./os-user.js";
 import { allStatusScopeKey, cachedAllStatusBase, invalidateAllStatusCache, renderAllStatusFromSnapshot, rosterChanged } from "./all-status-cache.js";
@@ -438,6 +439,13 @@ function guardNodePermissionTools(server: McpServer, tokenId: string, networkId:
     }
   };
   const wrap = (name: string, handler: (...callArgs: any[]) => any) => async (...callArgs: any[]) => {
+    if (externalWork(db, tokenId)) {
+      const args = callArgs[0] ?? {};
+      const allowed = ["get_inbox","ack_inbox","report_status","report_completion"].includes(name)
+        || (["send_reply","send_peer_reply"].includes(name) && (args.in_reply_to ? /^fed_in_/.test(args.in_reply_to) : !args.alias))
+        || (name === "send_task" && String(args.alias).includes("@"));
+      if (!allowed) return {content:[{type:"text",text:JSON.stringify({ok:false,error:"federation_restricted"})}]};
+    }
     const cls = NODE_TOOL_CLASS[name];
     if (cls) {
       const id = nodeIdentity(tokenId, networkId);
@@ -1593,6 +1601,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
            AND status IN ('delivered','acked','running') LIMIT 2`, effectiveNetId, executor, task);
         if (matches.length === 1 && matches[0].task_id.startsWith("fed_in_")) task = matches[0].task_id;
       }
+      if (!/^fed_in_[0-9a-f]{64}$/.test(task) && externalWork(db,callerTokenId))
+        return {content:[{type:"text" as const,text:JSON.stringify({ok:false,error:"federation_restricted"})}]};
       if (/^fed_in_[0-9a-f]{64}$/.test(task)) {
         const sent = await federatedReply(effectiveNetId, callerTokenIsNetwork ? callerTokenId : null, task, result, "replied");
         if (!sent.ok) return { content: [{ type: "text" as const, text: JSON.stringify(sent) }] };
@@ -2491,10 +2501,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       ttl_seconds: z.number().min(1).max(86400).optional().describe("Task TTL in seconds (default: 3600)"),
       network_id: z.string().max(200).optional().describe("Network scope"),
       parent_task_id: z.string().max(200).optional().describe("Related parent. Use meta.chain=true only to delegate the final answer."),
+      attachments: z.unknown().optional(),
       meta: z.any().optional().describe("Optional task metadata (e.g. attachments)."),
       force: z.boolean().optional().describe("dispatch even if the target is degraded (user tokens only)"),
     },
-    async ({ alias, task, priority, context, from_session: _fromIn, ttl_seconds, network_id: netId, parent_task_id: parentIn, meta, force }) => {
+    async ({ alias, task, priority, context, from_session: _fromIn, ttl_seconds, network_id: netId, parent_task_id: parentIn, meta, attachments, force }) => {
       const fromMismatch = fromIdentityMismatchReply(_fromIn); if (fromMismatch) return fromMismatch;
       const humanSender = !callerTokenIsNetwork && !!enforceUserId;
       const userIdentity = humanSender ? resolveUserTaskFromSession(callerAlias, _fromIn) : null;
@@ -2527,7 +2538,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
 
       if (alias.includes("@")) {
         const sent = await federatedSend(effectiveNetId, callerTokenIsNetwork ? callerTokenId : null,
-          { alias, task, priority, context, ttl_seconds, from: from_session, parent_task_id: parentIn, meta });
+          { alias, task, priority, context, ttl_seconds, from: from_session, parent_task_id: parentIn, meta, attachments });
         return { content: [{ type: "text" as const, text: JSON.stringify(sent) }] };
       }
 
@@ -3093,6 +3104,8 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           }],
         };
       }
+      if (!in_reply_to?.startsWith("fed_in_") && externalWork(db,callerTokenId))
+        return {content:[{type:"text" as const,text:JSON.stringify({ok:false,error:"federation_restricted"})}]};
       if (in_reply_to?.startsWith("fed_")) {
         const sent = attachmentsResult.attachments.length ? { ok: false, error: "federation_text_only" }
           : await federatedReply(effectiveNetId, callerTokenIsNetwork ? callerTokenId : null, in_reply_to, text, replyStatus, alias);

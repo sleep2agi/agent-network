@@ -1,3 +1,4 @@
+import { canonicalPeerName, FederationAudit, socketLimit } from "./federation-security";
 // RFC-044 PR2. No delivery endpoints. A peer belongs to its inviting network.
 import { createHash } from "node:crypto";
 import { request } from "node:https";
@@ -33,7 +34,7 @@ function reject(status = 400, error = "invalid_federation_request"): never {
   throw json({ ok: false, error }, status);
 }
 function validName(name: unknown): string {
-  if (typeof name !== "string" || !/^[\p{L}\p{N}_-]{1,48}$/u.test(name)) reject();
+  if (typeof name !== "string" || !canonicalPeerName.test(name)) reject();
   return name;
 }
 
@@ -61,7 +62,13 @@ export const exchangeHTTPS: Exchange = async (origin, path, data, headers) => {
         chunks.push(chunk);
       });
       res.on("end", () => {
-        try { resolve(JSON.parse(Buffer.concat(chunks).toString())); } catch { fail(); }
+        const raw = Buffer.concat(chunks);
+        if (path.startsWith("/api/federation/v1/")) {
+          resolve({raw,key_id:res.headers["x-anet-key"],proof:{timestamp:Number(res.headers["x-anet-time"]),
+            nonce:res.headers["x-anet-nonce"],signature:res.headers["x-anet-signature"]}});
+          return;
+        }
+        try { resolve(JSON.parse(raw.toString())); } catch { fail(); }
       });
     });
     const timer = setTimeout(() => { fail(new DOMException("timeout","TimeoutError")); req.destroy(); },8000);
@@ -119,7 +126,10 @@ export function rotationMessage(target: string, peer: string, oldKeyId: string, 
 
 function changePeer(db: DbAdapter, localId: string, p: Peer, method: string, routes: boolean, b: any) {
   const peer = p.peer_hub_id, network = p.management_network_id;
-  const clear = () => db.run("DELETE FROM federation_routes WHERE peer_hub_id = ?1", [peer]);
+  const clear = () => {
+    db.run("DELETE FROM federation_routes WHERE peer_hub_id = ?1", [peer]);
+    db.run("DELETE FROM federation_deliveries WHERE peer_id = ?1", [peer]);
+  };
   if (method === "DELETE" && !routes) {
     clear();
     db.run("DELETE FROM hub_peers WHERE peer_hub_id = ?1", [peer]);
@@ -168,7 +178,11 @@ export function federationIdentity(db: DbAdapter, env: NodeJS.ProcessEnv) {
   let identity: ReturnType<typeof loadOrCreateHubIdentity> | undefined;
   if (secret && /^[a-f0-9]{64}$/i.test(secret) && db.atomicTransactions) {
     const key = Buffer.from(secret, "hex");
-    try { identity = loadOrCreateHubIdentity(db, key); } catch { /* disabled, never replace a broken key */ }
+    try {
+      // Legacy case collisions must disable federation only, not prevent Hub startup.
+      db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_name_ci ON hub_peers(lower(peer_name))");
+      identity = loadOrCreateHubIdentity(db, key);
+    } catch { /* disabled, never replace a broken key or silently rename a peer */ }
     finally { key.fill(0); }
   }
   return identity;
@@ -193,12 +207,16 @@ export function createFederationRouter(db: DbAdapter, authenticate: Authenticate
       VALUES (?1,?2,?3,?4,?5,?6,'active')`, [hubId, network, validName(name), url, key, federationFingerprint(key)]);
   };
   // Separate from login. Use the socket peer, never caller-supplied forwarding headers.
+  const discoveryLimit = socketLimit(60);
   const claimLimit = new LoginIpRateLimiter(60_000, 20);
   let lastCleanup = 0;
 
   return async (req: Request, url: URL, peerIp?: string): Promise<Response> => {
+    const path = url.pathname, method = req.method;
+    const audit = new FederationAudit(db, path === claim ? "claim" : path === peers+"/accept" ? "accept"
+      : path === "/api/federation/invites" ? "invite" : method === "GET" ? "list" : "manage");
     try {
-      const path = url.pathname, method = req.method;
+      if (path === discovery && !discoveryLimit(peerIp)) reject(429,"discovery_rate_limited");
       const authorization = req.headers.get("authorization");
       const token = authorization?.match(/^Bearer (\S+)$/i)?.[1] ?? "";
       if (path !== discovery && (token.startsWith("ntok_") || url.searchParams.has("token"))) reject(403);
@@ -236,19 +254,27 @@ export function createFederationRouter(db: DbAdapter, authenticate: Authenticate
             info.fingerprint !== info.key_id || info.key_id !== fingerprint) reject(403);
         return db.transaction(() => {
           if (!consumeConnectionCode(db, id, code)) reject(409, "invite_unavailable");
-          enroll(uid, network, name ?? "peer_" + hub_id.slice(0, 12), hub_id, remote, public_key);
+          const assigned = name ?? "peer_" + hub_id.slice(0, 12).toLowerCase();
+          enroll(uid, network, assigned, hub_id, remote, public_key);
+          audit.actor = uid; audit.network = network; audit.peer = hub_id;
+          audit.name = assigned;
+          audit.record("ok");
           return json({ proof: signFederationRequest(id, message(claim, [...transcript, proof.nonce])) });
         });
       }
 
       const uid = human!.user.user_id;
+      audit.actor = uid;
       if (b.network_id !== undefined && url.searchParams.has("network_id") && b.network_id !== url.searchParams.get("network_id")) reject();
       const match = path === peers + "/accept" ? null : path.match(/^\/api\/federation\/peers\/([A-Za-z0-9_-]+)(\/routes)?$/);
-      const find = (lock = false) => checked(db.get<Peer>("SELECT * FROM hub_peers WHERE peer_hub_id=?1" +
-        (lock && db.dialect === "postgres" ? " FOR UPDATE" : ""), match![1]));
-      const network = b.network_id ?? url.searchParams.get("network_id") ?? (match ? find().management_network_id :
-        db.get<{ id: string }>("SELECT MIN(network_id) AS id FROM network_members WHERE user_id=?1 HAVING COUNT(*)=1", uid)?.id);
+      const network = b.network_id ?? url.searchParams.get("network_id") ?? (match
+        ? db.get<{id:string}>(`SELECT p.management_network_id AS id FROM hub_peers p JOIN users u ON u.user_id=?1
+          LEFT JOIN network_members m ON m.network_id=p.management_network_id AND m.user_id=u.user_id
+          WHERE p.peer_hub_id=?2 AND (u.role='admin' OR m.role IN ('owner','admin'))`,uid,match[1])?.id
+        : db.get<{ id: string }>("SELECT MIN(network_id) AS id FROM network_members WHERE user_id=?1 HAVING COUNT(*)=1", uid)?.id);
+      if (!network && match) reject(404,"peer_not_found");
       authorize(uid, network);
+      audit.network = network;
       if (path === "/api/federation/invites" && method === "POST") {
         if (b.peer_name !== undefined) validName(b.peer_name);
         if (typeof b.peer_fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(b.peer_fingerprint)) reject();
@@ -258,6 +284,7 @@ export function createFederationRouter(db: DbAdapter, authenticate: Authenticate
           const context = JSON.stringify({ uid, network, name: b.peer_name, pin: b.peer_fingerprint });
           if (db.run("UPDATE federation_nonces SET enrollment=?1 WHERE scope=?2 AND nonce_hash=?3",
             [context, "invite:" + id.hubId, hash(code)]).changes !== 1) reject();
+          audit.name = b.peer_name; audit.record("ok");
           return json({ code, fingerprint: id.keyId, expires_at: at + 900 });
         });
       }
@@ -265,35 +292,44 @@ export function createFederationRouter(db: DbAdapter, authenticate: Authenticate
         const name = validName(b.peer_name);
         const peer = decodeConnectionCode(b.code, b.fingerprint);
         if (peer.hubId === id.hubId || peer.origin === origin() || peer.publicKey === id.publicKey) reject();
-        if (db.get("SELECT 1 FROM hub_peers WHERE peer_hub_id=?1 OR peer_name=?2 OR public_key=?3 OR base_url=?4",
+        if (db.get("SELECT 1 FROM hub_peers WHERE peer_hub_id=?1 OR lower(peer_name)=?2 OR public_key=?3 OR base_url=?4",
           peer.hubId, name, peer.publicKey, peer.origin)) reject(409, "peer_conflict");
         if (db.get("SELECT 1 FROM federation_nonces WHERE scope='accepted' AND nonce_hash=?1", hash(b.code))) reject(409);
         const transcript = [hash(b.code), peer.hubId, id.hubId, id.publicKey, origin()];
         const proof = signFederationRequest(id, message(claim, transcript));
+        audit.name = name; audit.record("pending");
         const ack = await exchange(peer.origin, claim, { code: b.code, hub_id: id.hubId, public_key: id.publicKey, hub_url: origin(), proof });
         return db.transaction(() => {
           if (!verifyFederationRequest(db, peer, message(claim, [...transcript, proof.nonce]), ack.proof)) reject(403);
           if (db.run(`INSERT INTO federation_nonces(scope,nonce_hash,expires_at) VALUES ('accepted',?1,?2)
             ON CONFLICT(scope,nonce_hash) DO NOTHING`, [hash(b.code), peer.expiresAt + 60]).changes !== 1) reject(409);
           enroll(uid, network, name, peer.hubId, peer.origin, peer.publicKey);
+          audit.peer = peer.hubId; audit.name = name; audit.record("ok");
           return json({ ok: true, peer_id: peer.hubId, status: "active" });
         });
       }
       if (path === peers && method === "GET") {
-        return json({ peers: db.all<Peer>(`SELECT peer_hub_id, peer_name, management_network_id, base_url, public_key, key_id,
+        const rows = db.all<Peer>(`SELECT peer_hub_id, peer_name, management_network_id, base_url, public_key, key_id,
             previous_public_key, previous_key_expires_at, status, requests_per_minute
             FROM hub_peers WHERE management_network_id=?1 ORDER BY peer_name`, network)
           .map(row => ({ ...checked(row), peer_id: row.peer_hub_id, fingerprint: row.key_id,
-            routes: activeFederationRoutes(db, row.peer_hub_id, network) })) });
+            routes: activeFederationRoutes(db, row.peer_hub_id, network) }));
+        audit.record("ok");
+        return json({ peers:rows });
       }
       if (!match) reject(404);
       return db.transaction(() => {
-        const peer = find(true);
-        if (peer.management_network_id !== network) reject(403);
+        const peer = checked(db.get<Peer>("SELECT * FROM hub_peers WHERE peer_hub_id=?1 AND management_network_id=?2" +
+          (db.dialect === "postgres" ? " FOR UPDATE" : ""), match[1],network));
+        audit.peer = peer.peer_hub_id; audit.name = peer.peer_name;
+        audit.action = match[2] ? "routes" : method === "DELETE" ? "delete" : b.rotation ? "rotate"
+          : ["active","suspended","revoked"].includes(b.status) ? b.status : "manage";
         changePeer(db, id.hubId, peer, method, !!match[2], b);
+        audit.record("ok");
         return json({ ok: true });
       });
     } catch (err) {
+      if (path !== discovery) audit.failure(err instanceof Response ? err.status : 400);
       if (err instanceof Response) return err;
       return json({ ok: false, error: "federation_request_rejected" }, 400);
     }

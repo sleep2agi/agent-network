@@ -1,5 +1,6 @@
 // Opt in with the disposable Docker container's private IPv4. No production
 // credentials, DNS override, bypassed TLS checks or mocked federation requests.
+import { Database } from "bun:sqlite";
 import { test, expect } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -47,7 +48,7 @@ test.skipIf(!ip)("two real HTTPS hubs pair, deliver MCP and REST tasks and retur
     const proc = Bun.spawn([process.execPath,"-e",child], {
       cwd: join(import.meta.dir,".."),stdout:"ignore",stderr:"ignore",
       env:{PATH:process.env.PATH,HOME:home,TMPDIR:home,NODE_ENV:"test",COMMHUB_DATA_DIR:home,
-        COMMHUB_DB:join(home,"hub.db"),DATABASE_URL:"",COMMHUB_UPLOADS_DIR:join(home,"uploads"),
+        COMMHUB_MCP_SERVER_POOL:"1",COMMHUB_DB:join(home,"hub.db"),DATABASE_URL:"",COMMHUB_UPLOADS_DIR:join(home,"uploads"),
         COMMHUB_FEDERATION_KEY:randomBytes(32).toString("hex"),COMMHUB_FEDERATION_MESSAGING:"1",
         COMMHUB_PUBLIC_URL:"https://" + ip + ":" + proxy.port,COMMHUB_FEDERATION_ALLOW_PRIVATE_CIDRS:ip+"/32",
         NODE_EXTRA_CA_CERTS:cert},
@@ -72,6 +73,9 @@ test.skipIf(!ip)("two real HTTPS hubs pair, deliver MCP and REST tasks and retur
       const r = await fetch(base+"/mcp",{method:"POST",headers:{
         Authorization:"Bearer "+node,"Content-Type":"application/json",Accept:"application/json, text/event-stream","MCP-Protocol-Version":"2025-03-26"},
         body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name,arguments:args}})});
+      if (name==="send_task" || name==="send_reply" || name==="report_completion")
+        expect(r.headers.get("content-type")).toContain("application/json");
+      if (name==="get_inbox") expect(r.headers.get("content-type")).toContain("text/event-stream");
       const raw = await r.text();
       if (!raw.trim()) throw Error("empty "+name+" "+r.status);
       const res = JSON.parse(raw.split("\n").filter(line=>line.startsWith("data:")).at(-1)?.slice(5) ?? raw);
@@ -80,7 +84,8 @@ test.skipIf(!ip)("two real HTTPS hubs pair, deliver MCP and REST tasks and retur
       if (!result.ok) throw Error(name+" "+result.error);
       return result;
     }
-    return { api, tool, info:await api("/.well-known/anet-hub.json"),
+    return { api, tool,
+      asNode:(path:string)=>api(path,{},"POST",node), info:await api("/.well-known/anet-hub.json"),
       rest:(task:string)=>api("/api/task",{alias:"target@hub_b",task},"POST",node) };
   }
   try {
@@ -93,16 +98,25 @@ test.skipIf(!ip)("two real HTTPS hubs pair, deliver MCP and REST tasks and retur
     await a.api(peers+b.info.hub_id+"/routes",{direction:"outbound",allowed_senders:["sender"]},"PUT");
     await expect(a.rest("blocked")).rejects.toThrow("403");
     await b.api(peers+a.info.hub_id+"/routes",{direction:"inbound",exposed_aliases:["target"]},"PUT");
+    await expect(a.tool("send_task",{alias:"target@hub_b",task:"blocked",attachments:[{}]})).rejects.toThrow("federation_text_only");
+    const marker = randomBytes(16).toString("hex");
     for (const mode of ["send_reply","report_completion"]) {
-      const sent = mode==="send_reply" ? await a.tool("send_task",{alias:"target@hub_b",task:mode}) : await a.rest(mode);
+      const sent = mode==="send_reply" ? await a.tool("send_task",{alias:"target@hub_b",task:mode+marker}) : await a.rest(mode+marker);
       expect(sent.ok).toBe(true);
       const inbox = await b.tool("get_inbox",{alias:"target"});
-      const item = inbox.messages.find((m:any)=>m.content===mode);
+      const item = inbox.messages.find((m:any)=>m.content.includes(mode));
+      expect(item?.content).toContain("<untrusted-cross-hub-");
       expect(item?.meta).toMatchObject({origin_type:"federated",origin_hub_id:a.info.hub_id,origin_peer_name:"hub_a",origin_alias:"sender",remote_task_id:sent.task_id});
-      const answer = "done "+mode;
+      await expect(b.tool("list_network_secrets",{})).rejects.toThrow("federation_restricted");
+      for (const path of ["/api/providers","/api/secrets","/api/federation/invites","/api/nodes/id_target/rules"])
+        await expect(b.asNode(path)).rejects.toThrow("403 federation_restricted");
+      const answer = "done "+mode+marker;
       await b.tool(mode,mode==="send_reply" ? {in_reply_to:item.task_id,text:answer} : {alias:"target",task:item.task_id,result:answer});
       const back = await a.tool("get_inbox",{alias:"sender"});
-      expect(back.messages.some((m:any)=>m.content===answer && m.from_session==="target@hub_b" && m.meta.remote_task_id===sent.task_id)).toBe(true);
+      const reply = back.messages.find((m:any)=>m.content.includes(answer) && m.from_session==="target@hub_b" && m.meta.remote_task_id===sent.task_id);
+      expect(reply?.content).toContain("<untrusted-cross-hub-");
+      await expect(a.tool("list_network_secrets",{})).rejects.toThrow("federation_restricted");
+      await a.tool("ack_inbox",{alias:"sender",message_id:reply.id});
     }
     for (const [code,expected] of [[500,"502 peer_rejected"],[302,"502 peer_rejected"],[200,"502 invalid_peer_ack"],
                                     [429,"429 peer_rejected"],[504,"504 peer_timeout"]] as const) {
@@ -110,6 +124,19 @@ test.skipIf(!ip)("two real HTTPS hubs pair, deliver MCP and REST tasks and retur
       await expect(a.rest("fault "+code)).rejects.toThrow(expected);
     }
     expect(followed).toBe(0);
+    for (const [alias,ops] of [["sender",["send_task","receive_reply"]],["target",["receive_task","send_reply"]]] as const) {
+      const store = new Database(join(dir,alias,"hub.db"),{readonly:true});
+      try {
+        const rows = store.query("SELECT action,detail FROM audit_log WHERE target_type='federation'").all() as {action:string;detail:string}[];
+        for (const op of ops) {
+          const ok = rows.filter(r=>r.action==="federation."+op && JSON.parse(r.detail).result==="ok");
+          expect(ok.length).toBe(2);
+          expect(ok.every(r=>JSON.parse(r.detail).task_id && JSON.parse(r.detail).peer_id)).toBe(true);
+        }
+        if (alias==="sender") expect(rows.some(r=>r.action==="federation.send_task" && JSON.parse(r.detail).result==="failed")).toBe(true);
+        expect(rows.some(r=>r.detail.includes(marker) || r.detail.includes(invite.code))).toBe(false);
+      } finally { store.close(); }
+    }
   } finally {
     for (const proxy of proxies) proxy.stop(true);
     for (const proc of children) { proc.kill(); await proc.exited; }
