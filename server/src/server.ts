@@ -324,6 +324,21 @@ import { handleTurnPriceRule } from "./turn-price-rules.js";
 import { readBuildInfo } from "./build-info.js";
 import { requestProviderApplication } from "./daemon-provider-snapshots.js";
 import { authorizeNodeSecretAccess, requestNodeSecrets, getScopedSecrets } from "./scoped-secrets.js";
+import {
+  createUserSecretGrant,
+  deleteUserSecret,
+  getUserSecretPlaintext,
+  isNodePrivateToOwner,
+  listUserSecretGrants,
+  listUserSecrets,
+  revokeActiveUserSecretGrantsForNode,
+  revokeActiveUserSecretGrantsForUserInNetwork,
+  revokeActiveUserSecretGrantsForUserNode,
+  revokeUserSecretGrantByOwner,
+  upsertUserSecret,
+} from "./user-secrets.js";
+import { validScopedSecretKey } from "./shared/scoped-secret-contract.js";
+import { VaultError } from "./vault.js";
 import { readEnvTransportLog } from "./env-transport-gate.js";
 import { enforceImpactOf, normalizePeerAllowlist, normalizeToolAllowlist, restAllowlistVerdict, restRouteLabel } from "./node-permissions.js";
 import { labelRoute, mcpRouteLabel, recordRouteTiming, routeStats, setRouteCallerMasterToken, setRouteCallerTokenReader, takeTickRouteCosts, timedJob } from "./route-timing.js";
@@ -447,7 +462,8 @@ const SERVER_VERSION_SOURCE = RESOLVED_VERSION.source;
 // skillhub_control(#5990):SkillHub HTTP 全读写/审核 + 按节点安装/卸载门铃 + GET /api/network/team-skills 全网同步。
 // task_sender_is_node_owner(#6012):Hub 剥离客户端伪造的 meta.sender_is_node_owner 并权威落布尔值(含无主节点显式 false),节点据此判定可信本机直读。
 // node_owner_assign(#7046):支持网络 owner/admin 通过 PUT /api/nodes/:id/owner 将节点人类负责人指派给同网非只读成员（含普通成员 member）或清空为 null。
-export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "node_lifecycle_grants", "create_node_department", "storage_relay", "skillhub_control", "task_sender_is_node_owner", "node_owner_assign"] as const;
+// user_secrets_v1(#7053):个人密钥库（user_secrets + AES-256-GCM AAD 隔离）与仅本人私有节点授权 + 三处自动吊销护栏。
+export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "node_lifecycle_grants", "create_node_department", "storage_relay", "skillhub_control", "task_sender_is_node_owner", "node_owner_assign", "user_secrets_v1"] as const;
 
 // In-memory log ring buffer — last N lines streamed via /api/server-logs.
 // Wraps console.log/info/warn/error so EVERY existing log call lands here
@@ -4593,6 +4609,20 @@ const served = Bun.serve({
         const result = removeNetworkMember(netId, targetUid);
         if (result.ok) {
           logAudit(resolved.user.user_id, resolved.user.username, "member_removed", "network", netId, targetUid, undefined, netId);
+          // #7053 auto-revoke hook #3: member removed from network -> revoke all active personal secret grants in this network.
+          const revokedGrants = revokeActiveUserSecretGrantsForUserInNetwork(netId, targetUid, "member_removed");
+          if (revokedGrants.length > 0) {
+            logAudit(
+              resolved.user.user_id,
+              resolved.user.username,
+              "user_secret_grants_auto_revoked",
+              "user",
+              targetUid,
+              JSON.stringify({ reason: "member_removed", revoked_count: revokedGrants.length, grant_ids: revokedGrants.map((g) => g.grant_id) }),
+              getClientIP(req),
+              netId,
+            );
+          }
           closeUserStreamsInNetwork(netId, targetUid);
         }
         return withCors(req, Response.json(result, { status: result.ok ? 200 : 400 }));
@@ -5986,6 +6016,28 @@ const served = Bun.serve({
       const nextSenders = senders.length ? JSON.stringify(senders) : null;
       db.run("UPDATE nodes SET inbox_allowlist = ?1 WHERE node_id = ?2", [nextSenders, node5.node_id]);
       logAudit(restAuth.userId, restAuth.username, "node_inbox_allowlist_changed", "node", node5.node_id, JSON.stringify({ from: node5.inbox_allowlist, to: nextSenders, ...permissionManagementAudit(permissionCaller) }), getClientIP(req), node5.network_id);
+      // #7053 auto-revoke hook #1: node inbox widened (no longer strictly private to owner) -> revoke all active personal secret grants on this node.
+      const ownerRow5 = node5.owner_user_id
+        ? db.get<{ username: string | null }>("SELECT username FROM users WHERE user_id = ?1", node5.owner_user_id)
+        : null;
+      const stillPrivateToOwner = Boolean(
+        node5.owner_user_id && isNodePrivateToOwner(nextSenders, { userId: node5.owner_user_id, username: ownerRow5?.username ?? null }),
+      );
+      if (!stillPrivateToOwner) {
+        const revokedGrants = revokeActiveUserSecretGrantsForNode(node5.network_id, node5.node_id, "node_shared");
+        if (revokedGrants.length > 0) {
+          logAudit(
+            restAuth.userId,
+            restAuth.username,
+            "user_secret_grants_auto_revoked",
+            "node",
+            node5.node_id,
+            JSON.stringify({ reason: "node_shared", revoked_count: revokedGrants.length, grant_ids: revokedGrants.map((g) => g.grant_id) }),
+            getClientIP(req),
+            node5.network_id,
+          );
+        }
+      }
       return withCors(req, Response.json({ ok: true, node_id: node5.node_id, senders: senders.length ? senders : null }));
     }
     // #7046 —— 指派/清空节点人类负责人：PUT /api/nodes/:id/owner { owner_user_id: string | null }
@@ -6063,6 +6115,33 @@ const served = Bun.serve({
         getClientIP(req),
         targetNode.network_id,
       );
+      // #7053 auto-revoke hook #2: node owner changed or cleared -> revoke previous owner's active personal secret grants on this node.
+      if (previousOwner && previousOwner !== nextOwner) {
+        const revokedGrants = revokeActiveUserSecretGrantsForUserNode(
+          targetNode.network_id,
+          previousOwner,
+          targetNode.node_id,
+          "owner_changed",
+        );
+        if (revokedGrants.length > 0) {
+          logAudit(
+            restAuth.userId,
+            restAuth.username,
+            "user_secret_grants_auto_revoked",
+            "node",
+            targetNode.node_id,
+            JSON.stringify({
+              reason: "owner_changed",
+              previous_owner: previousOwner,
+              next_owner: nextOwner,
+              revoked_count: revokedGrants.length,
+              grant_ids: revokedGrants.map((g) => g.grant_id),
+            }),
+            getClientIP(req),
+            targetNode.network_id,
+          );
+        }
+      }
       return withCors(req, Response.json({
         ok: true,
         node_id: targetNode.node_id,
@@ -7740,6 +7819,273 @@ const served = Bun.serve({
       }
       // 轮询端点（/secrets/:request_id）保持原样：它返回的是某次请求的回执，不挂 pending。
       return withCors(req, Response.json(result));
+    }
+
+    // ── #7053 Phase 1: Personal Secrets Vault (`user_secrets`) & Private-Node Grants ──
+    // Strictly isolated from org `network_secrets`:
+    //   - All `/api/user-secrets*` routes require a human token and are strictly scoped to `restAuth.userId`
+    //     (network owner/admin CANNOT read, write, or grant another user's personal secrets).
+    //   - Emergency admin revocation is exposed solely via `POST /api/networks/:netId/users/:userId/user-secrets/revoke-all`.
+    const userSecretsRevokeAllMatch = url.pathname.match(/^\/api\/networks\/([^/]+)\/users\/([^/]+)\/user-secrets\/revoke-all$/);
+    if (userSecretsRevokeAllMatch && req.method === "POST") {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      let netId: string;
+      let targetUserId: string;
+      try {
+        netId = decodeURIComponent(userSecretsRevokeAllMatch[1]);
+        targetUserId = decodeURIComponent(userSecretsRevokeAllMatch[2]);
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_params" }, { status: 400 }));
+      }
+      const callerRole = restCallerNetworkRole(restAuth, netId);
+      if (!isAdmin && callerRole !== "owner" && callerRole !== "admin") {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin required" }, { status: 403 }));
+      }
+      const revoked = revokeActiveUserSecretGrantsForUserInNetwork(netId, targetUserId, "admin_revoked");
+      const grantIds = revoked.map((g) => g.grant_id);
+      logAudit(
+        restAuth.userId,
+        restAuth.username,
+        "user_secrets_admin_revoked_all",
+        "user",
+        targetUserId,
+        JSON.stringify({ reason: "admin_revoked", revoked_count: revoked.length, grant_ids: grantIds }),
+        getClientIP(req),
+        netId,
+      );
+      return withCors(req, Response.json({
+        ok: true,
+        network_id: netId,
+        user_id: targetUserId,
+        revoked_count: revoked.length,
+        grant_ids: grantIds,
+      }));
+    }
+
+    const userSecretsRoot = url.pathname === "/api/user-secrets";
+    const userSecretGrantDeleteMatch = url.pathname.match(/^\/api\/user-secrets\/grants\/([^/]+)$/);
+    const userSecretGrantCreateMatch = !userSecretGrantDeleteMatch
+      ? url.pathname.match(/^\/api\/user-secrets\/([^/]+)\/grants$/)
+      : null;
+    const userSecretKeyMatch = !userSecretGrantDeleteMatch && !userSecretGrantCreateMatch
+      ? url.pathname.match(/^\/api\/user-secrets\/([^/]+)$/)
+      : null;
+    if (userSecretsRoot || userSecretGrantDeleteMatch || userSecretGrantCreateMatch || userSecretKeyMatch) {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId || !restAuth.userId) return userTokenRequired(req);
+      const networkId = url.searchParams.get("network_id")?.trim() || singleNetworkId(restScope);
+      if (!networkId) {
+        return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
+      }
+      const callerRole = restCallerNetworkRole(restAuth, networkId);
+      if (!callerRole) {
+        return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
+      }
+      const currentUserId = restAuth.userId;
+
+      if (userSecretsRoot && req.method === "GET") {
+        const secrets = listUserSecrets(currentUserId, networkId);
+        const grants = listUserSecretGrants(currentUserId, networkId);
+        return withCors(req, Response.json({ ok: true, network_id: networkId, secrets, grants }));
+      }
+
+      if (userSecretKeyMatch && req.method === "PUT") {
+        let key: string;
+        try { key = decodeURIComponent(userSecretKeyMatch[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_secret_key" }, { status: 400 })); }
+        let body: any;
+        try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 })); }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+        }
+        try {
+          const res = upsertUserSecret(currentUserId, networkId, key, body.value, {
+            hasDescription: Object.prototype.hasOwnProperty.call(body, "description"),
+            description: body.description,
+          });
+          if (!res.ok) return withCors(req, Response.json(res, { status: 400 }));
+          logAudit(
+            currentUserId,
+            restAuth.username,
+            "user_secret_upserted",
+            "user_secret",
+            key,
+            JSON.stringify({ version: res.secret.version, fingerprint: res.secret.fingerprint }),
+            getClientIP(req),
+            networkId,
+          );
+          return withCors(req, Response.json({ ok: true, network_id: networkId, secret: res.secret }));
+        } catch (err) {
+          if (err instanceof VaultError) {
+            const status = err.code === "vault_master_key_missing" || err.code === "vault_master_key_invalid" || err.code === "vault_decrypt_failed" ? 503 : 400;
+            return withCors(req, Response.json({ ok: false, error: err.code }, { status }));
+          }
+          throw err;
+        }
+      }
+
+      if (userSecretKeyMatch && req.method === "DELETE") {
+        let key: string;
+        try { key = decodeURIComponent(userSecretKeyMatch[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_secret_key" }, { status: 400 })); }
+        if (!validScopedSecretKey(key)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_secret_key" }, { status: 400 }));
+        }
+        const del = deleteUserSecret(currentUserId, networkId, key);
+        if (!del.deleted) {
+          return withCors(req, Response.json({ ok: false, error: "user_secret_not_found" }, { status: 404 }));
+        }
+        logAudit(
+          currentUserId,
+          restAuth.username,
+          "user_secret_deleted",
+          "user_secret",
+          key,
+          JSON.stringify({ revoked_grants: del.revokedGrantIds.length, grant_ids: del.revokedGrantIds }),
+          getClientIP(req),
+          networkId,
+        );
+        return withCors(req, Response.json({
+          ok: true,
+          network_id: networkId,
+          key,
+          deleted: true,
+          revoked_grants: del.revokedGrantIds.length,
+          grant_ids: del.revokedGrantIds,
+        }));
+      }
+
+      if (userSecretGrantCreateMatch && req.method === "POST") {
+        let key: string;
+        try { key = decodeURIComponent(userSecretGrantCreateMatch[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_secret_key" }, { status: 400 })); }
+        if (!validScopedSecretKey(key)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_secret_key" }, { status: 400 }));
+        }
+        let body: any;
+        try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 })); }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+        }
+        const nodeId = typeof body.node_id === "string" ? body.node_id.trim() : "";
+        if (!nodeId) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400 }));
+        }
+        const targetEnvName = body.target_env_name !== undefined ? String(body.target_env_name).trim() : key;
+        if (!validScopedSecretKey(targetEnvName)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_secret_key", message: "target_env_name must be a valid non-reserved uppercase env name" }, { status: 400 }));
+        }
+
+        // Hard precondition #1: target node exists in this network and is not deleted.
+        const targetNode = db.get<{
+          node_id: string;
+          alias: string | null;
+          network_id: string | null;
+          owner_user_id: string | null;
+          inbox_allowlist: string | null;
+          lifecycle_state: string | null;
+        }>(
+          "SELECT node_id, alias, network_id, owner_user_id, inbox_allowlist, lifecycle_state FROM nodes WHERE node_id = ?1 AND network_id = ?2",
+          nodeId, networkId,
+        );
+        if (!targetNode || targetNode.lifecycle_state === "deleted") {
+          return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
+        }
+
+        // Hard precondition #2: target node MUST be owned by the current user (even network admin cannot grant to someone else's node).
+        if (!targetNode.owner_user_id || targetNode.owner_user_id !== currentUserId) {
+          return withCors(req, Response.json({
+            ok: false,
+            error: "node_owner_required",
+            message: "personal secrets can only be granted to nodes owned by you",
+          }, { status: 403 }));
+        }
+
+        // Hard precondition #3: target node MUST be strictly private to owner (non-null inbox_allowlist containing only self).
+        const ownerUserRow = db.get<{ username: string | null }>("SELECT username FROM users WHERE user_id = ?1", currentUserId);
+        const ownerUsername = ownerUserRow?.username ?? restAuth.username ?? null;
+        if (!isNodePrivateToOwner(targetNode.inbox_allowlist, { userId: currentUserId, username: ownerUsername })) {
+          return withCors(req, Response.json({
+            ok: false,
+            error: "node_not_private_to_owner",
+            message: "personal secrets can only be granted to a private node whose inbox_allowlist permits only you",
+          }, { status: 400 }));
+        }
+
+        // Decrypt personal secret with strict AAD binding (`user:${currentUserId}:net:${networkId}:key:${key}`).
+        let plaintext: string | null;
+        try {
+          plaintext = getUserSecretPlaintext(currentUserId, networkId, key);
+        } catch (err) {
+          if (err instanceof VaultError) {
+            const status = err.code === "vault_master_key_missing" || err.code === "vault_master_key_invalid" || err.code === "vault_decrypt_failed" ? 503 : 400;
+            return withCors(req, Response.json({ ok: false, error: err.code }, { status }));
+          }
+          throw err;
+        }
+        if (plaintext === null) {
+          return withCors(req, Response.json({ ok: false, error: "user_secret_not_found" }, { status: 404 }));
+        }
+
+        const grant = createUserSecretGrant({
+          userId: currentUserId,
+          networkId,
+          secretKey: key,
+          nodeId: targetNode.node_id,
+          targetEnvName,
+        });
+
+        // Push value via the existing `node_secrets` lane when the node supports it (never echoes plaintext).
+        const revision = Number.isSafeInteger(body.revision) && body.revision >= 0 ? body.revision : 0;
+        const dispatch = requestNodeSecrets(
+          { userId: currentUserId, isNode: false, networkId },
+          targetNode.node_id,
+          "put",
+          targetEnvName,
+          plaintext,
+          revision,
+          false,
+        );
+        let delivery: { queued: true; request_id: string } | { queued: false; reason: string };
+        if (dispatch.ok) {
+          if (targetNode.alias) {
+            pushEvent(targetNode.alias, { type: "node_secrets", request_id: dispatch.request_id }, networkId);
+          }
+          delivery = { queued: true, request_id: dispatch.request_id };
+        } else {
+          delivery = { queued: false, reason: dispatch.error };
+        }
+
+        logAudit(
+          currentUserId,
+          restAuth.username,
+          "user_secret_granted",
+          "user_secret_grant",
+          grant.grant_id,
+          JSON.stringify({ secret_key: key, node_id: targetNode.node_id, target_env_name: targetEnvName, queued: delivery.queued }),
+          getClientIP(req),
+          networkId,
+        );
+        return withCors(req, Response.json({ ok: true, grant, delivery }));
+      }
+
+      if (userSecretGrantDeleteMatch && req.method === "DELETE") {
+        let grantId: string;
+        try { grantId = decodeURIComponent(userSecretGrantDeleteMatch[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_grant_id" }, { status: 400 })); }
+        const revoked = revokeUserSecretGrantByOwner(currentUserId, networkId, grantId, "user_revoked");
+        if (!revoked) {
+          return withCors(req, Response.json({ ok: false, error: "grant_not_found" }, { status: 404 }));
+        }
+        logAudit(
+          currentUserId,
+          restAuth.username,
+          "user_secret_grant_revoked",
+          "user_secret_grant",
+          revoked.grant_id,
+          JSON.stringify({ secret_key: revoked.secret_key, node_id: revoked.node_id, target_env_name: revoked.target_env_name, reason: "user_revoked" }),
+          getClientIP(req),
+          networkId,
+        );
+        return withCors(req, Response.json({ ok: true, grant: revoked }));
+      }
     }
 
     if (url.pathname === "/api/dm" || url.pathname === "/api/dm/threads") {
