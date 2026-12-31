@@ -18,8 +18,10 @@
 
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
+  rmSync,
   statSync,
   symlinkSync,
 } from "fs";
@@ -52,15 +54,22 @@ export interface PrepareGrokIsolatedCwdResult {
 }
 
 /**
- * Idempotent: re-running with the same userCwd/nodeId is safe and cheap.
- * Existing symlinks are left as-is; we never overwrite or unlink.
+ * Reconciles the farm against the current `readdir(userCwd)` on every call:
+ * existing symlinks are left as-is only when they still point at the right
+ * source and the source still exists; dangling, stale, or wrong-target
+ * symlinks are removed and rebuilt; real files/dirs that happen to sit at a
+ * farm path are left untouched (and warned about) so a stray copy written
+ * through the farm is never silently deleted; and farm symlinks whose source
+ * entry no longer exists in `userCwd` are pruned, so a deleted/renamed
+ * project entry never leaves a dangling link behind.
  *
  * Per-entry try/catch ensures a single bad symlink (permission denied,
  * cross-device, etc.) doesn't break the whole loop — we warn and move on.
  *
  * Top-level mirroring only (no recursion). Mid-session new files in the
- * user cwd are NOT picked up until the next `prepare` call — acceptable
- * trade-off for #204 P0 (P3 follow-up: fs.watch + relink).
+ * user cwd are picked up on the next `prepare` call — which runs once per
+ * `processWithGrok` turn, so a new entry is visible on the current turn
+ * rather than only after a restart.
  */
 export function prepareGrokIsolatedCwd(
   opts: PrepareGrokIsolatedCwdInput,
@@ -99,14 +108,45 @@ export function prepareGrokIsolatedCwd(
 
   let symlinked = 0;
   let skipped = 0;
+  const seen = new Set<string>();
   for (const entry of entries) {
     if (entry === ".mcp.json") {
       skipped++;
       continue;
     }
+    seen.add(entry);
     const src = join(userCwd, entry);
     const dst = join(isolatedCwd, entry);
-    if (existsSync(dst)) continue; // idempotent — restart-safe
+    try {
+      const dstStat = lstatSync(dst);
+      if (dstStat.isSymbolicLink()) {
+        // Keep only a link that still resolves to this entry's source.
+        // A dangling link (source deleted/renamed) or a link pointing
+        // elsewhere is rebuilt below; `existsSync` alone can't tell these
+        // apart, which is why the old `if (existsSync(dst)) continue`
+        // left dangling links behind forever.
+        if (existsSync(dst) && dstStat.isSymbolicLink()) {
+          try {
+            if (statSync(dst).ino === statSync(src).ino) continue;
+          } catch {
+            // Source vanished between readdir and stat — fall through and
+            // rebuild; the statSync(src) below will warn and skip.
+          }
+        }
+        rmSync(dst, { force: true });
+      } else {
+        // A real file/dir landed at the farm path (e.g. written through
+        // the farm before it was a symlink). Never clobber user data.
+        warn(`#204 keep non-symlink ${entry} in isolated cwd (not a symlink)`);
+        continue;
+      }
+    } catch (e: any) {
+      if (e?.code !== "ENOENT") {
+        warn(`#204 lstat ${entry}: ${e?.message || e}`);
+        continue;
+      }
+      // ENOENT: no farm entry yet — create it below.
+    }
     try {
       const st = statSync(src);
       symlinkSync(src, dst, st.isDirectory() ? "dir" : "file");
@@ -114,6 +154,23 @@ export function prepareGrokIsolatedCwd(
     } catch (e: any) {
       warn(`#204 skip symlink ${entry}: ${e?.message || e}`);
     }
+  }
+
+  // Prune farm symlinks whose source entry no longer exists in userCwd
+  // (deleted or renamed since the last prepare). Real files/dirs are left
+  // alone — only symlinks are farm-owned.
+  try {
+    for (const farmEntry of readdirSync(isolatedCwd)) {
+      if (seen.has(farmEntry)) continue;
+      const dst = join(isolatedCwd, farmEntry);
+      try {
+        if (lstatSync(dst).isSymbolicLink()) rmSync(dst, { force: true });
+      } catch {
+        // Vanished between readdir and lstat — nothing to prune.
+      }
+    }
+  } catch (e: any) {
+    warn(`#204 prune farm failed: ${e?.message || e}`);
   }
 
   return { cwd: isolatedCwd, isolated: true, symlinked, skipped };
