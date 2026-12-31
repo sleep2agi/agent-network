@@ -567,3 +567,156 @@ describe("#6075 mapHubProviderToOpenCodeV2Custom lossless mapping & runtime wiri
     }
   });
 });
+
+describe("#15 MiniMax effort encoding", () => {
+  const targets = ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"];
+  const efforts = ["low", "medium", "high", "xhigh", "max"];
+  const body = (effort: string) => ({ thinking: { type: "adaptive" }, output_config: { effort } });
+  const variants = efforts.map(id => ({ id, body: body(id) }));
+  const hub = {
+    id: "mm-gateway", label: "MiniMax", protocol: "anthropic-messages" as const,
+    baseUrl: "https://gateway.example/anthropic", models: [...targets, "MiniMax-M3", "DeepSeek-Flash"],
+  };
+
+  test("Hub mapping, private config, safe readback and inline config agree", () => {
+    const dir = makeTempWorkDir("mm");
+    try {
+      const mapped = mapHubProviderToOpenCodeV2Custom(hub);
+      const saved = upsertCustomProvider(dir, mapped.input);
+      const disk = JSON.parse(readFileSync(openCodeV2ConfigPath(dir), "utf8")).providers[hub.id];
+      expect(disk).toEqual(mapped.provider);
+      expect(listCustomProviders(dir)).toEqual([saved.provider]);
+      const child: NodeJS.ProcessEnv = {};
+      wireOpenCodeV2NativeProviders(child, { workDir: dir, parentEnv: { [mapped.envName]: "fixture" }, configEnvKeys: [mapped.envName] });
+      expect(JSON.parse(child.OPENCODE_CONFIG_CONTENT!).providers[hub.id]).toEqual(disk);
+      for (const model of targets) {
+        expect(disk.models[model]).toEqual({ name: model, body: body("max"), variants });
+        expect(saved.provider.models.find(m => m.modelID === model)?.variants).toEqual([...efforts].sort());
+      }
+      for (const model of ["MiniMax-M3", "DeepSeek-Flash"]) expect(disk.models[model]).toEqual({ name: model });
+      const other = mapHubProviderToOpenCodeV2Custom({ ...hub, protocol: "openai-chat-completions" });
+      expect(other.provider.models?.[targets[0]]).toEqual({ name: targets[0] });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("native catalog with no Hub providers gets only model overrides; unrelated models stay untouched", () => {
+    const dir = makeTempWorkDir("catalog");
+    try {
+      const opts = { workDir: dir, configEnvKeys: [], parentEnv: {} };
+      const child = { OPENCODE_CONFIG_CONTENT: JSON.stringify({ model: "minimax/MiniMax-M4" }) };
+      expect(wireOpenCodeV2NativeProviders(child, opts).wiredProviders).toEqual([]);
+      expect(JSON.parse(child.OPENCODE_CONFIG_CONTENT).providers).toEqual({
+        minimax: { models: Object.fromEntries(targets.map(id => [id, { body: body("max"), variants }])) },
+      });
+      expect(existsSync(openCodeV2ConfigPath(dir))).toBe(false);
+      const existing = {
+        name: "Keep", settings: { baseURL: hub.baseUrl }, models: {
+          "MiniMax-M4": { limit: { context: 10000 }, variants: [], body: { output_config: { format: "text" } } },
+          "MiniMax-M3": { variants: [{ id: "thinking" }] },
+          "MiniMax-M3.1-Flash": { disabled: true },
+        },
+      };
+      child.OPENCODE_CONFIG_CONTENT = JSON.stringify({ model: "minimax/MiniMax-M4", providers: { minimax: existing } });
+      wireOpenCodeV2NativeProviders(child, opts);
+      const result = JSON.parse(child.OPENCODE_CONFIG_CONTENT).providers.minimax;
+      expect(result.settings).toEqual(existing.settings);
+      expect(result.models["MiniMax-M3"]).toEqual(existing.models["MiniMax-M3"]);
+      expect(result.models["MiniMax-M3.1-Flash"]).toEqual({ disabled: true });
+      expect(result.models["MiniMax-M4"].limit.context).toBe(10000);
+      expect(result.models["MiniMax-M4"].body.output_config).toEqual({ format: "text", effort: "max" });
+      expect(result.models["MiniMax-M4"].variants).toEqual(variants);
+      for (const model of ["minimax/MiniMax-M3", "other/MiniMax-M4"]) {
+        child.OPENCODE_CONFIG_CONTENT = JSON.stringify({ model });
+        wireOpenCodeV2NativeProviders(child, opts);
+        expect(JSON.parse(child.OPENCODE_CONFIG_CONTENT)).toEqual({ model });
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("missing credentials never resurrect a skipped MiniMax provider", () => {
+    const dir = makeTempWorkDir("revoked");
+    try {
+      const mapped = mapHubProviderToOpenCodeV2Custom({ ...hub, id: "minimax" });
+      upsertCustomProvider(dir, mapped.input);
+      const child = { OPENCODE_CONFIG_CONTENT: JSON.stringify({ model: "minimax/MiniMax-M4" }) };
+      const result = wireOpenCodeV2NativeProviders(child, {
+        workDir: dir, parentEnv: {}, configEnvKeys: [mapped.envName], allowMissingCredentials: true,
+      });
+      expect(result.skippedProviders[0].providerId).toBe("minimax");
+      expect(JSON.parse(child.OPENCODE_CONFIG_CONTENT).providers).toBeUndefined();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("legacy Hub maps encode as V2 arrays and never accept arbitrary request bodies", () => {
+    const dir = makeTempWorkDir("legacy-map");
+    try {
+      const input = { id: "other", models: { simple: { variants: { high: { reasoningEffort: "high" } } } } };
+      upsertCustomProvider(dir, input);
+      const file = openCodeV2ConfigPath(dir);
+      const disk = JSON.parse(readFileSync(file, "utf8"));
+      expect(disk.providers.other.models.simple.variants).toEqual([{ id: "high", settings: { reasoningEffort: "high" } }]);
+      disk.providers.other.models = input.models;
+      writeFileSync(file, JSON.stringify(disk));
+      expect(listCustomProviders(dir)[0].models[0].variants).toEqual(["high"]);
+      expect(() => upsertCustomProvider(dir, { id: "other", models: {
+        simple: { variants: { high: { body: "unsafe" } } },
+      } })).toThrow(/disallowed variant key/);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+// Use the pinned native CLI and an isolated loopback Anthropic endpoint.
+// Never forward the runner's provider credentials or contact a live model.
+test.skipIf(!process.env.ANET_OPENCODE_V2_BIN)("#15 native V2 catalog, session readback and Anthropic wire effort", async () => {
+  const { openVettedOpenCodeV2Copresence } = await import("./opencode-copresence/v2-session");
+  const { OPENCODE_V2_BACKEND } = await import("./opencode-backend");
+  const { opencodeModelEffectiveSnapshot } = await import("../opencode-model-effective");
+  const dir = makeTempWorkDir("wire");
+  const calls: Array<{ model: string; thinking?: string; effort?: string }> = [];
+  const mock = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      if (new URL(req.url).pathname !== "/v1/messages") return new Response(null, { status: 404 });
+      const body = await req.json() as any;
+      calls.push({ model: body.model, thinking: body.thinking?.type, effort: body.output_config?.effort });
+      // End the request deterministically without a streaming model or retries.
+      return Response.json({ type: "error", error: { type: "invalid_request_error", message: "wire probe complete" } }, { status: 400 });
+    },
+  });
+  let session: Awaited<ReturnType<typeof openVettedOpenCodeV2Copresence>> | undefined;
+  try {
+    const models = ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"];
+    const mapped = mapHubProviderToOpenCodeV2Custom({
+      id: "mm-probe", label: "Probe", protocol: "anthropic-messages",
+      baseUrl: `http://127.0.0.1:${mock.port}`, models,
+    });
+    upsertCustomProvider(dir, { ...mapped.input, apiKey: crypto.randomUUID() });
+    const env: NodeJS.ProcessEnv = { HOME: dir, PATH: process.env.PATH };
+    wireOpenCodeV2NativeProviders(env, { workDir: dir, parentEnv: {}, configEnvKeys: [] });
+    const noTmux = () => { throw Error("no tmux in wire test"); };
+    session = await openVettedOpenCodeV2Copresence({
+      binary: process.env.ANET_OPENCODE_V2_BIN!, backend: OPENCODE_V2_BACKEND, cwd: dir, workDir: dir,
+      model: mapped.id + "/" + models[0], env, tmuxRunner: noTmux, tmuxRespawn: noTmux,
+    });
+    const deadline = Date.now() + 15000;
+    while (!await session.variantConfigReadback!() && Date.now() < deadline) await Bun.sleep(200);
+    expect(session.variantConfigCapable).toBe(true);
+    for (const [index, variant] of [null, "low", "medium", "high", "xhigh", "max"].entries()) {
+      const id = models[index % models.length];
+      if (variant) await session.setSelectedModelAndVariant!(mapped.id + "/" + id, variant);
+      const variantReadback = await session.variantConfigReadback!();
+      expect(variantReadback).toMatchObject({ providerID: mapped.id, id, variant: variant ?? "default" });
+      expect(opencodeModelEffectiveSnapshot({
+        variantReadback, variantRunning: session.isRunning, sessionModel: undefined, sessionRunning: true,
+      })).toEqual({ model_effective: mapped.id + "/" + id, modelVariant: variant });
+      calls.length = 0;
+      await expect(session.submit("wire probe", 12000)).rejects.toThrow("wire probe complete");
+      expect(calls.length).toBeGreaterThan(0);
+      for (const call of calls) expect(call).toEqual({ model: id, thinking: "adaptive", effort: variant ?? "max" });
+    }
+  } finally {
+    await session?.close();
+    mock.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 120000);

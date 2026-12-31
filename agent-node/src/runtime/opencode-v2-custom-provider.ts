@@ -124,13 +124,84 @@ export interface OpenCodeV2CustomModelSpec {
   cost?: OpenCodeV2CustomModelCost;
 }
 
+// Hub CRUD accepts scalar maps. Only the OpenCode config boundary uses
+// Config.ModelEncoded arrays and generated nested request bodies.
+type EncodedModel = Omit<OpenCodeV2CustomModelSpec, "variants"> & {
+  variants?: Array<{ id: string; settings?: Record<string, string | number | boolean>; body?: MiniMaxBody }>;
+  body?: MiniMaxBody;
+};
+
+const MINIMAX_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+const MINIMAX_MODELS = ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"];
+type MiniMaxBody = {
+  thinking: { type: "adaptive" };
+  output_config: { effort: typeof MINIMAX_EFFORTS[number] };
+};
+
+function effortBody(effort: typeof MINIMAX_EFFORTS[number]): MiniMaxBody {
+  return { thinking: { type: "adaptive" }, output_config: { effort } };
+}
+
+function effortConfig() {
+  // Unselected sessions use "default", which applies no variant at all.
+  return {
+    body: effortBody("max"),
+    variants: MINIMAX_EFFORTS.map(id => ({ id, body: effortBody(id) })),
+  };
+}
+
+function supportsMiniMaxEffort(providerId: string, pkg: unknown, model: string) {
+  return MINIMAX_MODELS.includes(model) &&
+    (pkg === "@opencode/ai/providers/anthropic" || (providerId === "minimax" && pkg === undefined));
+}
+
+function encodeModels(providerId: string, pkg: string | undefined, models: Record<string, OpenCodeV2CustomModelSpec>) {
+  return Object.fromEntries(Object.entries(models).map(([model, { variants, ...spec }]) => {
+    const encoded: EncodedModel = { ...spec };
+    if (supportsMiniMaxEffort(providerId, pkg, model)) Object.assign(encoded, effortConfig());
+    else if (variants) encoded.variants = Object.entries(variants).map(([id, settings]) => ({ id, settings }));
+    return [model, encoded];
+  }));
+}
+
+/** Overlay only model fields, leaving the native models.dev provider and
+ * credential resolution intact. Also cover Hub profiles saved before #15. */
+export function applyMiniMaxEfforts(inline: Record<string, unknown>, skipped: readonly string[]) {
+  const native = typeof inline.model === "string" && MINIMAX_MODELS.some(id => inline.model === "minimax/" + id);
+  if (inline.providers !== undefined && !isPlainRecord(inline.providers)) return;
+  const providers = inline.providers ?? {};
+  if (native && !skipped.includes("minimax") && !Object.hasOwn(providers, "minimax")) {
+    providers.minimax = {};
+    inline.providers = providers;
+  }
+  for (const [id, provider] of Object.entries(providers)) {
+    if (skipped.includes(id) || !isPlainRecord(provider)) continue;
+    if (provider.models !== undefined && !isPlainRecord(provider.models)) continue;
+    const models = provider.models ?? {};
+    for (const model of MINIMAX_MODELS) {
+      if (!supportsMiniMaxEffort(id, provider.package, model)) continue;
+      const existing = models[model];
+      if (existing === undefined && !(native && id === "minimax" && provider.package === undefined)) continue;
+      if (existing !== undefined && (!isPlainRecord(existing) || existing.disabled === true)) continue;
+      const body = isPlainRecord(existing?.body) ? existing.body : {};
+      const defaults = effortConfig();
+      models[model] = {
+        ...existing, variants: defaults.variants,
+        body: { ...body, thinking: defaults.body.thinking,
+          output_config: { ...(isPlainRecord(body.output_config) ? body.output_config : {}), effort: "max" } },
+      };
+      provider.models = models;
+    }
+  }
+}
+
 /** Disk representation matching OpenCode V2 `Config.ProviderEncoded` in `opencode.json`. */
 export interface OpenCodeV2ProviderEncoded {
   name?: string;
   package?: string;
   settings?: OpenCodeV2CustomProviderSettings;
   headers?: Record<string, string>;
-  models?: Record<string, OpenCodeV2CustomModelSpec>;
+  models?: Record<string, EncodedModel>;
   env?: string[];
 }
 
@@ -854,8 +925,11 @@ function projectCustomProviderSummary(
           // Ignore malformed optional capabilities on legacy read.
         }
       }
-      if (isPlainRecord(spec.variants)) {
-        const variantIds = Object.keys(spec.variants).filter((v) => VARIANT_KEY_RE.test(v)).sort();
+      if (Array.isArray(spec.variants) || isPlainRecord(spec.variants)) {
+        const ids = Array.isArray(spec.variants)
+          ? spec.variants.map(v => isPlainRecord(v) ? v.id : undefined)
+          : Object.keys(spec.variants);
+        const variantIds = ids.filter((v): v is string => typeof v === "string" && VARIANT_KEY_RE.test(v)).sort();
         if (variantIds.length > 0) summary.variants = variantIds;
       }
       if (isPlainRecord(spec.limit)) {
@@ -1002,7 +1076,7 @@ export function upsertCustomProvider(
     ...(pkg ? { package: pkg } : {}),
     ...(settings ? { settings } : {}),
     ...(headers ? { headers } : {}),
-    ...(models ? { models } : {}),
+    ...(models ? { models: encodeModels(id, pkg, models) } : {}),
     ...(envList.length > 0 ? { env: envList } : {}),
   };
 
@@ -1192,7 +1266,7 @@ export function mapHubProviderToOpenCodeV2Custom(
     name: hub.label.trim(),
     package: pkg,
     settings: { baseURL },
-    models,
+    models: encodeModels(id, pkg, models),
     env: [envName],
   };
 
@@ -1205,7 +1279,7 @@ export function mapHubProviderToOpenCodeV2Custom(
       name: provider.name,
       package: provider.package,
       settings: provider.settings,
-      models: provider.models,
+      models,
       env: provider.env,
     },
   };

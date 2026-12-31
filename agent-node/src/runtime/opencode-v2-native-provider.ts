@@ -12,6 +12,7 @@
 
 import { isReservedEnvKey } from "../shared/reserved-env";
 import {
+  applyMiniMaxEfforts,
   readStrictOpenCodeV2Config,
   readStrictOpenCodeV2DotEnv,
 } from "./opencode-v2-custom-provider";
@@ -144,7 +145,7 @@ export function formatSkippedProviderTurnError(
 }
 
 /** Merge native `providers` into the V2 inline config and copy the named
- * credentials onto the child env. No-op when the node has no `providers`. */
+ * credentials onto the child env. Native MiniMax may need only a model overlay. */
 export function wireOpenCodeV2NativeProviders(
   childEnv: NodeJS.ProcessEnv,
   opts: WireOpenCodeV2NativeProvidersOptions,
@@ -154,15 +155,27 @@ export function wireOpenCodeV2NativeProviders(
     skippedProviders: [],
     declaredCredentialEnvNames: [],
   };
+  const finish = (result: WireOpenCodeV2NativeProvidersResult, wired: Record<string, unknown>) => {
+    const inline = JSON.parse(childEnv.OPENCODE_CONFIG_CONTENT ?? "{}");
+    if (!isPlainRecord(inline)) throw new Error("OpenCode V2 inline config is not an object");
+    if (result.wiredProviders.length) {
+      inline.providers = { ...(isPlainRecord(inline.providers) ? inline.providers : {}), ...wired };
+    }
+    applyMiniMaxEfforts(inline, result.skippedProviders.map(p => p.providerId));
+    if (inline.providers !== undefined || result.skippedProviders.length) {
+      childEnv.OPENCODE_CONFIG_CONTENT = JSON.stringify(inline);
+    }
+    return result;
+  };
   const text = readStrictOpenCodeV2Config(opts.workDir);
-  if (text === undefined) return empty;
+  if (text === undefined) return finish(empty, {});
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
     throw new Error("OpenCode V2 provider config is not JSON");
   }
-  if (!isPlainRecord(parsed) || parsed.providers === undefined) return empty;
+  if (!isPlainRecord(parsed) || parsed.providers === undefined) return finish(empty, {});
   if (!isPlainRecord(parsed.providers)) throw new Error("OpenCode V2 providers must be an object");
 
   // Strictly read `<workDir>/.env` (0600 / non-symlink / same-owner / non-reserved keys).
@@ -241,16 +254,9 @@ export function wireOpenCodeV2NativeProviders(
     wiredProviders.push(providerId);
   }
 
-  const inline = JSON.parse(childEnv.OPENCODE_CONFIG_CONTENT ?? "{}");
-  if (!isPlainRecord(inline)) throw new Error("OpenCode V2 inline config is not an object");
-  const current = isPlainRecord(inline.providers) ? inline.providers : {};
-  if (wiredProviders.length > 0 || Object.keys(current).length > 0) {
-    inline.providers = { ...current, ...wiredProvidersObj };
-  }
-  childEnv.OPENCODE_CONFIG_CONTENT = JSON.stringify(inline);
-  return {
+  return finish({
     wiredProviders,
     skippedProviders,
     declaredCredentialEnvNames: [...declaredCredentialEnvNameSet].sort(),
-  };
+  }, wiredProvidersObj);
 }
