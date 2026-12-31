@@ -43,6 +43,9 @@ export function noteStatement(sql: string): void {
 /** 原生 exec(迁移 / DDL / 多语句):不逐句判断,一律失效。 */
 export function noteExec(): void { sessionsWriteGen++; tasksWriteGen++; }
 
+/** 显式使 /api/status 读缓存失效（如 nodes.owner_user_id 等影响状态投影的字段变更）。 */
+export function invalidateStatusReadCache(): void { sessionsWriteGen++; }
+
 export function statusWriteGeneration(): number { return sessionsWriteGen; }
 export function statusTasksWriteGeneration(): number { return tasksWriteGen; }
 
