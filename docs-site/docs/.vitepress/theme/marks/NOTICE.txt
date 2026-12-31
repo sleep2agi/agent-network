@@ -1,4 +1,4 @@
-Claude Code, Codex, Grok and Antigravity
+Claude Code, Codex, Grok, Antigravity and MiniMax
 Source https://github.com/lobehub/lobe-icons
 Unmodified SVGs from @lobehub/icons-static-svg 1.107.0
 https://www.npmjs.com/package/@lobehub/icons-static-svg/v/1.107.0
