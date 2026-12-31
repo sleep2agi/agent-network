@@ -2778,7 +2778,7 @@ const served = Bun.serve({
     }
 
     if (url.pathname === "/.well-known/anet-hub.json" || url.pathname.startsWith("/api/federation/")) {
-      return withCors(req, await federationRouter(req, url));
+      return withCors(req, await federationRouter(req, url, server?.requestIP?.(req)?.address));
     }
 
     // ── WebSocket: tmux terminal ──

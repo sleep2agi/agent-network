@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { request } from "node:https";
 import { isIP } from "node:net";
+import { LoginIpRateLimiter, normalizePeerIp } from "./auth_login_guard";
 import type { DbAdapter } from "./db-adapter";
 import { checkNetworkNotFrozen } from "./tenant-quotas";
 import {
@@ -12,8 +13,8 @@ import { federationOrigin, resolveFederationTarget } from "./federation-ssrf";
 
 // Opt in with COMMHUB_FEDERATION_KEY (32 random bytes as hex) and a trusted
 // COMMHUB_PUBLIC_URL. Never derive this origin from Host or forwarded headers.
-// Administrators pass network_id in JSON or the query. Invites can also pin
-// peer_fingerprint and set the local peer_name. Accept requires code, peer_name
+// Administrators pass network_id in JSON or the query. Invites require
+// peer_fingerprint and may set the local peer_name. Accept requires code, peer_name
 // and an independently obtained fingerprint. Routes replace one direction.
 const discovery = "/.well-known/anet-hub.json";
 const claim = "/api/federation/handshake";
@@ -180,9 +181,11 @@ export function createFederationRouter(db: DbAdapter, authenticate: Authenticate
     db.run(`INSERT INTO hub_peers (peer_hub_id,management_network_id,peer_name,base_url,public_key,key_id,status)
       VALUES (?1,?2,?3,?4,?5,?6,'active')`, [hubId, network, validName(name), url, key, federationFingerprint(key)]);
   };
+  // Separate from login. Use the socket peer, never caller-supplied forwarding headers.
+  const claimLimit = new LoginIpRateLimiter(60_000, 20);
   let lastCleanup = 0;
 
-  return async (req: Request, url: URL): Promise<Response> => {
+  return async (req: Request, url: URL, peerIp?: string): Promise<Response> => {
     try {
       const path = url.pathname, method = req.method;
       const authorization = req.headers.get("authorization");
@@ -195,6 +198,7 @@ export function createFederationRouter(db: DbAdapter, authenticate: Authenticate
       const human = token.startsWith("utok_") ? authenticate(token) : null;
       if (path !== claim && (!human || human.networkId || human.isNodeChild)) reject(403, "human_required");
       if (path === claim && (authorization || method !== "POST" || url.search)) reject(403);
+      if (path === claim && !claimLimit.check(normalizePeerIp(peerIp) || "unknown").allowed) reject(429, "handshake_rate_limited");
       const b = await readBody(req);
       if (!b || typeof b !== "object" || Array.isArray(b)) reject();
 
@@ -208,14 +212,16 @@ export function createFederationRouter(db: DbAdapter, authenticate: Authenticate
           WHERE scope=?1 AND nonce_hash=?2 AND expires_at>?3`, "invite:" + id.hubId, hash(code), now());
         if (!record?.enrollment) reject(409, "invite_unavailable");
         const { uid, network, name, pin } = JSON.parse(record.enrollment);
+        let fingerprint: string;
+        try { fingerprint = federationFingerprint(public_key); } catch { return reject(403); }
+        if (!pin || pin !== fingerprint) reject(403);
         authorize(uid, network);
         const remote = federationOrigin(hub_url);
         const transcript = [hash(code), id.hubId, hub_id, public_key, remote];
-        if ((pin && pin !== federationFingerprint(public_key)) ||
-            !verifyFederationRequest(db, { hubId: hub_id, publicKey: public_key }, message(claim, transcript), proof)) reject(403);
+        if (!verifyFederationRequest(db, { hubId: hub_id, publicKey: public_key }, message(claim, transcript), proof)) reject(403);
         const info = await exchange(remote, discovery);
         if (info.federation_version !== 1 || info.hub_id !== hub_id || info.public_key !== public_key ||
-            info.fingerprint !== info.key_id || info.key_id !== federationFingerprint(public_key)) reject(403);
+            info.fingerprint !== info.key_id || info.key_id !== fingerprint) reject(403);
         return db.transaction(() => {
           if (!consumeConnectionCode(db, id, code)) reject(409, "invite_unavailable");
           enroll(uid, network, name ?? "peer_" + hub_id.slice(0, 12), hub_id, remote, public_key);
@@ -233,7 +239,7 @@ export function createFederationRouter(db: DbAdapter, authenticate: Authenticate
       authorize(uid, network);
       if (path === "/api/federation/invites" && method === "POST") {
         if (b.peer_name !== undefined) validName(b.peer_name);
-        if (b.peer_fingerprint !== undefined && (typeof b.peer_fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(b.peer_fingerprint))) reject();
+        if (typeof b.peer_fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(b.peer_fingerprint)) reject();
         return db.transaction(() => {
           const at = now();
           const code = issueConnectionCode(db, id, origin(), at);

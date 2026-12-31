@@ -16,6 +16,7 @@ const originalKey = process.env.COMMHUB_FEDERATION_KEY, originalUrl = process.en
 const servers: ReturnType<typeof Bun.serve>[] = [];
 let port = 0, a = 0, b = 0;
 let owner: string, admin: string, member: string, node: string, hubAdmin: string, other: string, network: string;
+let discoveryCalls = 0, claimStatus = 0;
 let replay: any, corruptAck = false, corruptDiscovery = false;
 
 async function api(p: number, path: string, token = "", method = "GET", body?: object) {
@@ -31,7 +32,9 @@ async function api(p: number, path: string, token = "", method = "GET", body?: o
 async function exchange(origin: string, path: string, data?: object) {
   if (origin !== left && origin !== right) throw Error("unexpected destination");
   if (data) replay = data;
+  else discoveryCalls++;
   const r = await api(origin === left ? a : b, path, "", data ? "POST" : "GET", data);
+  if (data) claimStatus = r.status;
   if (r.status !== 200) throw Error("peer rejected");
   if (corruptDiscovery && !data) return { ...r.data, hub_id: "mismatch" };
   if (corruptAck && data) return { proof: { ...r.data.proof, signature: "bad" } };
@@ -117,9 +120,10 @@ test("discovery returns only the public identity and management requires a human
       expect((await api(port, path + scope, token, method)).status).toBe(403);
     }
   }
+  const peer_fingerprint = (await api(b, discover)).data.fingerprint;
   for (const token of [owner, admin, hubAdmin]) {
     expect((await api(port, peers + scope, token)).status).toBe(200);
-    expect((await api(port, invites, token, "POST", { network_id: network })).status).toBe(200);
+    expect((await api(port, invites, token, "POST", { network_id: network, peer_fingerprint })).status).toBe(200);
   }
 });
 
@@ -206,9 +210,49 @@ test("a forged receipt cannot commit the accepting side", async () => {
   } finally { corruptAck = false; }
 });
 
-test("wrong reverse pin or withdrawn manager authority cannot redeem an outstanding invitation", async () => {
-  const r = await api(b, invites, owner, "POST", { peer_fingerprint: "0".repeat(64) });
-  expect((await accept({ ...r.data, peer_name: "reverse" })).status).not.toBe(200);
+test("issuance requires an independent lowercase SHA-256 fingerprint", async () => {
+  for (const peer_fingerprint of [undefined, null, "", "a".repeat(63), "A".repeat(64), "g".repeat(64)]) {
+    expect((await api(b, invites, owner, "POST", { peer_fingerprint })).status).toBe(400);
+  }
+  expect(rightDb.get("SELECT 1 FROM federation_nonces")).toBeNull();
+});
+
+test("missing legacy or mismatched pin rejects before discovery and leaves the invitation intact", async () => {
+  const data = await invite();
+  const original = rightDb.get<{ enrollment: string }>("SELECT enrollment FROM federation_nonces")!.enrollment;
+  const before = discoveryCalls;
+  for (const pin of [undefined, "0".repeat(64)]) {
+    rightDb.run("UPDATE federation_nonces SET enrollment=?1", [JSON.stringify({ ...JSON.parse(original), pin })]);
+    claimStatus = 0;
+    expect((await accept(data)).status).not.toBe(200);
+    expect(claimStatus).toBe(403);
+    expect(discoveryCalls).toBe(before);
+    expect(rightDb.get("SELECT 1 FROM hub_peers")).toBeNull();
+  }
+  rightDb.run("UPDATE federation_nonces SET enrollment=?1", [original]);
+  expect((await accept(data)).status).toBe(200);
+});
+
+test("handshake limits requests before decoding and ignores spoofed forwarding headers", async () => {
+  for (let i = 0; i <= 20; i++) {
+    const r = await fetch(`http://127.0.0.1:${port}/api/federation/handshake`, {
+      method: "POST", body: "{}", headers: { "X-Forwarded-For": `192.0.2.${i + 1}` },
+    });
+    expect(r.status).toBe(i < 20 ? 400 : 429);
+    await r.text();
+  }
+});
+
+test("handshake buckets isolate addresses and normalize IPv4-mapped peers", async () => {
+  const route = createFederationRouter(db, resolveToken, exchange);
+  const url = new URL("/api/federation/handshake", left);
+  const send = (ip: string) => route(new Request(url, { method: "POST" }), url, ip);
+  for (let i = 0; i < 20; i++) await send("192.0.2.1");
+  expect((await send("::ffff:192.0.2.1")).status).toBe(429);
+  expect((await send("192.0.2.2")).status).toBe(400);
+});
+
+test("withdrawn manager authority cannot redeem an outstanding invitation", async () => {
   const data = await invite();
   rightDb.run("UPDATE network_members SET role='member'");
   try {
