@@ -4,6 +4,7 @@
 import "./require-explicit-test-db";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { db } from "./db.js";
+import { addNetworkMember, register } from "./auth.js";
 import { sqliteToPostgres } from "./db-adapter.js";
 import { setCloudTurnstileVerifierForTest } from "./cloud-onboarding.js";
 import { USER_IDENTITIES_SCHEMA_DDL, USER_IDENTITIES_SQL } from "./auth-identities.js";
@@ -206,6 +207,29 @@ describe("#6949 PR-B — Google OAuth 2.0 (PKCE) E2E + /api/auth/exchange", () =
     process.env.GOOGLE_OAUTH_REDIRECT_URI = `${BASE}/api/auth/google/callback\n`;
     process.env.GOOGLE_OAUTH_ALLOWED_ORIGINS = "https://platform.anet.sh\n";
   }
+
+  test("existing Google identity lands in the team after being added as admin", async () => {
+    enableGoogleEnv();
+    const owner = register("googleTeamOwner12", STRONG_PW);
+    async function signIn() {
+      const start = await reqJson("GET", "/api/auth/google/start?origin=https://platform.anet.sh");
+      const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+      const callback = await reqJson("GET", `/api/auth/google/callback?code=fixture&state=${encodeURIComponent(state)}`);
+      const code = new URL(callback.headers.get("location")!).searchParams.get("auth_code")!;
+      const exchange = await reqJson("POST", "/api/auth/exchange", { body: { code } });
+      expect(exchange.status).toBe(200);
+      return exchange.json;
+    }
+    const first = await signIn();
+    expect(first.is_new_user).toBe(true);
+    expect(addNetworkMember(owner.network_id!, first.user.user_id, "admin", owner.user!.user_id)).toEqual({ ok: true });
+    const second = await signIn();
+    expect(second.is_new_user).toBe(false);
+    expect(second.network_id).toBe(owner.network_id);
+    const me = await reqJson("GET", "/api/auth/me", { token: second.token });
+    expect(me.json.networks.map((n: any) => n.network_id)).toEqual([owner.network_id, first.network_id]);
+    expect(me.json.current_network).toBe(owner.network_id);
+  });
 
   test("Platform redirect_uri flow: start?redirect_uri=.../login&next=/console/hub -> callback 302 /login?auth_code=&next= -> exchange { code } -> replay 401 -> 2nd login reuses user/network", async () => {
     enableGoogleEnv();

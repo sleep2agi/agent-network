@@ -130,7 +130,12 @@ describe("each hint, over MCP", () => {
     expect(r.hint).toContain("projects_list");
   });
 
-  test("network_id_required: field network_id and how to fix it", async () => {
+  test("one network enforces member permissions, multiple networks require network_id and a hint", async () => {
+    // Direct provisioning now gives the member just one network.
+    const denied = await mcp(memberToken, "projects_create", { name: "成员建项目" });
+    expect(denied.error).toBe("permission_denied");
+    expect(denied.status).toBe(403);
+    expect((await rest(memberToken, "POST", "/api/networks", { name: "explicit second network" })).status).toBe(200);
     const r = await mcp(memberToken, "projects_create", { name: "成员建项目" });
     expect(r.error).toBe("network_id_required");
     expect(r.field).toBe("network_id");

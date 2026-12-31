@@ -23,7 +23,6 @@ let adminId = "";
 let NET = "";
 let aliceToken = "";
 let aliceId = "";
-let aliceOwnNet = "";
 let bobToken = "";
 let bobId = "";
 let adminFileId = "";
@@ -141,7 +140,8 @@ describe("POST/GET /api/admin/users", () => {
     expect(b.status).toBe(200);
     ({ token: aliceToken, userId: aliceId } = await login("acl_alice"));
     ({ token: bobToken, userId: bobId } = await login("acl_bob"));
-    aliceOwnNet = db.get<{ network_id: string }>("SELECT network_id FROM networks WHERE owner_id = ?1", aliceId)!.network_id;
+    expect(r.body.personal_network_id).toBeNull();
+    expect(db.get("SELECT 1 FROM networks WHERE owner_id = ?1", aliceId)).toBeNull();
   });
 
   test("password rules are register()'s: < 8 chars and common passwords rejected", async () => {
@@ -701,8 +701,10 @@ describe("lifecycle", () => {
     db.run("INSERT INTO network_members (network_id, user_id, role) VALUES (?1, ?2, 'member')", [NET, dave.user!.user_id]);
     expect(aliases((await get(dave.token!, `/api/status?network_id=${NET}`)).body.sessions)).toEqual([X.alias, Y.alias, Z.alias]);
   });
-  test("alice still sees her own personal network normally", async () => {
-    const r = await get(aliceToken, `/api/status?network_id=${aliceOwnNet}`);
+  test("alice can still create and access her own network explicitly", async () => {
+    const created = await send(aliceToken, "POST", "/api/networks", { name: "alice-private" });
+    expect(created.status).toBe(200);
+    const r = await get(aliceToken, `/api/status?network_id=${created.body.network_id}`);
     expect(r.status).toBe(200);
   });
 });

@@ -64,7 +64,19 @@ function validatePasswordStrength(password: string, label = "password"): string 
   return null;
 }
 
-export function register(username: string, password: string, email?: string, displayName?: string, opts: { issueTokens?: boolean; client?: SessionClientInfo; disableFirstUserAdmin?: boolean } = {}): AuthResult {
+/** Standalone password and external signups have the same starter network. */
+const PERSONAL_PREFIX = "Auto-created network for ";
+export function createPersonalNetwork(store: typeof db, userId: string, username: string): string {
+  const networkId = generateId("net");
+  store.run(
+    "INSERT INTO networks (network_id, network_name, owner_id, description) VALUES (?1, ?2, ?3, ?4)",
+    [networkId, username, userId, PERSONAL_PREFIX + username],
+  );
+  store.run("INSERT INTO network_members (network_id, user_id, role) VALUES (?1, ?2, 'owner')", [networkId, userId]);
+  return networkId;
+}
+
+export function register(username: string, password: string, email?: string, displayName?: string, opts: { issueTokens?: boolean; client?: SessionClientInfo; disableFirstUserAdmin?: boolean; joiningNetwork?: boolean } = {}): AuthResult {
   if (!username || username.length < 2) return { ok: false, error: "username must be at least 2 characters" };
   if (username.length > 50) return { ok: false, error: "username too long (max 50)" };
   if (!/^[a-zA-Z0-9_\-\u4e00-\u9fff]+$/.test(username)) return { ok: false, error: "username contains invalid characters" };
@@ -92,40 +104,12 @@ export function register(username: string, password: string, email?: string, dis
     [userId, username, pwHash, email || null, displayName || username, assignedRole]
   );
 
-  // Auto-create the user's own network + add as owner member.
-  //
-  // Name it after the user rather than the literal "default". Every
-  // registration used to mint a network called "default", so a hub with N
-  // users showed N identical "default" rows in the Dashboard sidebar with
-  // no way to tell them apart (23 of them on the live hub, 22 empty).
-  // Three CLI call sites (bin/cli.ts debate / demo-social / pr-review) resolve
-  // a network as:
-  //     me.user.default_network_id
-  //       || networks.find(n => n.network_name === "default")
-  //       || networks[0]
-  // Checked against the live hub: GET /api/auth/me returns
-  // {user_id, username, display_name, email, role} — there is no
-  // default_network_id field, and nothing in server/ ever writes one. So the
-  // first term is always undefined and the name lookup is the operative path,
-  // not a fallback.
-  //
-  // After this change that lookup misses for new users and they land on
-  // networks[0]. That still resolves to this network because listNetworks()
-  // is `ORDER BY created_at` ascending (auth.ts:296) and this row is the
-  // user's oldest. Reordering that query would silently point those three
-  // commands at the wrong network.
-  const networkId = generateId("net");
-  db.run(
-    "INSERT INTO networks (network_id, network_name, owner_id, description) VALUES (?1, ?2, ?3, ?4)",
-    [networkId, username, userId, `Auto-created network for ${username}`]
-  );
-  db.run(
-    "INSERT INTO network_members (network_id, user_id, role) VALUES (?1, ?2, 'owner')",
-    [networkId, userId]
-  );
-
-  // 管理员代建账号(POST /api/admin/users)时不给管理员发这个用户的令牌:
-  // 令牌只该由用户本人登录时拿到。
+  // Only adminCreateUser can provision directly into a network. It adds the
+  // membership in this same transaction and never receives the user's tokens.
+  if (opts.issueTokens === false && opts.joiningNetwork && !isFirstUser) {
+    return { ok: true, user: { user_id: userId, username, display_name: displayName || username, email: email || null, role: assignedRole } };
+  }
+  const networkId = createPersonalNetwork(db, userId, username);
   if (opts.issueTokens === false) {
     return {
       ok: true,
@@ -222,11 +206,7 @@ export function login(username: string, password: string, client: SessionClientI
     [tokenId, hashToken(userToken), user.user_id, null, "user-login", "user", cleanClientField(client.label, 64), cleanClientField(client.userAgent, 256), userTokenKindFor(client)]
   );
 
-  // Find default network
-  const defaultNet = db.get<any>(
-    "SELECT network_id FROM network_members WHERE user_id = ?1 ORDER BY role = 'owner' DESC LIMIT 1",
-    user.user_id);
-  const networkId = defaultNet?.network_id || null;
+  const networkId = preferredNetworkId(db, user.user_id);
 
   // Backward compat: also try old atok_ tokens
   const token = userToken;
@@ -916,6 +896,30 @@ export function joinByInvite(inviteCode: string, userId: string): { ok: boolean;
   return { ok: true, network_id: invite.network_id, role: invite.role };
 }
 
+// Both login methods and /auth/me must agree. Demote only the user's
+// untouched starter when there is a team to join. A team can itself be
+// another user's starter. This ordering never grants access or deletes data.
+const USER_NETWORKS = `
+  FROM networks n JOIN network_members nm ON n.network_id = nm.network_id
+  JOIN users u ON u.user_id = nm.user_id
+  WHERE nm.user_id = ?1
+  ORDER BY CASE
+    WHEN nm.role <> 'owner' THEN 1
+    WHEN n.owner_id = nm.user_id AND n.network_name = u.username
+      AND n.description = '${PERSONAL_PREFIX}' || u.username
+      AND EXISTS (SELECT 1 FROM network_members other WHERE other.user_id = nm.user_id AND other.role <> 'owner')
+      AND NOT EXISTS (SELECT 1 FROM network_members peer WHERE peer.network_id = n.network_id AND peer.user_id <> nm.user_id)
+      AND NOT EXISTS (SELECT 1 FROM nodes nd WHERE nd.network_id = n.network_id)
+      THEN 2
+    ELSE 0 END, n.created_at, nm.joined_at,
+    -- SQLite stores seconds. A later owner network can tie the original.
+    CASE WHEN nm.role = 'owner' AND n.description = '${PERSONAL_PREFIX}' || u.username THEN 0 ELSE 1 END,
+    n.network_id`;
+
+export function preferredNetworkId(store: typeof db, userId: string): string | null {
+  return store.get<{ network_id: string }>(`SELECT n.network_id ${USER_NETWORKS} LIMIT 1`, userId)?.network_id ?? null;
+}
+
 /** Get all networks a user is a member of (replaces owner-only query) */
 export function getUserAllNetworks(userId: string) {
   return db.all<any>(
@@ -924,9 +928,7 @@ export function getUserAllNetworks(userId: string) {
             CASE WHEN u.role = 'admin' OR nm.role IN ('owner', 'admin') OR nm.agent_access = 'all' THEN 'all' ELSE 'granted' END AS agent_access,
             -- 任务权限(RFC-038 §9):客户端据此显示只读提示与「还没有与你相关的任务」。
             CASE WHEN u.role = 'admin' OR nm.role IN ('owner', 'admin') OR nm.task_access = 'all' THEN 'all' ELSE 'scoped' END AS task_access
-     FROM networks n JOIN network_members nm ON n.network_id = nm.network_id
-     JOIN users u ON u.user_id = nm.user_id
-     WHERE nm.user_id = ?1 ORDER BY nm.role = 'owner' DESC, n.created_at`,
+     ${USER_NETWORKS}`,
     userId);
 }
 
@@ -949,7 +951,7 @@ export type AdminCreateUserResult =
 
 /**
  * 管理员(或某网络的 owner/admin,限于把人建进自己管的网络)代建账号。
- * 走 register() 的全部规则(用户名、密码 ≥ 8 且不是弱密码、自动建个人网络),
+ * 走 register() 的全部规则(用户名、密码 ≥ 8 且不是弱密码、未指定网络时建个人网络),
  * 但不签发令牌 —— 用户自己登录才拿令牌。
  * 可选一步把新用户加进 network_id,默认 role=member、agent_access='granted'(零 Agent 权限)。
  * 建号与入网在同一事务里:入网失败(如用户名与 Agent alias 撞名)时账号也不落库。
@@ -981,7 +983,7 @@ export function adminCreateUser(input: AdminCreateUserInput, actor: { userId: st
   class Rollback extends Error { constructor(readonly result: AdminCreateUserResult) { super("rollback"); } }
   try {
     return db.transaction(() => {
-      const created = register(username, password, email, displayName, { issueTokens: false });
+      const created = register(username, password, email, displayName, { issueTokens: false, joiningNetwork: !!networkId });
       if (!created.ok || !created.user) throw new Rollback({ ok: false, error: created.error || "register_failed", status: 400 });
       if (!networkId) return { ok: true as const, user: created.user, network_id: created.network_id!, membership: null };
       const added = addNetworkMember(networkId, created.user.user_id, role, actor.userId);
@@ -989,7 +991,7 @@ export function adminCreateUser(input: AdminCreateUserInput, actor: { userId: st
       return {
         ok: true as const,
         user: created.user,
-        network_id: created.network_id!,
+        network_id: networkId,
         membership: { network_id: networkId, role, agent_access: "granted" as const },
       };
     });
