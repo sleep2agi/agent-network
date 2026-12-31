@@ -4,7 +4,7 @@
 
 **[下载客户端](https://www.anet.sh/download)** · **[免登录试派一单](https://www.anet.sh/tour)** · **[ANet 云平台](https://platform.anet.sh)**
 
-[English](./README.md) · [快速上手](#快速上手) · [文档](https://www.anet.sh/guide/getting-started)
+[English](./README.md) · [快速上手](#快速上手) · [赞助支持](#赞助支持) · [文档](https://www.anet.sh/guide/getting-started)
 
 **「修复登录超时。」** 同事从手机报障，Codex 在 Linux 服务器查日志，Claude Code 在 Mac 上改代码，OpenCode 在 Windows 上跑回归测试。结果回到原对话，由发布负责人复核。
 
@@ -13,6 +13,22 @@
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
     <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network 桌面工作台，左侧为在线节点，右侧为团队对话">
   </picture>
+</p>
+
+## 赞助支持
+
+<p align="center">
+  <a href="https://www.minimaxi.com" target="_blank" rel="noopener noreferrer">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/minimax-sponsor-dark.svg">
+      <img src="docs/assets/readme/minimax-sponsor-light.svg" height="36" alt="MiniMax">
+    </picture>
+  </a>
+</p>
+
+<p align="center">
+  衷心感谢 <strong><a href="https://www.minimaxi.com">MiniMax</a></strong> 对 Agent Network 开源研发与多 Agent 基础设施的慷慨赞助。<br>
+  <strong><code>MiniMax-M4</code></strong> 与 <strong><code>MiniMax-M3.1-Flash</code></strong> 在 ANet 开箱即用 — 前往 <a href="https://platform.minimaxi.com">MiniMax 开放平台</a> 或查看 <a href="https://www.anet.sh/guide/multi-model">模型服务商接入指南</a>。
 </p>
 
 ## 快速上手
@@ -176,9 +192,11 @@ anet demo pr-review
 
 </details>
 
-## 支持的运行时
+## 支持的运行时与推荐模型服务商
 
-[对比各个 Runtime](https://www.anet.sh/guide/runtimes) · [查看各系统支持情况](https://www.anet.sh/guide/support-matrix)
+[对比各个 Runtime](https://www.anet.sh/guide/runtimes) · [模型与服务商配置](https://www.anet.sh/guide/multi-model) · [查看各系统支持情况](https://www.anet.sh/guide/support-matrix)
+
+- **推荐模型服务商 · [MiniMax](https://platform.minimaxi.com)** — 开箱即用支持 **`MiniMax-M4`** 与 **`MiniMax-M3.1-Flash`**，可通过 [OpenCode V2](https://www.anet.sh/guide/opencode)、[Hub 模型服务商](https://www.anet.sh/guide/multi-model#hub-provider) 或 `claude-agent-sdk`（`--provider minimax`）快速接入，兼顾复杂研发推理与高频多 Agent 并发协作。
 
 <details>
 <summary><strong>查看 Runtime 名称、登录方式与共享终端</strong></summary>
@@ -209,4 +227,4 @@ anet demo pr-review
 
 本项目基于 **[Apache License 2.0](./LICENSE)** 开源。
 
-<sub>文中提及的第三方产品名称与商标（Claude、Codex、OpenCode、Grok、Antigravity、飞书/Lark）均归各自所有者所有。Agent Network 为独立开源项目。</sub>
+<sub>文中提及的第三方产品名称与商标（Claude、Codex、OpenCode、Grok、Antigravity、MiniMax、飞书/Lark）均归各自所有者所有。Agent Network 为独立开源项目。</sub>

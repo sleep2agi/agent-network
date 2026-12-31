@@ -12,6 +12,8 @@ import openCodeLight from '../marks/opencode-light.svg?inline'
 import openCodeDark from '../marks/opencode-dark.svg?inline'
 import grok from '../marks/grok.svg?inline'
 import antigravity from '../marks/antigravity-color.svg?inline'
+import minimaxColor from '../marks/minimax-color.svg?inline'
+import minimaxText from '../marks/minimax-text.svg?inline'
 import hubZh from '../../../guide/ai-driver/hub-zh.txt?raw'
 import hubEn from '../../../guide/ai-driver/hub-en.txt?raw'
 import nodeZh from '../../../guide/ai-driver/node-zh.txt?raw'
@@ -589,6 +591,34 @@ const voiceSteps = computed(() => [
         </div>
       </article>
     </section>
+    <section id="sponsors" class="wrap sponsors" aria-labelledby="sponsors-title">
+      <div class="sponsors-head">
+        <small>{{ tr('赞助支持', 'Sponsors') }}</small>
+        <h2 id="sponsors-title">{{ tr('感谢赞助伙伴', 'Backed by our sponsors') }}</h2>
+        <p>{{ tr('感谢 MiniMax 为 Agent Network 开源研发与多 Agent 基础设施提供赞助支持。', 'Sincere thanks to MiniMax for sponsoring Agent Network’s open-source development and multi-agent infrastructure.') }}</p>
+      </div>
+      <article class="sponsor-card">
+        <div class="sponsor-top">
+          <a class="sponsor-brand" href="https://www.minimaxi.com" target="_blank" rel="noopener noreferrer" aria-label="MiniMax">
+            <img class="sponsor-mark" :src="minimaxColor" width="32" height="32" alt="">
+            <img class="sponsor-wordmark" :src="minimaxText" width="105" height="22" alt="MiniMax">
+          </a>
+          <span class="sponsor-tier">{{ tr('官方赞助商', 'Official Sponsor') }}</span>
+        </div>
+        <p class="sponsor-desc">{{ tr('开箱即用支持 MiniMax-M4 与 MiniMax-M3.1-Flash，可通过 OpenCode V2、Hub 模型服务商或 Claude Agent SDK 驱动你的多 Agent 协作网络。', 'Ready out of the box with MiniMax-M4 and MiniMax-M3.1-Flash via OpenCode V2, Hub Providers, or Claude Agent SDK to power your multi-agent team.') }}</p>
+        <div class="sponsor-meta">
+          <div class="sponsor-models" :aria-label="tr('推荐模型', 'Recommended models')">
+            <code>MiniMax-M4</code>
+            <code>MiniMax-M3.1-Flash</code>
+          </div>
+          <div class="sponsor-links">
+            <a href="https://www.minimaxi.com" target="_blank" rel="noopener noreferrer">{{ tr('MiniMax 官网', 'MiniMax') }} ↗</a>
+            <a href="https://platform.minimaxi.com" target="_blank" rel="noopener noreferrer">{{ tr('开放平台', 'Open Platform') }} ↗</a>
+            <a :href="url('/guide/multi-model')">{{ tr('接入指南', 'Provider guide') }} →</a>
+          </div>
+        </div>
+      </article>
+    </section>
     <section class="wrap connect" id="ai-driver" aria-labelledby="connect-title">
       <div class="driver">
         <h2 id="connect-title"><span>AI Driver</span>{{ tr('让 Agent 帮你搭建', 'Set up with an agent') }}</h2>
@@ -806,7 +836,7 @@ h1 span { white-space:nowrap; font-family: Georgia, 'Times New Roman', serif; fo
 .pitch .tour-hint { margin:10px 0 0; max-width:none; font-size:13px; line-height:1.5; color:var(--muted); text-wrap:pretty; }
 .more { gap:24px; margin-top:14px; font-size:14px; color:var(--muted); }
 .more a,.signature,.host-links a { padding-block:4px; }
-.network a:where(:not(.solid,.outline,.screen,.runtime,.capabilities a)):hover { text-decoration:underline; text-underline-offset:4px; color:var(--blue); }
+.network a:where(:not(.solid,.outline,.screen,.runtime,.capabilities a,.sponsor-brand)):hover { text-decoration:underline; text-underline-offset:4px; color:var(--blue); }
 .scenario { min-width:0; container-type:inline-size; }
 .map { aspect-ratio:670/360; container-type:inline-size; position:relative; display:grid; grid-template-rows:repeat(5,1fr); justify-items:end; }
 .input-caption,.hub-caption { position:absolute; font-weight:540; font-size:clamp(12px,2.3cqw,15px); top:74%; line-height:1.4; transform:translateX(-50%); }
@@ -863,8 +893,48 @@ h1 span { white-space:nowrap; font-family: Georgia, 'Times New Roman', serif; fo
 
 /* All section leads share the same type scale. */
 h2 { font-size:clamp(27px,2.45vw,36px); letter-spacing:-.035em; line-height:1.26; font-weight:620; margin:12px 0 0; text-wrap:balance; }
-.driver h2 span,.tourHead small,.split small { display:block; font-size:14px; line-height:1.5; font-weight:570; letter-spacing:.01em; color:var(--blue); }
-.connect,.control,details,summary { scroll-margin-top:88px; }
+.driver h2 span,.tourHead small,.split small,.sponsors-head small { display:block; font-size:14px; line-height:1.5; font-weight:570; letter-spacing:.01em; color:var(--blue); }
+.sponsors,.connect,.control,details,summary { scroll-margin-top:88px; }
+.sponsors {
+  display:grid; grid-template-columns:minmax(0,34%) minmax(0,1fr); gap:clamp(24px,4vw,56px); align-items:center;
+  border-top:1px solid var(--hair); padding-block:clamp(38px,4.5vw,58px);
+}
+.sponsors-head h2 { margin:10px 0 0; font-size:clamp(23px,2.15vw,32px); }
+.sponsors-head p { margin-top:12px; font-size:15px; line-height:1.72; color:var(--muted); text-wrap:pretty; }
+.sponsor-card {
+  min-width:0; padding:clamp(22px,2.8vw,32px); border-radius:16px; border:1px solid var(--hair);
+  background:linear-gradient(135deg,color-mix(in srgb,#e2167e 4.5%,var(--paper)),var(--soft) 52%);
+  transition:border-color .18s;
+}
+.dark .sponsor-card { background:linear-gradient(135deg,color-mix(in srgb,#e2167e 9%,var(--soft)),var(--soft) 55%); }
+.sponsor-card:hover { border-color:color-mix(in srgb,#e2167e 34%,var(--hair)); }
+.sponsor-top { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px 16px; }
+.sponsor-brand { display:inline-flex; align-items:center; gap:11px; min-height:44px; max-width:100%; }
+.sponsor-mark { width:32px; height:32px; flex:none; display:block; }
+.sponsor-wordmark { height:22px; width:auto; max-width:100%; flex:none; display:block; opacity:.92; }
+.dark .sponsor-wordmark { filter:invert(1); opacity:.96; }
+.sponsor-tier {
+  display:inline-flex; align-items:center; font-size:12px; font-weight:580; letter-spacing:.01em; line-height:1.3;
+  padding:5px 11px; border-radius:999px; color:#b51265;
+  background:color-mix(in srgb,#e2167e 9%,var(--paper));
+  border:1px solid color-mix(in srgb,#e2167e 22%,var(--hair));
+}
+.dark .sponsor-tier {
+  color:#ff8bc0; background:color-mix(in srgb,#e2167e 16%,var(--paper));
+  border-color:color-mix(in srgb,#e2167e 34%,var(--hair));
+}
+.sponsor-desc { margin-top:14px; font-size:15px; line-height:1.72; color:var(--muted); text-wrap:pretty; }
+.sponsor-meta {
+  display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px 20px;
+  margin-top:18px; padding-top:16px; border-top:1px solid var(--hair);
+}
+.sponsor-models { display:flex; align-items:center; flex-wrap:wrap; gap:8px; min-width:0; }
+.sponsor-models code {
+  font:500 13px/1.35 var(--vp-font-family-mono); color:var(--ink); background:var(--paper);
+  border:1px solid var(--hair); border-radius:6px; padding:4px 9px; overflow-wrap:anywhere;
+}
+.sponsor-links { display:flex; align-items:center; flex-wrap:wrap; gap:6px 18px; font-size:14px; font-weight:560; }
+.sponsor-links a { display:inline-flex; align-items:center; min-height:36px; color:var(--blue); }
 .connect { padding:clamp(36px,4vw,54px) 0 44px; border-top:1px solid var(--hair); }
 .driver,.parts h3,.prompt-actions,.parts button { display:flex; align-items:center; gap:10px; }
 .driver { justify-content:space-between; flex-wrap:wrap; align-items:end; }
@@ -1191,7 +1261,8 @@ details[open] summary svg:last-child { transform:rotate(180deg); }
   .capabilities p { white-space:normal; }
 }
 @media (max-width:900px) {
-  .parts,.start,.control .split { grid-template-columns:minmax(0,1fr); gap:26px; }
+  .sponsors,.parts,.start,.control .split { grid-template-columns:minmax(0,1fr); gap:26px; }
+  .sponsors { gap:22px; }
   .parts { margin-top:26px; }
   .parts article { padding:0; }
   .parts article + article { border-left:none; }
@@ -1208,6 +1279,12 @@ details[open] summary svg:last-child { transform:rotate(180deg); }
   summary { margin-top:0; }
 }
 @media (max-width:620px) {
+  .sponsors { padding-block:30px; }
+  .sponsor-card { padding:18px; border-radius:12px; }
+  .sponsor-mark { width:28px; height:28px; }
+  .sponsor-wordmark { height:19px; }
+  .sponsor-desc { font-size:14px; line-height:1.65; }
+  .sponsor-links a { min-height:44px; }
   .split { padding-block:42px; }
   .driver { align-items:start; }
   .driver h2 { width:100%; }

@@ -4,7 +4,7 @@
 
 **[Download](https://www.anet.sh/en/download)** · **[Try a task (no sign-in)](https://www.anet.sh/en/tour)** · **[ANet Cloud](https://platform.anet.sh/?lang=en)**
 
-[简体中文](./README.zh-CN.md) · [Quick start](#quick-start) · [Docs](https://www.anet.sh/en/guide/getting-started)
+[简体中文](./README.zh-CN.md) · [Quick start](#quick-start) · [Sponsors](#sponsors) · [Docs](https://www.anet.sh/en/guide/getting-started)
 
 **“Fix the login timeout.”** A teammate reports the bug from their phone. Codex checks logs on a Linux server, Claude Code patches the code on a Mac, and OpenCode runs regression tests on Windows. The results come back to the same chat for the release lead to review.
 
@@ -13,6 +13,22 @@
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/chat-dark.webp">
     <img src="docs/assets/readme/chat-light.webp" width="100%" alt="Agent Network desktop workspace with online nodes and their shared conversation">
   </picture>
+</p>
+
+## Sponsors
+
+<p align="center">
+  <a href="https://www.minimaxi.com" target="_blank" rel="noopener noreferrer">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/minimax-sponsor-dark.svg">
+      <img src="docs/assets/readme/minimax-sponsor-light.svg" height="36" alt="MiniMax">
+    </picture>
+  </a>
+</p>
+
+<p align="center">
+  Sincere thanks to <strong><a href="https://www.minimaxi.com">MiniMax</a></strong> for sponsoring Agent Network’s open-source development and multi-agent infrastructure.<br>
+  <strong><code>MiniMax-M4</code></strong> and <strong><code>MiniMax-M3.1-Flash</code></strong> work out of the box in ANet — explore the <a href="https://platform.minimaxi.com">MiniMax Open Platform</a> or read the <a href="https://www.anet.sh/en/guide/multi-model">provider setup guide</a>.
 </p>
 
 ## Quick start
@@ -176,9 +192,11 @@ On each machine, `anet daemon` starts and stops nodes. Nodes receive tasks over 
 
 </details>
 
-## Supported Runtimes
+## Supported Runtimes & Recommended Providers
 
-[Compare runtimes](https://www.anet.sh/en/guide/runtimes) · [Check support for your OS](https://www.anet.sh/en/guide/support-matrix)
+[Compare runtimes](https://www.anet.sh/en/guide/runtimes) · [Models & providers](https://www.anet.sh/en/guide/multi-model) · [Check support for your OS](https://www.anet.sh/en/guide/support-matrix)
+
+- **Recommended Model Provider · [MiniMax](https://platform.minimaxi.com)** — Ready out of the box with **`MiniMax-M4`** and **`MiniMax-M3.1-Flash`** via [OpenCode V2](https://www.anet.sh/en/guide/opencode), [Hub Providers](https://www.anet.sh/en/guide/multi-model#hub-provider), or `claude-agent-sdk` (`--provider minimax`) — built for both complex engineering tasks and high-concurrency multi-agent collaboration.
 
 <details>
 <summary><strong>Runtime IDs, sign-in and shared terminals</strong></summary>
@@ -209,4 +227,4 @@ Read the [contributing guide](./CONTRIBUTING.md) and [code of conduct](./CODE_OF
 
 Released under the **[Apache License 2.0](./LICENSE)**.
 
-<sub>All product names, logos, and trademarks (Claude, Codex, OpenCode, Grok, Antigravity, Feishu/Lark) belong to their respective owners. Agent Network is an independent open-source project.</sub>
+<sub>All product names, logos, and trademarks (Claude, Codex, OpenCode, Grok, Antigravity, MiniMax, Feishu/Lark) belong to their respective owners. Agent Network is an independent open-source project.</sub>
