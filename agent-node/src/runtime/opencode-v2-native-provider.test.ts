@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  mapHubProviderToOpenCodeV2Custom,
+  openCodeV2DotEnvPath,
+  upsertCustomProvider,
+} from "./opencode-v2-custom-provider";
 import {
   formatSkippedProviderTurnError,
   unavailableModelsForSkippedProviders,
@@ -245,6 +250,183 @@ describe("OpenCode V2 native provider passthrough", () => {
         allowMissingCredentials: false,
         allowedMissingCredentialKeys: new Set(["REVOKED_KEY"]),
       })).toThrow(/HEALTHY_KEY.*not set/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("#7040 wires custom/Hub provider credentials from 0600 workDir/.env without configEnvKeys and excludes them from attach", () => {
+    const dir = join(tmpdir(), `oc-v2-provider-${process.pid}-dotenv-ok`);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { mode: 0o700 });
+    const apiKey = "sk-deepseek41flash-dotenv-secret-9911";
+    const unrelatedSecret = "sk-unrelated-dotenv-secret-8822";
+    try {
+      const dotEnvPath = openCodeV2DotEnvPath(dir);
+      writeFileSync(dotEnvPath, `# unrelated valid entry\nUNREFERENCED_KEY=${unrelatedSecret}\n`, { mode: 0o600 });
+      chmodSync(dotEnvPath, 0o600);
+
+      const mapped = mapHubProviderToOpenCodeV2Custom({
+        id: "deepseek41flash",
+        label: "DeepSeek 4.1 Flash",
+        enabled: true,
+        protocol: "openai-chat-completions",
+        baseUrl: "https://gateway.example/v1",
+        models: ["deepseek-v4-flash"],
+      });
+      upsertCustomProvider(dir, { ...mapped.input, apiKey });
+
+      const child: NodeJS.ProcessEnv = { OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { "*": "allow" } }) };
+      const res = wireOpenCodeV2NativeProviders(child, {
+        workDir: dir,
+        parentEnv: { HOST_ONLY_VAR: "never-forwarded" },
+        configEnvKeys: [],
+      });
+
+      expect(res.wiredProviders).toEqual(["deepseek41flash"]);
+      expect(res.skippedProviders).toEqual([]);
+      expect(res.declaredCredentialEnvNames).toEqual(["CUSTOM_DEEPSEEK41FLASH_API_KEY"]);
+      expect(child.CUSTOM_DEEPSEEK41FLASH_API_KEY).toBe(apiKey);
+      expect(child.UNREFERENCED_KEY).toBeUndefined();
+      expect(child.HOST_ONLY_VAR).toBeUndefined();
+      expect(child.OPENCODE_CONFIG_CONTENT).not.toContain(apiKey);
+      const inline = JSON.parse(child.OPENCODE_CONFIG_CONTENT!);
+      expect(inline.providers.deepseek41flash.env).toEqual(["CUSTOM_DEEPSEEK41FLASH_API_KEY"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("#7040 prefers rotated non-empty workDir/.env value over configEnvKeys parentEnv and falls back when .env entry is empty", () => {
+    const dir = join(tmpdir(), `oc-v2-provider-${process.pid}-dotenv-precedence`);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { mode: 0o700 });
+    const oldVal = "sk-old-config-env-val";
+    const rotatedVal = "sk-rotated-dotenv-val";
+    const fallbackVal = "sk-fallback-config-env-val";
+    try {
+      writeConfig(dir, {
+        providers: {
+          gw: {
+            package: "@opencode/ai/providers/openai-compatible",
+            env: ["ROTATED_API_KEY", "EMPTY_IN_DOTENV_KEY"],
+          },
+        },
+      });
+      const dotEnvPath = openCodeV2DotEnvPath(dir);
+      writeFileSync(dotEnvPath, `ROTATED_API_KEY=${rotatedVal}\nEMPTY_IN_DOTENV_KEY=\n`, { mode: 0o600 });
+      chmodSync(dotEnvPath, 0o600);
+
+      const child: NodeJS.ProcessEnv = { OPENCODE_CONFIG_CONTENT: "{}" };
+      const res = wireOpenCodeV2NativeProviders(child, {
+        workDir: dir,
+        parentEnv: {
+          ROTATED_API_KEY: oldVal,
+          EMPTY_IN_DOTENV_KEY: fallbackVal,
+        },
+        configEnvKeys: ["ROTATED_API_KEY", "EMPTY_IN_DOTENV_KEY"],
+      });
+      expect(res.wiredProviders).toEqual(["gw"]);
+      expect(res.declaredCredentialEnvNames).toEqual(["EMPTY_IN_DOTENV_KEY", "ROTATED_API_KEY"]);
+      expect(child.ROTATED_API_KEY).toBe(rotatedVal);
+      expect(child.EMPTY_IN_DOTENV_KEY).toBe(fallbackVal);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("#7040 fails closed on symlinked .env, loose mode (0644), reserved/invalid .env keys, and undeclared parentEnv smuggling", () => {
+    const dir = join(tmpdir(), `oc-v2-provider-${process.pid}-dotenv-sec`);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { mode: 0o700 });
+    const secret = "sk-never-leak-on-dotenv-refusal-777";
+    const dotEnvPath = openCodeV2DotEnvPath(dir);
+    try {
+      writeConfig(dir, {
+        providers: {
+          custom: {
+            package: "@opencode/ai/providers/openai-compatible",
+            env: ["CUSTOM_SAFE_API_KEY"],
+          },
+        },
+      });
+
+      // 1. Symlinked .env refused
+      const decoy = join(dir, "decoy.env");
+      writeFileSync(decoy, `CUSTOM_SAFE_API_KEY=${secret}\n`, { mode: 0o600 });
+      chmodSync(decoy, 0o600);
+      symlinkSync(decoy, dotEnvPath);
+      const childSymlink: NodeJS.ProcessEnv = { OPENCODE_CONFIG_CONTENT: "{}" };
+      expect(() => wireOpenCodeV2NativeProviders(childSymlink, {
+        workDir: dir,
+        parentEnv: {},
+        configEnvKeys: [],
+      })).toThrow(/regular private file/);
+      expect(childSymlink.CUSTOM_SAFE_API_KEY).toBeUndefined();
+      rmSync(dotEnvPath);
+
+      // 2. Loose mode 0644 .env refused (POSIX)
+      if (process.platform !== "win32") {
+        writeFileSync(dotEnvPath, `CUSTOM_SAFE_API_KEY=${secret}\n`, { mode: 0o644 });
+        chmodSync(dotEnvPath, 0o644);
+        const childMode: NodeJS.ProcessEnv = { OPENCODE_CONFIG_CONTENT: "{}" };
+        expect(() => wireOpenCodeV2NativeProviders(childMode, {
+          workDir: dir,
+          parentEnv: {},
+          configEnvKeys: [],
+        })).toThrow(/mode 0600/);
+        expect(childMode.CUSTOM_SAFE_API_KEY).toBeUndefined();
+        rmSync(dotEnvPath);
+      }
+
+      // 3. Reserved / dangerous / malformed keys inside .env refused fail-closed without echoing values
+      const badLines = [
+        `PATH=/tmp/evil-${secret}`,
+        `NODE_OPTIONS=--require /tmp/${secret}.js`,
+        `LD_PRELOAD=/tmp/${secret}.so`,
+        `ANET_SECRET=${secret}`,
+        `COMMHUB_TOKEN=${secret}`,
+        `OPENCODE_CONFIG_CONTENT=${secret}`,
+        `bad-key-name=${secret}`,
+        `MALFORMED_LINE_WITHOUT_EQUALS_${secret}`,
+      ];
+      for (const badLine of badLines) {
+        writeFileSync(dotEnvPath, `CUSTOM_SAFE_API_KEY=${secret}\n${badLine}\n`, { mode: 0o600 });
+        chmodSync(dotEnvPath, 0o600);
+        const childBad: NodeJS.ProcessEnv = { OPENCODE_CONFIG_CONTENT: "{}" };
+        let caught: Error | null = null;
+        try {
+          wireOpenCodeV2NativeProviders(childBad, {
+            workDir: dir,
+            parentEnv: {},
+            configEnvKeys: [],
+          });
+        } catch (err) {
+          caught = err as Error;
+        }
+        expect(caught).not.toBeNull();
+        expect(caught!.message).not.toContain(secret);
+        expect(childBad.CUSTOM_SAFE_API_KEY).toBeUndefined();
+      }
+
+      // 4. Host parentEnv variable absent from both configEnvKeys and .env is still refused even when .env exists
+      writeFileSync(dotEnvPath, `OTHER_CUSTOM_KEY=sk-other\n`, { mode: 0o600 });
+      chmodSync(dotEnvPath, 0o600);
+      const childSmuggle: NodeJS.ProcessEnv = { OPENCODE_CONFIG_CONTENT: "{}" };
+      let smuggleErr: Error | null = null;
+      try {
+        wireOpenCodeV2NativeProviders(childSmuggle, {
+          workDir: dir,
+          parentEnv: { CUSTOM_SAFE_API_KEY: secret },
+          configEnvKeys: [],
+        });
+      } catch (err) {
+        smuggleErr = err as Error;
+      }
+      expect(smuggleErr).not.toBeNull();
+      expect(smuggleErr!.message).toContain("not a config.json env key");
+      expect(smuggleErr!.message).not.toContain(secret);
+      expect(childSmuggle.CUSTOM_SAFE_API_KEY).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

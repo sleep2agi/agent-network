@@ -3,15 +3,18 @@
 // env vars that document names.
 //
 // This is not a second provider schema. A planted opencode.json cannot pull
-// arbitrary parent environment: each `providers.*.env` name must also be a
-// config.json env key, must not be reserved, and must not use the ANET_ /
-// COMMHUB_ / OPENCODE_ prefixes. A missing value fails closed and the error
-// does not include the value. Safe mode and the credential-free probe never
-// call this.
+// arbitrary parent environment: each `providers.*.env` name must be either a
+// config.json env key (read from `parentEnv`) or present in the strictly
+// validated 0600 `<workDir>/.env` (written by custom/Hub provider CRUD), must
+// not be reserved, and must not use the ANET_ / COMMHUB_ / OPENCODE_ prefixes.
+// A missing value fails closed and the error does not include the value. Safe
+// mode and the credential-free probe never call this.
 
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { isReservedEnvKey } from "../shared/reserved-env";
+import {
+  readStrictOpenCodeV2Config,
+  readStrictOpenCodeV2DotEnv,
+} from "./opencode-v2-custom-provider";
 import { LEGACY_COMPAT_RESPONSES, OPENCODE_RESPONSES, OPENCODE_V2_NATIVE_PACKAGES } from "./opencode-v2-native-packages";
 
 const ENV_NAME = /^[A-Z][A-Z0-9_]*$/;
@@ -20,36 +23,6 @@ const BLOCKED_PREFIXES = ["ANET_", "COMMHUB_", "OPENCODE_"] as const;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function readPrivateConfig(path: string): string | undefined {
-  let st;
-  try {
-    st = lstatSync(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) {
-    throw new Error("OpenCode V2 provider config is not a regular private file");
-  }
-  const uid = process.getuid?.();
-  if (uid !== undefined && st.uid !== uid) {
-    throw new Error("OpenCode V2 provider config is not owned by this user");
-  }
-  if ((st.mode & 0o777) !== 0o600) {
-    throw new Error("OpenCode V2 provider config must be mode 0600");
-  }
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
-  try {
-    const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== st.dev || opened.ino !== st.ino) {
-      throw new Error("OpenCode V2 provider config changed before it was read");
-    }
-    return readFileSync(fd, "utf8");
-  } finally {
-    closeSync(fd);
-  }
 }
 
 function assertBaseUrl(value: unknown): void {
@@ -181,7 +154,7 @@ export function wireOpenCodeV2NativeProviders(
     skippedProviders: [],
     declaredCredentialEnvNames: [],
   };
-  const text = readPrivateConfig(join(opts.workDir, ".config", "opencode", "opencode.json"));
+  const text = readStrictOpenCodeV2Config(opts.workDir);
   if (text === undefined) return empty;
   let parsed: unknown;
   try {
@@ -192,6 +165,9 @@ export function wireOpenCodeV2NativeProviders(
   if (!isPlainRecord(parsed) || parsed.providers === undefined) return empty;
   if (!isPlainRecord(parsed.providers)) throw new Error("OpenCode V2 providers must be an object");
 
+  // Strictly read `<workDir>/.env` (0600 / non-symlink / same-owner / non-reserved keys).
+  // When absent, returns an empty map; when present and unsafe, fails closed immediately.
+  const dotEnv = readStrictOpenCodeV2DotEnv(opts.workDir);
   const allowed = new Set(opts.configEnvKeys);
   const wiredProvidersObj: Record<string, unknown> = {};
   const wiredProviders: string[] = [];
@@ -217,12 +193,24 @@ export function wireOpenCodeV2NativeProviders(
     const resolvedCredentials: Array<[string, string]> = [];
     const missingEnvKeys: string[] = [];
     for (const name of envNames) {
-      if (!allowed.has(name)) {
+      const inConfigEnv = allowed.has(name);
+      const inDotEnv = dotEnv.has(name);
+      if (!inConfigEnv && !inDotEnv) {
         throw new Error(
-          `OpenCode V2 provider ${providerId} references ${name}, which is not a config.json env key. Refusing to forward it.`,
+          `OpenCode V2 provider ${providerId} references ${name}, which is not a config.json env key or workDir .env key. Refusing to forward it.`,
         );
       }
-      const value = opts.parentEnv[name];
+      // When a key is present in both `<workDir>/.env` and `config.json env`,
+      // prefer the latest non-empty value written to `<workDir>/.env` (e.g. rotated
+      // via custom/Hub provider CRUD), falling back to `parentEnv[name]` only when
+      // explicitly allowlisted in `configEnvKeys`.
+      const dotEnvValue = inDotEnv ? dotEnv.get(name) : undefined;
+      const value =
+        typeof dotEnvValue === "string" && dotEnvValue.length > 0
+          ? dotEnvValue
+          : inConfigEnv
+            ? opts.parentEnv[name]
+            : undefined;
       if (typeof value !== "string" || value.length === 0) {
         if (!opts.allowMissingCredentials && !opts.allowedMissingCredentialKeys?.has(name)) {
           throw new Error(
