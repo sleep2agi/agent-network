@@ -323,7 +323,7 @@ import {
 import { handleTurnPriceRule } from "./turn-price-rules.js";
 import { readBuildInfo } from "./build-info.js";
 import { requestProviderApplication } from "./daemon-provider-snapshots.js";
-import { requestNodeSecrets, getScopedSecrets } from "./scoped-secrets.js";
+import { authorizeNodeSecretAccess, requestNodeSecrets, getScopedSecrets } from "./scoped-secrets.js";
 import { readEnvTransportLog } from "./env-transport-gate.js";
 import { enforceImpactOf, normalizePeerAllowlist, normalizeToolAllowlist, restAllowlistVerdict, restRouteLabel } from "./node-permissions.js";
 import { labelRoute, mcpRouteLabel, recordRouteTiming, routeStats, setRouteCallerMasterToken, setRouteCallerTokenReader, takeTickRouteCosts, timedJob } from "./route-timing.js";
@@ -7563,8 +7563,10 @@ const served = Bun.serve({
     // node's env".
     //
     // Two endpoints, deliberately thin: enqueue, then poll. Authorization stays
-    // where it already is — requestNodeSecrets allows owner/admin only, so a
-    // plain member (or any node token) is refused by the lane itself.
+    // where it already is — `scoped-secrets.ts` (`authorizeNodeSecretAccess`)
+    // enforces network owner/admin (with dept narrowing), target node owner, or
+    // department `manage_nodes:edit` grants, refusing unauthorized members and
+    // any node token.
     const nodeSecretReq = url.pathname.match(/^\/api\/nodes\/([^/]+)\/secrets$/);
     const nodeSecretGet = url.pathname.match(/^\/api\/nodes\/([^/]+)\/secrets\/([^/]+)$/);
     if ((nodeSecretReq || nodeSecretGet) && !restAuth) {
@@ -7622,12 +7624,20 @@ const served = Bun.serve({
       }
       return withCors(req, Response.json(result));
     }
-    // #4827 —— 列表端点：agent 举手的待填密钥（App 卡片的数据源）。无待填时字段缺省，不是空数组。
+    // #4827 / #7043 —— 列表端点：agent 举手的待填密钥（App 卡片的数据源）。无待填时字段缺省，不是空数组。
+    // 按与 node_secret_* 同口径做鉴权：网络 owner/admin（含部门收窄）、目标节点主人、或覆盖该节点部门的 manage_nodes:edit 管理员。
     if (nodeSecretReq && req.method === "GET") {
       if (restAuth!.networkId) return userTokenRequired(req);
       const listNet = singleNetworkId(restScope);
       if (!listNet) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
       const listNodeId = decodeURIComponent(nodeSecretReq[1]);
+      const refusal = authorizeNodeSecretAccess(
+        { userId: restAuth!.userId ?? null, isNode: false, networkId: listNet },
+        listNodeId,
+      );
+      if (refusal) {
+        return withCors(req, Response.json(refusal, { status: 403 }));
+      }
       const pending = pendingSecretRequests(listNodeId);
       return withCors(req, Response.json({ ok: true, node_id: listNodeId, ...(pending ? { pending } : {}) }));
     }
