@@ -261,7 +261,7 @@ describe("V2 core against a protocol-shaped fake serve", () => {
     session = await openVettedOpenCodeCopresence({
       backend: OPENCODE_V2_BACKEND,
       binary,
-      env: { PATH: process.env.PATH ?? "", HOME: root, ...extraEnv },
+      env: { PATH: process.env.PATH ?? "", HOME: root, ...(extraEnv.TEST_V2_CRASH ? { TEST832_TRACE: join(root, "requests") } : {}), ...extraEnv },
       cwd: root,
       workDir: root,
       model: "stub/stub-model",
@@ -272,6 +272,76 @@ describe("V2 core against a protocol-shaped fake serve", () => {
     });
     return { session, warnings };
   }
+
+  function requests() { return readFileSync(join(root!, "requests"), "utf8").trim().split("\n"); }
+
+  test("private crash: SIGKILL diagnostics include only 20 sanitized stderr lines and no replay", async () => {
+    const { session, warnings } = await open({ TEST_V2_CRASH: "partial" });
+    const error = await session.submit("partial", 5000).then(() => "", e => e.message);
+    expect(error).toMatch(/^OpenCode v2 serve exited while the network turn was pending/);
+    expect(error).toContain("safe to retry");
+    for (const output of [error, warnings.join("\n")]) {
+      expect(output).toContain("exitCode=null signalCode=SIGKILL");
+      expect(output).toContain("OOM");
+      expect(output).toContain("last diagnostic");
+      expect(output).toContain("private ***");
+      expect(output).not.toContain("synthetic-sensitive");
+      expect(output).not.toContain("diagnostic-5");
+      expect(output).toContain("diagnostic-6");
+    }
+    expect(requests().filter(line => line.endsWith("/prompt"))).toHaveLength(1);
+    expect(session.isRunning).toBe(true);
+  }, 10000);
+
+  test("private crash: resume original session, return persisted answer once and accept next turn", async () => {
+    const { session } = await open({ TEST_V2_CRASH: "done" });
+    const sid = session.sessionId;
+    expect((await session.submit("first", 5000)).replyText).toBe("PERSISTED");
+    expect(session.sessionId).toBe(sid);
+    const trace = requests();
+    expect(trace.filter(line => line.endsWith("/api/session"))).toHaveLength(1);
+    expect(trace.filter(line => line.endsWith("/prompt"))).toHaveLength(1);
+    const resume = trace.findIndex(line => line.endsWith("/api/session/" + sid));
+    expect(resume).toBeGreaterThan(0);
+    expect(trace.slice(resume).some(line => line.endsWith("/message"))).toBe(true);
+    expect((await session.submit("Reply with exactly NEXT", 5000)).replyText).toBe("NEXT");
+  }, 10000);
+
+  test("private crash: still queued prompt is never resubmitted", async () => {
+    const { session } = await open({ TEST_V2_CRASH: "queued" });
+    await expect(session.submit("queue", 5000)).rejects.toThrow("may still be queued");
+    expect(requests().filter(line => line.endsWith("/prompt"))).toHaveLength(1);
+  }, 10000);
+
+  test("private crash: close during backoff cancels restart", async () => {
+    const { session, warnings } = await open({ TEST_V2_CRASH: "partial" });
+    const pending = session.submit("partial", 5000).catch(() => null);
+    for (let i = 0; i < 100 && !warnings.some(w => w.includes("restart 1/3")); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    expect(warnings.some(w => w.includes("restart 1/3"))).toBe(true);
+    expect(session.isRunning).toBe(true);
+    await session.close();
+    await pending;
+    await new Promise(resolve => setTimeout(resolve, 350));
+    expect(new Set(requests().map(line => line.split(" ")[0])).size).toBe(1);
+    expect(session.isRunning).toBe(false);
+  });
+
+  test("private crash: unavailable history never implies safe retry", async () => {
+    const { session } = await open({ TEST_V2_CRASH: "unreadable" });
+    await expect(session.submit("check", 5000)).rejects.toThrow("history unavailable; verify before retry");
+    expect(requests().filter(line => line.endsWith("/prompt"))).toHaveLength(1);
+  });
+
+  test("private crash: exponential backoff stops after three failed restarts", async () => {
+    const { session, warnings } = await open({ TEST_V2_CRASH: "exhaust" });
+    await expect(session.submit("fail", 5000)).rejects.toThrow("restart limit reached");
+    expect(warnings.filter(w => w.includes("serve restart ") && w.includes("ms")).map(w => w.split(" in ")[1]))
+      .toEqual(["250ms", "500ms", "1000ms"]);
+    expect(warnings.filter(w => w.includes("exitCode=42"))).toHaveLength(3);
+    expect(session.isRunning).toBe(false);
+  }, 12000);
 
   test("MCP readiness failure creates no session/attach script and reaps serve", async () => {
     const traceRoot = mkdtempSync(join(tmpdir(), "anet-832-trace-"));
