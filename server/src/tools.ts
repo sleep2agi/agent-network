@@ -389,6 +389,10 @@ function guardRestrictedMemberTools(server: McpServer, restrictedNetsNow: () => 
   }
 }
 
+function explicitFederatedReply(id: unknown): boolean {
+  return typeof id === "string" && /^fed_in_[0-9a-f]{64}$/.test(id);
+}
+
 // RFC-041 第一阶段(#487):节点令牌的每个 MCP 工具先按 NODE_TOOL_CLASS 判一次(node-permissions.ts)。
 // log 模式下正常节点照常放行、只记录;显式的只读 / 受限模式立刻生效。requirements_* 在 requirements.ts 里按卡判。
 function guardNodePermissionTools(server: McpServer, tokenId: string, networkId: string): void {
@@ -442,7 +446,7 @@ function guardNodePermissionTools(server: McpServer, tokenId: string, networkId:
     if (externalWork(db, tokenId)) {
       const args = callArgs[0] ?? {};
       const allowed = ["get_inbox","ack_inbox","report_status","report_completion"].includes(name)
-        || (["send_reply","send_peer_reply"].includes(name) && (args.in_reply_to ? /^fed_in_/.test(args.in_reply_to) : !args.alias))
+        || (["send_reply","send_peer_reply"].includes(name) && explicitFederatedReply(args.in_reply_to))
         || (name === "send_task" && String(args.alias).includes("@"));
       if (!allowed) return {content:[{type:"text",text:JSON.stringify({ok:false,error:"federation_restricted"})}]};
     }
@@ -3027,6 +3031,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     };
   const handleReply = async (args: any, peerCapabilityRequired: boolean) => {
       const { alias, text, in_reply_to: inReplyToArg, status: replyStatus = "replied", from_session: _fromIn, network_id: netId, attachments, meta, thread_id: threadId, turn_id: turnId } = args;
+      // Both send_peer_reply and send_reply must check the original argument
+      // before local target inference, even when called outside the MCP wrapper.
+      if (!explicitFederatedReply(inReplyToArg) && externalWork(db, callerTokenId))
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok:false, error:"federation_restricted" }) }] };
       // #4315 —— `in_reply_to` 必须是可改写的局部量：某些 runtime 回执时既不带 alias
       // 也不带 in_reply_to（模型直接裸调 send_reply），于是回执被拒 ⇒ 那笔任务走不完生命周期
       // ⇒ 每处理一笔 +1 expired ⇒ 攒到 3 条就把整台节点挡成 target_never_consumes。
@@ -3104,8 +3112,6 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           }],
         };
       }
-      if (!in_reply_to?.startsWith("fed_in_") && externalWork(db,callerTokenId))
-        return {content:[{type:"text" as const,text:JSON.stringify({ok:false,error:"federation_restricted"})}]};
       if (in_reply_to?.startsWith("fed_")) {
         const sent = attachmentsResult.attachments.length ? { ok: false, error: "federation_text_only" }
           : await federatedReply(effectiveNetId, callerTokenIsNetwork ? callerTokenId : null, in_reply_to, text, replyStatus, alias);

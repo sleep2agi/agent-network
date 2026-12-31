@@ -317,3 +317,24 @@ test("federation headers never authorize local management or MCP calls",async ()
     expect(await r.json()).toEqual({ok:false,error:"federation_denied"});
   }
 });
+
+test("inbound routes reject delegated credentials without mistaking the parent for the child", async () => {
+  const paired = await accept(await invite());
+  expect(paired.status).toBe(200);
+  const path = peers+"/"+paired.data.peer_id+"/routes";
+  const expose = () => api(port,path,owner,"PUT",{direction:"inbound",exposed_aliases:["local"]});
+  const uid = resolveToken(owner)!.user.user_id;
+  const id = randomBytes(16).toString("hex");
+  db.run(`INSERT INTO api_tokens(token_id,token_hash,user_id,network_id,name,scope,role,bound_node_id)
+    VALUES (?1,?2,?3,?4,'node:previous','network','node_child','local')`,[id,randomBytes(32).toString("hex"),uid,network]);
+  try {
+    const denied = await expose();
+    expect(denied.status).toBe(400);
+    expect(denied.data.error).toBe("delegated_target");
+    db.run("UPDATE api_tokens SET role=NULL,delegated_from_node_id='parent',bound_node_id=NULL,name='node:local' WHERE token_id=?1",[id]);
+    expect((await expose()).status).toBe(400);
+    expect((await list())[0].routes).toEqual([]);
+    db.run("UPDATE api_tokens SET delegated_from_node_id='local',bound_node_id='another' WHERE token_id=?1",[id]);
+    expect((await expose()).status).toBe(200);
+  } finally { db.run("DELETE FROM api_tokens WHERE token_id=?1",[id]); }
+});

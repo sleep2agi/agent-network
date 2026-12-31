@@ -52,3 +52,13 @@ export function externalWork(db: DbAdapter, tokenId?: string | null) {
     OR EXISTS (SELECT 1 FROM inbox i WHERE i.node_id=n.node_id
       AND i.network_id=n.network_id AND i.acked=0 AND substr(i.in_reply_to,1,8)='fed_out_'))`,tokenId);
 }
+
+// delegated_from_node_id identifies the parent. Match the recipient by its
+// binding, falling back to the network-scoped name only before binding.
+export function delegatedTarget(db: DbAdapter, network: string, alias: string): boolean {
+  return !!db.get(`SELECT 1 FROM nodes n JOIN api_tokens a ON a.network_id=n.network_id
+    AND (a.bound_node_id=n.node_id OR (a.bound_node_id IS NULL AND a.name='node:'||n.alias))
+    WHERE n.network_id=?1 AND n.alias=?2 AND COALESCE(n.lifecycle_state,'active')='active'
+      AND a.revoked_at IS NULL
+      AND (a.role='node_child' OR COALESCE(a.delegated_from_node_id,'')<>'') LIMIT 1`, network, alias);
+}
