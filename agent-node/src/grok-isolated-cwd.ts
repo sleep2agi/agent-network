@@ -17,13 +17,16 @@
 // reliable; the Docker self-test then only verifies install/boot.
 
 import {
-  existsSync,
+  lstatSync,
+  readlinkSync,
+  realpathSync,
+  unlinkSync,
   mkdirSync,
   readdirSync,
   statSync,
   symlinkSync,
 } from "fs";
-import { join } from "path";
+import { join, relative, resolve } from "path";
 import { homedir } from "os";
 
 export interface PrepareGrokIsolatedCwdInput {
@@ -49,11 +52,14 @@ export interface PrepareGrokIsolatedCwdResult {
   skipped: number;
   /** Failure message if `isolated === false`. */
   error?: string;
+  /** Root failures invalidate the entire mirror. Entry warnings do not. */
+  failure?: "mkdir" | "readdir userCwd" | "readdir isolatedCwd" | "untrusted root";
+  warnings: number;
 }
 
 /**
  * Idempotent: re-running with the same userCwd/nodeId is safe and cheap.
- * Existing symlinks are left as-is; we never overwrite or unlink.
+ * Reconcile only top-level links. Real entries always take precedence.
  *
  * Per-entry try/catch ensures a single bad symlink (permission denied,
  * cross-device, etc.) doesn't break the whole loop — we warn and move on.
@@ -65,56 +71,91 @@ export interface PrepareGrokIsolatedCwdResult {
 export function prepareGrokIsolatedCwd(
   opts: PrepareGrokIsolatedCwdInput,
 ): PrepareGrokIsolatedCwdResult {
-  const userCwd = opts.userCwd;
+  const userCwd = resolve(opts.userCwd);
   const home = opts.home ?? homedir();
   const warn = opts.onWarn ?? (() => {});
   const rawKey = opts.nodeId || opts.alias || "default";
   const nodeKey = rawKey.replace(/[^A-Za-z0-9._-]/g, "_");
   const isolatedCwd = join(home, ".anet", "nodes", nodeKey, "grok-cwd");
 
-  try {
-    mkdirSync(isolatedCwd, { recursive: true });
-  } catch (e: any) {
-    return {
-      cwd: userCwd,
-      isolated: false,
-      symlinked: 0,
-      skipped: 0,
-      error: `mkdir failed: ${e?.message || e}`,
-    };
-  }
-
+  let failure: NonNullable<PrepareGrokIsolatedCwdResult["failure"]> = "untrusted root";
   let entries: string[];
+  let existing: string[];
   try {
+    if (nodeKey === "." || nodeKey === "..") throw new Error("invalid node key");
+    // Never follow a substituted parent when creating or cleaning the mirror.
+    if (!lstatSync(home).isDirectory()) throw new Error("unsafe home directory");
+    let root = home;
+    for (const part of [".anet", "nodes", nodeKey, "grok-cwd"]) {
+      root = join(root, part);
+      failure = "mkdir";
+      try { mkdirSync(root, { mode: 0o700 }); }
+      catch (e: any) { if (e.code !== "EEXIST") throw e; }
+      failure = "untrusted root";
+      const st = lstatSync(root);
+      if (!st.isDirectory() || (process.getuid && (st.uid !== process.getuid() || (st.mode & 0o022)))) {
+        throw new Error("unsafe directory: " + root);
+      }
+    }
+    failure = "readdir userCwd";
     entries = readdirSync(userCwd);
+    failure = "readdir isolatedCwd";
+    existing = readdirSync(isolatedCwd);
+    failure = "untrusted root";
+    if (existing.includes(".mcp.json") || realpathSync(userCwd) === realpathSync(isolatedCwd)) {
+      throw new Error("project overlaps mirror or mirror contains .mcp.json");
+    }
   } catch (e: any) {
-    return {
-      cwd: userCwd,
-      isolated: false,
-      symlinked: 0,
-      skipped: 0,
-      error: `readdir userCwd failed: ${e?.message || e}`,
-    };
+    return { cwd: opts.userCwd, isolated: false, symlinked: 0, skipped: 0, warnings: 0,
+      failure, error: failure + " failed: " + (e?.message || e) };
   }
 
-  let symlinked = 0;
-  let skipped = 0;
-  for (const entry of entries) {
+  let symlinked = 0, skipped = 0, warnings = 0;
+  const wanted = new Set(entries);
+  for (const entry of new Set([...entries, ...existing])) {
     if (entry === ".mcp.json") {
       skipped++;
       continue;
     }
     const src = join(userCwd, entry);
     const dst = join(isolatedCwd, entry);
-    if (existsSync(dst)) continue; // idempotent — restart-safe
     try {
-      const st = statSync(src);
+      const current = lstatSync(dst, { throwIfNoEntry: false });
+      if (current && !current.isSymbolicLink()) {
+        if (wanted.has(entry)) throw new Error("preserving real mirror entry");
+        continue;
+      }
+      // Resolve relative links from their parent. Inodes alone cannot distinguish
+      // two hard-linked paths that will diverge on the next atomic source save.
+      const target = current && readlinkSync(dst);
+      // A missing or symlinked component before ".." can invalidate a
+      // lexically normalized path. Accept only direct routes to the source.
+      const matches = target && resolve(isolatedCwd, target) === src
+        && (target === src || target === relative(isolatedCwd, src));
+      const removeLink = () => {
+        // Revalidate immediately before unlinking, including after source IO.
+        if (readlinkSync(dst) !== target) throw new Error("mirror link changed");
+        unlinkSync(dst);
+      };
+      if (!wanted.has(entry)) {
+        // No manifest: only the matching source path proves orphan ownership.
+        if (matches) removeLink();
+        continue;
+      }
+      const st = statSync(src, { throwIfNoEntry: false });
+      if (!st) {
+        if (matches) removeLink();
+        throw new Error("source missing or dangling");
+      }
+      if (matches) continue;
+      if (current) removeLink();
       symlinkSync(src, dst, st.isDirectory() ? "dir" : "file");
       symlinked++;
     } catch (e: any) {
+      warnings++;
       warn(`#204 skip symlink ${entry}: ${e?.message || e}`);
     }
   }
 
-  return { cwd: isolatedCwd, isolated: true, symlinked, skipped };
+  return { cwd: isolatedCwd, isolated: true, symlinked, skipped, warnings };
 }
