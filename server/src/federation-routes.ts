@@ -24,7 +24,7 @@ const hash = (code: string) => createHash("sha256").update(code).digest("hex");
 type Peer = { peer_hub_id: string; peer_name: string; management_network_id: string; public_key: string;
   key_id: string; status: string; base_url: string; requests_per_minute: number };
 type Authenticate = (token: string) => { user: { user_id: string }; networkId: string | null; isNodeChild?: boolean } | null;
-type Exchange = (origin: string, path: string, data?: object) => Promise<any>;
+type Exchange = (origin: string, path: string, data?: object, headers?: Record<string, string>) => Promise<any>;
 
 function json(body: object, status = 200) {
   return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
@@ -38,8 +38,8 @@ function validName(name: unknown): string {
 }
 
 // Dial only the validated address. No global agent, automatic redirect or DNS retry.
-export const exchangeHTTPS: Exchange = async (origin, path, data) => {
-  if (path !== discovery && path !== claim) reject();
+export const exchangeHTTPS: Exchange = async (origin, path, data, headers) => {
+  if (path !== discovery && path !== claim && path !== "/api/federation/v1/tasks" && path !== "/api/federation/v1/replies") reject();
   const { address, hostname } = await Promise.race([
     resolveFederationTarget(origin),
     new Promise<never>((_, fail) => AbortSignal.timeout(5000).addEventListener("abort", () => fail())),
@@ -49,11 +49,11 @@ export const exchangeHTTPS: Exchange = async (origin, path, data) => {
     const req = request({
       hostname: address, port: url.port || 443, path, method: data ? "POST" : "GET",
       servername: isIP(hostname) ? undefined : hostname, agent: false, minVersion: "TLSv1.2",
-      rejectUnauthorized: true, headers: { Host: url.host, "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(8000),
+      rejectUnauthorized: true, headers: { ...headers, Host: url.host, "Content-Type": "application/json" },
     }, res => {
       res.on("error", fail);
-      if (res.statusCode !== 200) { res.destroy(); fail(); return; }
+      // node:https.request never follows a Location header (redirect: "error").
+      if (res.statusCode !== 200) { fail(new FederationHttpError(res.statusCode ?? 502)); res.destroy(); return; }
       let size = 0;
       const chunks: Buffer[] = [];
       res.on("data", (chunk: Buffer) => {
@@ -64,23 +64,30 @@ export const exchangeHTTPS: Exchange = async (origin, path, data) => {
         try { resolve(JSON.parse(Buffer.concat(chunks).toString())); } catch { fail(); }
       });
     });
+    const timer = setTimeout(() => { fail(new DOMException("timeout","TimeoutError")); req.destroy(); },8000);
+    req.once("close", () => clearTimeout(timer));
     req.on("error", fail);
-    req.end(data ? JSON.stringify(data) : undefined);
+    req.end(Buffer.isBuffer(data) ? data : data ? JSON.stringify(data) : undefined);
   });
 };
 
-async function readBody(req: Request) {
-  if (!req.body) return {};
+export class FederationHttpError extends Error {
+  constructor(readonly status: number) { super("remote_rejected"); }
+}
+
+export async function readFederationBytes(req: Request, max: number) {
+  if (Number(req.headers.get("content-length")) > max) reject(413, "payload_too_large");
+  if (!req.body) return Buffer.alloc(0);
   const reader = req.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    if ((size += value.byteLength) > 32768) { void reader.cancel().catch(() => {}); reject(413); }
+    if ((size += value.byteLength) > max) { void reader.cancel().catch(() => {}); reject(413, "payload_too_large"); }
     chunks.push(value);
   }
-  return size ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+  return Buffer.concat(chunks);
 }
 
 function checked(p: Peer | null): Peer {
@@ -156,8 +163,7 @@ function changePeer(db: DbAdapter, localId: string, p: Peer, method: string, rou
   db.run("UPDATE hub_peers SET status=?1 WHERE peer_hub_id=?2", [b.status, peer]);
 }
 
-export function createFederationRouter(db: DbAdapter, authenticate: Authenticate,
-  exchange: Exchange = exchangeHTTPS, env: NodeJS.ProcessEnv = process.env) {
+export function federationIdentity(db: DbAdapter, env: NodeJS.ProcessEnv) {
   const secret = env.COMMHUB_FEDERATION_KEY;
   let identity: ReturnType<typeof loadOrCreateHubIdentity> | undefined;
   if (secret && /^[a-f0-9]{64}$/i.test(secret) && db.atomicTransactions) {
@@ -165,7 +171,12 @@ export function createFederationRouter(db: DbAdapter, authenticate: Authenticate
     try { identity = loadOrCreateHubIdentity(db, key); } catch { /* disabled, never replace a broken key */ }
     finally { key.fill(0); }
   }
-  const id = identity;
+  return identity;
+}
+
+export function createFederationRouter(db: DbAdapter, authenticate: Authenticate,
+  exchange: Exchange = exchangeHTTPS, env: NodeJS.ProcessEnv = process.env) {
+  const id = federationIdentity(db, env);
   const publicUrl = env.COMMHUB_PUBLIC_URL;
   const origin = () => publicUrl ? federationOrigin(publicUrl) : reject(503, "federation_public_url_required");
   const authorize = (uid: string, network: string) => {
@@ -199,7 +210,8 @@ export function createFederationRouter(db: DbAdapter, authenticate: Authenticate
       if (path !== claim && (!human || human.networkId || human.isNodeChild)) reject(403, "human_required");
       if (path === claim && (authorization || method !== "POST" || url.search)) reject(403);
       if (path === claim && !claimLimit.check(normalizePeerIp(peerIp) || "unknown").allowed) reject(429, "handshake_rate_limited");
-      const b = await readBody(req);
+      const raw = await readFederationBytes(req, 32768);
+      const b = raw.length ? JSON.parse(raw.toString("utf8")) : {};
       if (!b || typeof b !== "object" || Array.isArray(b)) reject();
 
       // Hub-to-Hub callback only. An invitation is a capability issued by an
