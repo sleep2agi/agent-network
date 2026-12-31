@@ -331,6 +331,26 @@ export function resolveNodeIdArg(a: { node_id?: string; child_node_id?: string }
   return { ok: true, node_id: id };
 }
 
+// #7043 — 仅对独立节点私有密钥动作（node_secret_* 及 nsk_* 的 secret_read）跳过笼统的
+// agent_access_restricted 拦截，交由 scoped-secrets.ts 做「节点主人 / 部门 manage_nodes:edit」
+// 精细鉴权；daemon_provider_snapshot 的其余动作（Daemon 通道、dsk_*、Provider 写等）保持原拦截不变。
+const NODE_SECRET_SNAPSHOT_ACTIONS = new Set([
+  "node_secret_list",
+  "node_secret_put",
+  "node_secret_delete",
+  "node_secret_reload",
+]);
+
+function isIndependentNodeSecretSnapshotCall(toolName: string, args: unknown): boolean {
+  if (toolName !== "daemon_provider_snapshot" || !args || typeof args !== "object") return false;
+  const rec = args as Record<string, unknown>;
+  const action = rec.action;
+  if (typeof action !== "string") return false;
+  if (NODE_SECRET_SNAPSHOT_ACTIONS.has(action)) return true;
+  if (action === "secret_read" && typeof rec.id === "string" && rec.id.startsWith("nsk_")) return true;
+  return false;
+}
+
 function guardRestrictedMemberTools(server: McpServer, restrictedNetsNow: () => string[], _userId: string): void {
   const denied = (tool: string) => ({
     content: [{
@@ -345,7 +365,7 @@ function guardRestrictedMemberTools(server: McpServer, restrictedNetsNow: () => 
   const wrap = (name: string, handler: (...callArgs: any[]) => any) => async (...callArgs: any[]) => {
     // 2026-11-23 —— 现查而不是注册时快照：实例被复用后，管理员把成员改成受限/解除受限
     // 必须在下一次调用就生效，不能等到 Hub 重启。
-    if (!RESTRICTED_MEMBER_TOOLS.has(name)) {
+    if (!RESTRICTED_MEMBER_TOOLS.has(name) && !isIndependentNodeSecretSnapshotCall(name, callArgs[0])) {
       const nets = restrictedNetsNow();
       if (nets.length) {
         const args = callArgs[0];

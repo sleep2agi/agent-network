@@ -110,3 +110,24 @@ export function canUserManageNode(scope: { kind: "global" } | { kind: "departmen
   if (!nodeDepartmentId) return false;
   return scope.deptIds.has(nodeDepartmentId);
 }
+
+/**
+ * #7043 — 判定用户在某网络是否持有覆盖目标节点的「显式写权限」：
+ *   · 仅认 capability='manage_nodes' 且 level='edit'（read 只读授权不放行）；
+ *   · scope_kind='network' 覆盖全网节点（含无部门节点）；
+ *   · scope_kind='department' 仅覆盖该部门及其子部门（无部门节点不覆盖）；
+ *   · 无授权或仅有 read 授权一律返回 false（默认拒绝）。
+ */
+export function hasManageNodesEditGrant(networkId: string, userId: string, nodeDepartmentId: string | null): boolean {
+  const rows = listUserGrants(networkId, userId).filter(
+    (r) => r.capability === "manage_nodes" && r.level === "edit",
+  );
+  if (rows.length === 0) return false;
+  if (rows.some((r) => r.scope_kind === "network")) return true;
+  if (!nodeDepartmentId) return false;
+  for (const r of rows) {
+    if (r.scope_kind !== "department" || !r.scope_id) continue;
+    if (departmentSubtree(networkId, r.scope_id).has(nodeDepartmentId)) return true;
+  }
+  return false;
+}

@@ -7,6 +7,7 @@ import { validScopedSecretKey } from './shared/scoped-secret-contract';
 import { observeSecretWrite, transportOf } from './env-transport-gate.js';
 import { secretTransportVerdict } from './env-transport-policy.js';
 import { vaultGet, VaultError } from './vault';
+import { canUserManageNode, hasManageNodesEditGrant, userManageScope } from './user-grants.js';
 export const SECRET_ACTIVATION_STATES = ['next_start', 'hot_applied', 'hot_pending_idle', 'shadowed'] as const;
 export type SecretActivation = (typeof SECRET_ACTIVATION_STATES)[number];
 const isValidSecretActivation = (v: unknown): v is SecretActivation =>
@@ -15,13 +16,61 @@ const isValidSecretActivation = (v: unknown): v is SecretActivation =>
 type Human = { userId?: string | null; isNode: boolean; networkId: string | null };
 type Daemon = { ok: false; error: string } | { ok: true; networkId: string; daemonNodeId: string; daemonAlias: string };
 type Request = { request_id: string; network_id: string; daemon_node_id: string | null; node_id: string | null;
+  requested_by?: string | null;
   action: 'list' | 'put' | 'delete' | 'reload'; key?: string; value?: string; revision?: number;
   status: 'pending' | 'succeeded' | 'failed' | 'expired'; expires_at: number; snapshot?: any; error?: string };
 const requests = new Map<string, Request>();
 const denied = (error: string) => ({ ok: false as const, error });
-function authorize(h: Human) {
+function authorizeAdmin(h: Human) {
   return h.isNode || !h.userId ? denied('user_token_required') : !h.networkId
     || !['owner','admin'].includes(getUserNetworkRole(h.userId, h.networkId) ?? '') ? denied('secret_admin_required') : null;
+}
+
+type NodeAuthRow = { owner_user_id: string | null; department_id: string | null; lifecycle_state: string | null };
+function loadNodeAuthRow(networkId: string, nodeId: string): NodeAuthRow | null {
+  return db.get<NodeAuthRow>(
+    'SELECT owner_user_id, department_id, lifecycle_state FROM nodes WHERE network_id=?1 AND node_id=?2',
+    networkId, nodeId,
+  ) ?? null;
+}
+
+/**
+ * #7043 — 独立节点私有密钥通道（`node_secret_*` / `nsk_*` / 节点待填举手列表）精细鉴权：
+ *   1. 节点令牌或无 userId ⇒ `user_token_required`；
+ *   2. 非该网络有效成员 ⇒ `secret_admin_required`；
+ *   3. 网络 `owner` ⇒ 放行（含 `from_vault`）；
+ *   4. 网络 `admin` ⇒ 默认放行（含 `from_vault`），若被 `user_grants` 收窄到部门范围则校验目标节点归属该部门子树；
+ *   5. `from_vault: true` 严格仅限网络 `owner`/`admin`，其余成员一律 `secret_admin_required`；
+ *   6. 目标节点主人（`nodes.owner_user_id === h.userId`）或对目标节点拥有 `manage_nodes:edit` 授权的有效成员 ⇒ 放行。
+ */
+export function authorizeNodeSecretAccess(
+  h: Human,
+  nodeId: string,
+  opts?: { fromVault?: boolean },
+): { ok: false; error: string } | null {
+  if (h.isNode || !h.userId) return denied('user_token_required');
+  if (!h.networkId) return denied('secret_admin_required');
+  const role = getUserNetworkRole(h.userId, h.networkId);
+  if (!role) return denied('secret_admin_required');
+
+  if (role === 'owner') return null;
+
+  const node = loadNodeAuthRow(h.networkId, nodeId);
+
+  if (role === 'admin') {
+    const scope = userManageScope(h.networkId, h.userId);
+    if (scope.kind === 'global' || scope.deptIds.size === 0) return null;
+    if (node && node.lifecycle_state !== 'deleted' && canUserManageNode(scope, node.department_id ?? null)) {
+      return null;
+    }
+    return denied('secret_admin_required');
+  }
+
+  if (opts?.fromVault) return denied('secret_admin_required');
+  if (!node || node.lifecycle_state === 'deleted') return denied('secret_admin_required');
+  if (node.owner_user_id && node.owner_user_id === h.userId) return null;
+  if (hasManageNodesEditGrant(h.networkId, h.userId, node.department_id ?? null)) return null;
+  return denied('secret_admin_required');
 }
 function daemonSupported(network: string, daemon: string) {
   const row = db.get<{ config_snapshot: string }>('SELECT config_snapshot FROM nodes WHERE network_id=?1 AND node_id=?2', network, daemon);
@@ -82,7 +131,7 @@ function resolveVaultPutValue(
 }
 
 export function requestNodeSecrets(h: Human, node: string, action: Request['action'], key?: string, value?: string, revision?: number, fromVault?: boolean, vaultKey?: string) {
-  const refusal = authorize(h); if (refusal) return refusal;
+  const refusal = authorizeNodeSecretAccess(h, node, { fromVault: fromVault === true }); if (refusal) return refusal;
   if (!nodeSupported(h.networkId!, node)) return denied('node_secrets_upgrade_required');
   const resolved = resolveVaultPutValue(h.networkId!, action, key, value, fromVault, vaultKey);
   if (!resolved.ok) return resolved;
@@ -104,7 +153,7 @@ export function requestNodeSecrets(h: Human, node: string, action: Request['acti
   if ([...requests.values()].some(r => r.network_id === h.networkId && r.daemon_node_id === null && r.node_id === node && r.status === 'pending')) return denied('secret_store_busy');
   if (requests.size >= 1000) return denied('secret_queue_busy');
   const r: Request = { request_id: `nsk_${randomUUID()}`, network_id: h.networkId!, daemon_node_id: null,
-    node_id: node, action,
+    node_id: node, requested_by: h.userId!, action,
     ...(action === 'list' ? {} : action === 'reload' ? (key ? { key } : {}) : { key, revision, ...(action === 'put' ? { value } : {}) }),
     expires_at: Date.now() + 120_000, status: 'pending' };
   requests.set(r.request_id, r);
@@ -136,7 +185,7 @@ export function ackNodeSecrets(d: Daemon, id: string, snapshot: any, failed = fa
   return { ok: true, status: r.status };
 }
 export function requestScopedSecrets(h: Human, daemon: string, node: string | null, action: Request['action'], key?: string, value?: string, revision?: number, fromVault?: boolean, vaultKey?: string) {
-  const refusal = authorize(h); if (refusal) return refusal;
+  const refusal = authorizeAdmin(h); if (refusal) return refusal;
   if (!daemonSupported(h.networkId!, daemon)) return denied('scoped_secrets_upgrade_required');
   if (node !== null && !providerScanTargets(h.networkId!, daemon).some(t => t.node_id === node)) return denied('secret_target_not_bound');
   const resolved = resolveVaultPutValue(h.networkId!, action, key, value, fromVault, vaultKey);
@@ -161,9 +210,31 @@ export function requestScopedSecrets(h: Human, daemon: string, node: string | nu
   return { ok: true as const, request_id: r.request_id, status: r.status, expires_at: r.expires_at };
 }
 export function getScopedSecrets(h: Human, id: string) {
-  const refusal = authorize(h); if (refusal) return refusal; expire();
+  if (h.isNode || !h.userId) return denied('user_token_required');
+  if (!h.networkId) return denied('secret_admin_required');
+  const role = getUserNetworkRole(h.userId, h.networkId);
+  if (!role) return denied('secret_admin_required');
+  const isNetAdmin = role === 'owner' || role === 'admin';
+
+  // Daemon lane (`dsk_*`) and any non-`nsk_*` request stay strictly network owner/admin only.
+  if (!id.startsWith('nsk_')) {
+    if (!isNetAdmin) return denied('secret_admin_required');
+    expire();
+    const r = requests.get(id);
+    if (!r || r.network_id !== h.networkId) return denied('request_not_found');
+    return { ok: true as const, request_id: id, daemon_node_id: r.daemon_node_id, node_id: r.node_id,
+      status: r.status, ...(r.snapshot ? { snapshot: r.snapshot } : {}), ...(r.error ? { error: r.error } : {}) };
+  }
+
+  expire();
   const r = requests.get(id);
-  if (!r || r.network_id !== h.networkId) return denied('request_not_found');
+  if (!r || r.network_id !== h.networkId || r.daemon_node_id !== null || !r.node_id) {
+    return denied(isNetAdmin ? 'request_not_found' : 'secret_admin_required');
+  }
+  const refusal = authorizeNodeSecretAccess(h, r.node_id);
+  if (refusal) return refusal;
+  // Non-admin callers (node owner / dept manage_nodes:edit) can only read their own `nsk_*` requests.
+  if (!isNetAdmin && r.requested_by !== h.userId) return denied('secret_admin_required');
   return { ok: true as const, request_id: id, daemon_node_id: r.daemon_node_id, node_id: r.node_id,
     status: r.status, ...(r.snapshot ? { snapshot: r.snapshot } : {}), ...(r.error ? { error: r.error } : {}) };
 }
