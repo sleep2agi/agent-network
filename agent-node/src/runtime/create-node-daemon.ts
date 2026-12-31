@@ -39,6 +39,7 @@ import {
   type PreparedGitWorktree,
 } from "./git-worktree.js";
 import { NODE_SECRETS_FILE_NAME } from "../node-secrets.js";
+import { inspectGrokBinary, resolveGrokBinary } from "./grok-binary-pin.js";
 import { daemonCliLaunch } from "./daemon-cli-launch.js";
 import { windowsCreateNodeRefusalError } from "../shared/windows-runtime.js";
 import { writeCreatedOpencodeProfile } from "./opencode-create-profile.js";
@@ -59,6 +60,7 @@ import { copresenceTeardownFor } from "./stop-daemon.js";
 import {
   execVersionReal,
   opencodeExplicitGenerationMismatch,
+  realReadinessDeps,
   requiredCliStatus,
   resolveOnPathReal,
   STEP_TIMEOUT_MS,
@@ -1103,6 +1105,56 @@ export function daemonChildCliEnv(hubUrl: string, platform: NodeJS.Platform = pr
   return minimalEnv(hubUrl ? { COMMHUB_URL: hubUrl } : {}, platform, parentEnv);
 }
 
+// #1861: even a daemonExtraPath hit must be safe before becoming an absolute override.
+function trustedGrokOnPath(command: string, path: string, onBlocked?: () => void): string | null {
+  const file = resolveOnPathReal(command, path);
+  if (!file || inspectGrokBinary(file) === "trusted") return file;
+  onBlocked?.();
+  return null;
+}
+
+export function daemonReadinessDeps() {
+  const deps = realReadinessDeps({ childEnv: minimalEnv() });
+  const original = deps.resolveOnPath;
+  deps.resolveOnPath = (bin, path) => bin === "grok" ? trustedGrokOnPath(bin, path) : original(bin, path);
+  return deps;
+}
+
+// Only child-scoped envs enter here. Never merge the supervisor's GROK_* variables.
+export function isDaemonGrok(runtime: unknown) {
+  return runtime === "grok-build-acp" || runtime === "grok-build-cli";
+}
+
+export async function prepareDaemonGrok(env: NodeJS.ProcessEnv, pin?: unknown) {
+  const hint = "检查 ~/.local/bin/grok 或 ~/.grok/bin/grok 的执行权限、所有者及目录组/其他用户写权限";
+  try {
+    let blocked = false;
+    const choice = resolveGrokBinary({
+      env: { HOME: env.HOME, USERPROFILE: env.USERPROFILE, PATH: env.PATH },
+      config: { grokBinary: typeof pin === "string" ? pin : undefined },
+      platform: process.platform,
+      inspect(file) {
+        const verdict = inspectGrokBinary(file);
+        if (verdict === "untrusted") blocked = true;
+        return verdict;
+      },
+      resolveOnPath(command, path) {
+        return trustedGrokOnPath(command, path, () => { blocked = true; });
+      },
+    });
+    if (!choice.binary) {
+      return { error: (blocked ? "untrusted_grok" : "missing_cli") + ": " + choice.warning + ". " + hint };
+    }
+    env.GROK_BINARY = choice.binary;
+    const probe = await execVersionReal(choice.binary, env, STEP_TIMEOUT_MS);
+    if (probe.kind === "error") return { error: "grok_version_failed: 请检查 grok --version。 " + hint };
+    // Like requiredCliStatus, a timeout is inconclusive. Keep the same path for launch.
+    return { binary: choice.binary, status: probe.kind === "timeout" ? "unknown" as const : "found" as const };
+  } catch {
+    return { error: "grok_resolution_failed: " + hint };
+  }
+}
+
 interface GetCreateRequestResult {
   ok: boolean;
   error?: string;
@@ -1215,7 +1267,12 @@ export async function handleCreateNodeDoorbell(
   const childEnvForCli = withHostOpenCodeV2ClientPath(
     daemonChildCliEnv(deps.hubUrl) as Record<string, string | undefined>, sharedOpenCodeServerForCreate);
   const requestedOpenCodeGeneration = req.node_spec.flags?.opencodeGeneration;
-  const cliStatus = await requiredCliStatus(
+  const grok = isDaemonGrok(req.node_spec.runtime) ? await prepareDaemonGrok(childEnvForCli) : undefined;
+  if (grok?.error) {
+    await deps.callCommHub("ack_create_request", { request_id, status: "rejected", error: grok.error }).catch(() => {});
+    return;
+  }
+  const cliStatus = grok?.binary ? { cli: grok.status, command: "grok" } : await requiredCliStatus(
     req.node_spec.runtime,
     childEnvForCli.PATH ?? "",
     childEnvForCli,

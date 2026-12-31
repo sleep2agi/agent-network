@@ -42,7 +42,8 @@ import { writeCopresenceYoloToCodexHome } from "./codex-copresence-yolo.js";
 import {
   daemonChildCliEnv,
   getAnetBinAbs,
-  minimalEnv,
+  isDaemonGrok,
+  prepareDaemonGrok,
   resolveChildHome,
   writeChildSecretsEnv,
   type CreateNodeDeps,
@@ -728,6 +729,20 @@ export async function handleCloneNodeDoorbell(
     return;
   }
 
+  let childEnv: NodeJS.ProcessEnv | undefined;
+  if (isDaemonGrok(runtime)) {
+    let error: string | undefined;
+    try {
+      childEnv = daemonChildCliEnv(deps.hubUrl);
+      error = (await prepareDaemonGrok(childEnv, source.grokBinary)).error;
+    } catch {
+      error = "grok_resolution_failed: 检查 daemon HOME 配置";
+    }
+    if (error) {
+      await deps.callCommHub("ack_create_request", { request_id, status: "rejected", error }).catch(() => {});
+      return;
+    }
+  }
   const disk = planCloneWorkdir({
     policy, sourceWorkdir, daemonWorkdir: deps.workDir, newName: req.node_spec.name, taken: existsSync,
   });
@@ -919,7 +934,7 @@ export async function handleCloneNodeDoorbell(
   try {
     const launch = deps.spawnChild ?? ((bin: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) =>
       spawn(bin, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "ignore", "ignore"], detached: true }));
-    const child = launch(anetBin, ["node", "start", childDirName], { cwd: childWorkDir, env: daemonChildCliEnv(deps.hubUrl) });
+    const child = launch(anetBin, ["node", "start", childDirName], { cwd: childWorkDir, env: childEnv ?? daemonChildCliEnv(deps.hubUrl) });
     childPid = child.pid || -1;
     try { child.stdin?.destroy(); } catch { /* ok */ }
     try { child.stdout?.destroy(); } catch { /* ok */ }
