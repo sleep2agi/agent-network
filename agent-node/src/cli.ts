@@ -2395,12 +2395,18 @@ function codexCatalogSnapshotFields(): Record<string, unknown> {
   return out;
 }
 
+function grokChoiceForNode() {
+  try {
+    return chooseGrokBinary({ env: process.env, config: fileConfig as { grokBinary?: string }, existsSync });
+  } catch {
+    // Never retry a rejected path via the bare command.
+    const code = "untrusted_grok";
+    throw Object.assign(new Error(`${code}: 请检查 Grok 可执行文件及上级目录的所有权和写权限`), { code });
+  }
+}
+
 function resolveGrokBinaryForNode(): string {
-  return chooseGrokBinary({
-    env: process.env as { GROK_BINARY?: string },
-    config: fileConfig as { grokBinary?: string; grokBinaryVersion?: string },
-    existsSync,
-  }).binary;
+  return grokChoiceForNode().binary;
 }
 
 function scheduleGrokStatusPush(): void {
@@ -2458,7 +2464,7 @@ async function refreshRuntimeReadinessAndPush(): Promise<Record<string, import("
     const runtimes = Array.isArray(raw) ? raw.filter((x: unknown): x is string => typeof x === "string") : [];
     latest = await rr.probeRuntimeReadiness(
       runtimes,
-      rr.realReadinessDeps({ childEnv: cnd.minimalEnv() as Record<string, string | undefined> }),
+      cnd.daemonReadinessDeps(),
     );
   }
   await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
@@ -8351,7 +8357,7 @@ async function ensureGrokCopresenceRuntime(): Promise<GrokCopresenceSession> {
 
     // #1615 —— 优先用 config 里上次启动钉住的绝对路径(GROK_BINARY 仍然最优先),
     //    daemon 自动拉起 / anet daemon restart 这些没法带环境变量的路径上也能钉住版本。
-    const grokChoice = chooseGrokBinary({ env: process.env as { GROK_BINARY?: string }, config: fileConfig as any, existsSync });
+    const grokChoice = grokChoiceForNode();
     if (grokChoice.warning) warn(`[grok-copresence] ${grokChoice.warning}`);
     const grokBinary = grokChoice.binary;
     log(`[grok-copresence] grok binary: ${grokBinary} (from ${grokChoice.source})`);
@@ -8836,7 +8842,7 @@ async function processWithGrokCli(
   }
 
   // #1615 —— 同共存路径:config 钉的绝对路径优先于 PATH 裸名(GROK_BINARY 最优先)。
-  const grokChoice = chooseGrokBinary({ env: process.env as { GROK_BINARY?: string }, config: fileConfig as any, existsSync });
+  const grokChoice = grokChoiceForNode();
   if (grokChoice.warning) warn(`[grok-cli] ${grokChoice.warning}`);
   const grokBinary = grokChoice.binary;
   log(`[grok-cli] grok binary: ${grokBinary} (from ${grokChoice.source})`);
@@ -13378,8 +13384,9 @@ if (RUNTIME === "grok") {
       minIntervalMs: grokLoginInterval,
     });
     grokLoginStateMonitor.refresh();
+    const startupBinary = resolveGrokBinaryForNode();
     grokCatalogCache = createGrokCatalogCache({
-      binary: resolveGrokBinaryForNode(),
+      binary: startupBinary,
       runAsync: (bin, args) => new Promise((resolve) => {
         execFile(
           bin,
@@ -13446,7 +13453,7 @@ if (RUNTIME === "grok") {
     (periodicCatalogTimer as any)?.unref?.();
     grokLoginManager = createGrokLoginManager({
       grokHome: resolvedGrokHome,
-      getBinary: resolveGrokBinaryForNode,
+      getBinary: () => startupBinary,
       onLoginSuccess: async () => {
         grokLoginGeneration += 1;
         grokModelAuthState = "ok";
@@ -14140,7 +14147,7 @@ if (fileConfig.role === "host_supervisor") {
           const raw = fileConfig?.runtimes_supported;
           return Array.isArray(raw) ? raw.filter((x: unknown): x is string => typeof x === "string") : [];
         },
-        deps: () => rr.realReadinessDeps({ childEnv: cnd.minimalEnv() as Record<string, string | undefined> }),
+        deps: () => cnd.daemonReadinessDeps(),
         intervalMs: rr.readinessIntervalFromEnv(process.env),
         warn: (m: string) => warn(m),
         onChange: (r) => {

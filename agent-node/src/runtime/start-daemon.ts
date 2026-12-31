@@ -5,7 +5,7 @@
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { getAnetBinAbs, minimalEnv } from "./create-node-daemon.js";
+import { getAnetBinAbs, minimalEnv, isDaemonGrok, prepareDaemonGrok } from "./create-node-daemon.js";
 import { bumpChildLifecycleEpoch, forgetSpawnedChildIfPid, getChildrenSnapshot, recordSpawnedChild } from "./stop-daemon.js";
 import { childWorkDirFor } from "./child-workdir.js";
 import { adoptedChild } from "./adopt-registry.js";
@@ -146,7 +146,7 @@ export async function handleStartDoorbell(
   let opencodeCopresence = false;
   let childDirName = req.child_alias;
   let verifiedChildDir = "";
-  let runtime: unknown;
+  let runtime: unknown, grokPin: unknown;
   try {
     const cfgPath = verifyStoppedChildConfig(nodesRoot, req.child_node_id, req.child_alias);
     childDirName = basename(dirname(cfgPath));
@@ -154,6 +154,7 @@ export async function handleStartDoorbell(
     const config = JSON.parse(readFileSync(cfgPath, "utf8"));
     codexCopresence = config?.codexCopresence === true;
     runtime = config?.runtime;
+    grokPin = config?.grokBinary;
     opencodeCopresence = hasBorrowedV1Intent(verifiedChildDir,config)
       || (runtime === "opencode-cli" && config?.opencodeMode === "copresence" && config?.opencodeGeneration === "v2");
   } catch (e: any) {
@@ -193,6 +194,18 @@ export async function handleStartDoorbell(
     await completeCodexStart(event.request_id, req.child_node_id, req.child_alias, childDirName, childWorkDir, deps,
       recovery ? { nodeDir: verifiedChildDir } : undefined);
     return;
+  }
+
+  // Finish asynchronous probing before checking for a concurrent successful start.
+  let grokEnv: NodeJS.ProcessEnv | undefined;
+  let grokError: string | undefined;
+  if (isDaemonGrok(runtime)) {
+    try {
+      grokEnv = minimalEnv();
+      grokError = (await prepareDaemonGrok(grokEnv, grokPin)).error;
+    } catch {
+      grokError = "grok_resolution_failed: 检查 daemon HOME 配置";
+    }
   }
 
   // Delivery/ack is at-least-once. If spawn succeeded but the Hub ack was
@@ -235,6 +248,12 @@ export async function handleStartDoorbell(
     }
   }
 
+  if (grokError) {
+    await deps.callCommHub("ack_start_request", {
+      request_id: event.request_id, status: "start_failed", error: grokError,
+    }).catch(() => {});
+    return;
+  }
   let anetBin: string;
   try { anetBin = (deps.anetBin ?? getAnetBinAbs)(); }
   catch (e: any) {
@@ -251,7 +270,7 @@ export async function handleStartDoorbell(
     // #652 — by directory name: exact within this root and ASCII (the alias may be Chinese).
     const child = spawnChild(anetBin, ["node", "start", childDirName], {
       cwd: childWorkDir,
-      env: minimalEnv(),
+      env: grokEnv ?? minimalEnv(),
       stdio: ["ignore", "ignore", "ignore"],
       detached: true,
     });

@@ -91,7 +91,8 @@ describe("daemon never writes the user's global ~/.anet/config.json", () => {
     expect(src).not.toMatch(/ensureGlobalAnetConfig\(|function ensureGlobalAnetConfig/);
     expect(clone).not.toMatch(/ensureGlobalAnetConfig/);
     expect(src).toMatch(/daemonChildCliEnv\(deps\.hubUrl\)/);
-    expect(clone).toMatch(/env: daemonChildCliEnv\(deps\.hubUrl\)/);
+    expect(clone).toMatch(/childEnv = daemonChildCliEnv\(deps\.hubUrl\)/);
+    expect(clone).toMatch(/launch\(anetBin, .*env: childEnv \?\? daemonChildCliEnv\(deps\.hubUrl\)/);
     // 子节点 profile 仍写 hub —— anet node start 先读 profile.hub。
     expect(src).toMatch(/hub: deps\.hubUrl,/);
   });
@@ -1347,3 +1348,123 @@ describe("#603 computeChildPath — per-platform child PATH", () => {
     expect(minimalEnv({}, "win32", { USERPROFILE: "C:\\Users\\a" }).PATH).not.toContain("homebrew");
   });
 });
+
+import { mkdtempSync } from "node:fs";
+import { homedir } from "node:os";
+import { execFileSync, spawn } from "node:child_process";
+import {
+  daemonReadinessDeps, handleCreateNodeDoorbell, prepareDaemonGrok, serializeEnvLocalDaemon,
+  _resetAnetBinAbsForTest,
+} from "./create-node-daemon";
+import { handleCloneNodeDoorbell } from "./clone-node";
+import { handleStartDoorbell } from "./start-daemon";
+import { _resetChildrenMapForTest } from "./stop-daemon";
+import { probeRuntimeReadiness } from "./runtime-readiness";
+import { chooseGrokBinary } from "./grok-binary-pin";
+import { existsSync } from "node:fs";
+
+test.skipIf(process.platform === "win32")("#1861 restricted PATH: readiness, create, restart and clone execute the probed Grok", async () => {
+  const home = mkdtempSync(join(homedir(), "grok-daemon-"));
+  const saved = new Map<string, string | undefined>();
+  const children: ReturnType<typeof spawn>[] = [];
+  const trace = join(home, "trace");
+  const pkg = join(home, "pkg"), anet = join(pkg, "bin", "anet.cjs");
+  const install = (dir: string) => {
+    const bin = join(home, dir, "bin");
+    mkdirSync(bin, { recursive: true, mode: 0o700 });
+    const path = join(bin, "grok");
+    writeFileSync(path, '#!/bin/sh\necho "$0 $1" >> "$HOME/trace"\necho "grok 1.0.24"\n', { mode: 0o700 });
+    return path;
+  };
+  try {
+    mkdirSync(join(pkg, "bin"), { recursive: true });
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@sleep2agi/agent-network", bin: { anet: "bin/anet.cjs" } }));
+    writeFileSync(anet, "#!/usr/bin/env node\n// anet 的 bin 入口垫片\n// PARSE_FLOOR\n", { mode: 0o755 });
+    for (const [k, v] of Object.entries({
+      HOME: home, ANET_BIN_ABS: anet, ANET_DAEMON_ALLOW_ENV_BIN: "1", ANET_DAEMON_PATH_CONF: join(home, "missing"),
+      ANET_BIN_SHA256: "", ANET_DAEMON_STRICT_ROOT_BIN: "", GROK_HOME: "host-only", GROK_BINARY: "host-only",
+    })) {
+      saved.set(k, process.env[k]);
+      if (v) process.env[k] = v;
+      else delete process.env[k];
+    }
+    _resetAnetBinAbsForTest();
+    const acks: any[] = [];
+    const launches: string[] = [];
+    const config = join(home, ".anet", "nodes", "original", "config.json");
+    let runtime = "grok-build-acp";
+    const deps = {
+      workDir: home, hubUrl: "http://127.0.0.1:9", log() {}, warn() {},
+      serializeEnvLocal: serializeEnvLocalDaemon, capabilityCheckMs: 20,
+      callCommHub: async (tool: string, args: any) => {
+        if (tool === "get_start_request") return { ok: true, child_alias: "original", child_node_id: "node_original" };
+        if (tool === "get_create_request") return {
+          ok: true, child_token: args.expect_clone ? "ntok_clone_placeholder" : "ntok_demo_placeholder",
+          node_spec: { name: args.expect_clone ? "duplicate" : "original", runtime },
+          ...(args.expect_clone ? { clone: { source_alias: "original", source_node_id: "node_original",
+            workdir_policy: "share_source", copy_session: false } } : {}),
+        };
+        acks.push(args);
+        return { ok: true };
+      },
+      spawnChild: (_bin: string, _args: string[], { env }: { env: NodeJS.ProcessEnv }) => {
+        expect(env.PATH).toBe(minimalEnv().PATH);
+        expect(Object.keys(env).filter(k => k.startsWith("GROK_"))).toEqual(["GROK_BINARY"]);
+        const binary = chooseGrokBinary({ env, config: null, existsSync }).binary;
+        launches.push(binary);
+        execFileSync(binary, ["run"], { env });
+        const child = spawn("sleep", ["30"], { stdio: "ignore" });
+        children.push(child);
+        return child;
+      },
+    };
+    const start = () => handleStartDoorbell({ request_id: "str_restart" }, { ...deps, spawnChild: deps.spawnChild as typeof spawn });
+    const clone = () => handleCloneNodeDoorbell({ request_id: "cr_duplicate" }, deps);
+    const create = () => handleCreateNodeDoorbell({ request_id: "cr_original" }, deps);
+    await create();
+    expect(acks.pop()).toMatchObject({ status: "rejected", error: expect.stringContaining("missing_cli") });
+    const local = install(".local");
+    const readiness = daemonReadinessDeps();
+    readiness.httpHead = async () => "reachable";
+    expect((await probeRuntimeReadiness([runtime], readiness))[runtime].version).toBe("1.0.24");
+    await create();
+    expect(acks.pop()).toMatchObject({ status: "started" });
+    _resetChildrenMapForTest();
+    unlinkSync(local);
+    const cfg = JSON.parse(readFileSync(config, "utf8"));
+    writeFileSync(config, JSON.stringify({ ...cfg, grokBinary: local }));
+    const official = install(".grok");
+    await start();
+    expect(acks.pop()).toMatchObject({ status: "started" });
+    _resetChildrenMapForTest();
+    const pin = install("custom");
+    writeFileSync(config, JSON.stringify({ ...cfg, grokBinary: pin }));
+    await clone();
+    expect(acks.pop()).toMatchObject({ status: "started" });
+    expect(launches).toEqual([local, official, pin]);
+    const lines = [local + " --version", ...launches.flatMap(f => [f + " --version", f + " run"])];
+    expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual(lines);
+
+    unlinkSync(pin);
+    const unsafe = join(home, ".grok", "bin");
+    chmodSync(unsafe, 0o777);
+    expect((await prepareDaemonGrok({ HOME: home, PATH: unsafe }))?.error).toContain("untrusted_grok");
+    runtime = "grok-build-cli";
+    writeFileSync(config, JSON.stringify({ ...cfg, runtime }));
+    await start();
+    await clone();
+    await create();
+    expect(acks.map(a => a.status)).toEqual(["start_failed", "rejected", "rejected"]);
+    for (const ack of acks) expect(ack.error).toContain("untrusted_grok");
+    expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual(lines);
+  } finally {
+    for (const child of children) child.kill();
+    for (const [key, old] of saved) {
+      if (old === undefined) delete process.env[key];
+      else process.env[key] = old;
+    }
+    _resetChildrenMapForTest();
+    _resetAnetBinAbsForTest();
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 20_000);
