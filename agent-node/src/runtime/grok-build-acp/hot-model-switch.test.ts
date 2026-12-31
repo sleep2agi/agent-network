@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GrokModelMismatchError, runGrokAcpTurn } from "./runtime";
+import { cancelActiveAcpTurn } from "../acp-runner/active-turn";
+import { canRetryGrokSetup, GrokModelMismatchError, runGrokAcpTurn, type GrokAcpTurnOptions } from "./runtime";
 import {
   computeAcpWarmContextKey,
   createGrokWarmSessionManager,
@@ -31,6 +32,14 @@ function send(payload) { process.stdout.write(JSON.stringify(payload) + "\\n"); 
 rl.on("line", (line) => {
   const req = JSON.parse(line);
   append({ event: "rpc", method: req.method, params: req.params });
+  const reject = (message = "Internal error", data) =>
+    send({ jsonrpc: "2.0", id: req.id, error: { code: -32603, message, data } });
+  if (req.method === "session/cancel") return process.exit(0);
+  if (mode === "always" && req.method === "initialize") return reject();
+  if (mode === req.method && !fs.existsSync(logFile + ".once")) {
+    fs.writeFileSync(logFile + ".once", "1");
+    return reject();
+  }
   if (req.method === "initialize") {
     send({
       jsonrpc: "2.0",
@@ -98,6 +107,39 @@ rl.on("line", (line) => {
   } else if (req.method === "_x.ai/billing") {
     send({ jsonrpc: "2.0", id: req.id, result: { billing: { used_percent: 20, balance_usd: 16, limit_usd: 20 } } });
   } else if (req.method === "session/prompt") {
+    const key = req.params.prompt[0].text;
+    const update = (sessionUpdate) => {
+      if (sessionUpdate.startsWith("tool_call")) append({ event: "tool" });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: req.params.sessionId,
+        update: { sessionUpdate, toolCallId: "write", content: { type: "text", text: "x" } } } });
+    };
+    if (key === "exit") return process.exit(1);
+    if (key === "empty") return send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
+    if (key === "silent") return;
+    if (key === "cancel") return setTimeout(reject, 100);
+    if (key === "interrupt") { update("agent_message_chunk"); return; }
+    if (key === "internal") return reject();
+    if (key === "ambiguous") return reject("HTTP 503 Service Unavailable");
+    if (key === "number") return reject("request 429 disconnected");
+    if (key === "tool") { update("tool_call"); return reject(); }
+    if (key === "tool-rate") { update("tool_call_update"); return reject("Rate limit exceeded"); }
+    if (key === "late") { reject("Rate limit exceeded"); return setTimeout(() => update("tool_call"), 5); }
+    if (key === "stream") {
+      let n = 0;
+      const timer = setInterval(() => {
+        update("agent_message_chunk");
+        if (++n === 10) {
+          clearInterval(timer);
+          send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
+        }
+      }, 50);
+      return;
+    }
+    if (key === "capacity") return reject("Selected model is at capacity.");
+    if (key === "rate" && !fs.existsSync(logFile + ".rate")) {
+      fs.writeFileSync(logFile + ".rate", "1");
+      return reject("Internal error", { http_status: 429 });
+    }
     if (mode === "402") {
       send({
         jsonrpc: "2.0",
@@ -372,5 +414,123 @@ describe("#6174 Grok ACP warm hot-model switch, catalog, usage & 402 signals", (
       await warm.close("test");
       rmSync(cwd, { recursive: true, force: true });
     }
+  });
+});
+
+// Exercise the actual CLI catch and fresh-session path without booting a daemon.
+const cli = readFileSync(join(import.meta.dir, "../../cli.ts"), "utf8");
+const start = cli.indexOf("  const firstSessionId = grokSessionId", cli.indexOf("async function processWithGrok("));
+const retryBody = new Bun.Transpiler({ loader: "ts" }).transformSync(
+  "async function dispatch() {\n" + cli.slice(start, cli.indexOf("\n}", start)) + "\n}",
+);
+const dispatch = new Function("runOnce", "grokSessionId", "clearGrokSession", "turnMeta", "canRetryGrokSetup", `
+  const SESSION_ID = "", suppressActiveTurnRetries = false, warn = () => {};
+  const classifyGrokModelAuthError = () => null, isGrokBalanceExhaustedError = () => false;
+  const invalidateGrokWarmSession = async () => {};
+  ${retryBody}
+  return dispatch();
+`);
+
+async function exercise(prompt: string, opts: Partial<GrokAcpTurnOptions> = {}, setup = "") {
+  const cwd = mkdtempSync(join(tmpdir(), "grok-replay-"));
+  const logFile = join(cwd, "log");
+  const warm = createGrokWarmSessionManager({ idleTtlMs: 60_000 });
+  const waits: number[] = [];
+  let clears = 0;
+  const common = {
+    cwd, binary: writeFakeWarmGrok(cwd), warmSession: warm, drainMs: 0,
+    env: { LOG_FILE: logFile, MODE: setup },
+    capacityRetrySleep: async (ms: number) => { waits.push(ms); },
+  };
+  try {
+    const id = setup ? (setup === "session/new" ? undefined : "existing")
+      : (await runGrokAcpTurn({ ...common, prompt: "prime" })).sessionId;
+    const offset = setup ? 0 : readLog(logFile).length;
+    const run = (sessionId?: string) => runGrokAcpTurn({ ...common, sessionId, prompt, ...opts });
+    const outcome = await dispatch(run, id, () => clears++, opts, canRetryGrokSetup)
+      .then((result: any) => ({ result, error: null }), (error: any) => ({ result: null, error }));
+    const entries = readLog(logFile).slice(offset);
+    return { ...outcome, clears, waits,
+      prompts: entries.filter(e => e.method === "session/prompt").length,
+      tools: entries.filter(e => e.event === "tool").length,
+      spawns: entries.filter(e => e.event === "spawn").length,
+    };
+  } finally {
+    await warm.close("test");
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+describe("Grok ACP replay boundary (#47)", () => {
+  for (const phase of ["initialize", "authenticate", "session/load", "session/new"]) {
+    test(phase + " internal failure recovers once before submitting", async () => {
+      const r = await exercise("ok", {}, phase);
+      expect(r.result?.replyText).toBe("REPLY:grok-4.7");
+      expect([r.spawns, r.prompts, r.tools, r.clears]).toEqual([2, 1, 0, phase === "session/new" ? 0 : 1]);
+    });
+  }
+  test("repeated setup failure stops after a single rebuild", async () => {
+    const r = await exercise("ok", {}, "always");
+    expect(r.error).toBeInstanceOf(Error);
+    expect([r.spawns, r.prompts, r.tools, r.clears]).toEqual([2, 0, 0, 1]);
+  });
+  test("a consumer callback is not evidence of provider refusal", async () => {
+    const r = await exercise("empty", {
+      onConsumed: () => { throw Object.assign(new Error("Rate limit exceeded"), { code: 429 }); },
+    });
+    expect([r.prompts, r.tools, r.clears, r.waits]).toEqual([1, 0, 0, []]);
+  });
+  for (const key of ["internal", "ambiguous", "number", "exit", "tool", "tool-rate", "silent"]) {
+    test(key + " never replays a submitted warm turn", async () => {
+      const r = await exercise(key, { timeoutMs: 300 });
+      expect(r.error).toBeInstanceOf(Error);
+      expect([r.prompts, r.tools, r.spawns, r.clears, r.waits]).toEqual([1, key.startsWith("tool") ? 1 : 0, 0, 0, []]);
+      if (key === "silent") expect(r.error.userReplyText).toContain("静默超时");
+      if (key !== "tool-rate") expect(r.error.userReplyText).toContain("未自动重试");
+    });
+  }
+  test("a cold prompt failure cannot trigger the outer fresh-session path", async () => {
+    const r = await exercise("internal", {}, "cold");
+    expect(r.error.userReplyText).toContain("未自动重试");
+    expect([r.spawns, r.prompts, r.tools, r.clears]).toEqual([1, 1, 0, 0]);
+  });
+  test("cooperative interrupt followed by process exit stays cancelled", async () => {
+    const r = await exercise("interrupt", {
+      taskId: "interrupt", onLiveUpdate: () => cancelActiveAcpTurn({ taskId: "interrupt" }),
+    });
+    expect(r.result?.stopReason).toBe("cancelled");
+    expect([r.prompts, r.tools, r.spawns, r.clears]).toEqual([1, 0, 0, 0]);
+  });
+  test("live events extend a prompt beyond its idle budget", async () => {
+    const r = await exercise("stream", { timeoutMs: 300 });
+    expect(r.result?.replyText).toBe("x".repeat(10));
+    expect([r.prompts, r.spawns, r.tools]).toEqual([1, 0, 0]);
+  });
+  test("only confirmed refusals retain bounded backoff", async () => {
+    const rate = await exercise("rate");
+    expect(rate.result?.replyText).toBe("REPLY:grok-4.7");
+    expect([rate.prompts, rate.tools, rate.clears, rate.waits]).toEqual([2, 0, 0, [30000]]);
+    const busy = await exercise("capacity");
+    expect(busy.error.message).toContain("已自动重试 3 次");
+    expect([busy.prompts, busy.tools, busy.clears, busy.waits]).toEqual([4, 0, 0, [30000, 60000, 120000]]);
+  });
+  test("late tool evidence or stop during backoff vetoes a capacity retry", async () => {
+    const late = await exercise("late", { capacityRetrySleep: () => Bun.sleep(100) });
+    expect([late.prompts, late.tools, late.clears]).toEqual([1, 1, 0]);
+    expect(late.error.message).toContain("未自动重试");
+    let stopped = false;
+    const stop = await exercise("rate", {
+      shouldSuppressRetry: () => stopped, capacityRetrySleep: async () => { stopped = true; },
+    });
+    expect([stop.prompts, stop.tools, stop.clears]).toEqual([1, 0, 0]);
+    expect(stop.error).toBeInstanceOf(Error);
+  });
+  test("cancellation with an internal error never clears or resubmits", async () => {
+    const abort = new AbortController();
+    const r = await exercise("cancel", {
+      signal: abort.signal, onSubmitted: () => setTimeout(() => abort.abort(new Error("Internal error")), 40),
+    });
+    expect(r.error).toBeInstanceOf(Error);
+    expect([r.prompts, r.tools, r.spawns, r.clears]).toEqual([1, 0, 0, 0]);
   });
 });
