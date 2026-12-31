@@ -117,6 +117,13 @@ describe("CodexAppServerSideThreadAdapter", () => {
       .resolves.toEqual({ derivedThreadId: "fork-1" });
   });
 
+  test("prepares the actual child prompt only for the derived thread", async () => {
+    const { client, adapter } = make({ preparePrompt: (text, id) => id + " goals\n" + text });
+    const { derivedThreadId } = await adapter.fork({ sideThreadId: "side", sourceThreadId: "main", boundary: { kind: "through", turnId: "done" } });
+    await adapter.start({ sideThreadId: "side", attemptId: "attempt", derivedThreadId, prompt: "question" });
+    expect(client.calls.find(c => c.method === "turn/start")?.params.input[0].text).toBe(derivedThreadId + " goals\nquestion");
+  });
+
   test("binds execution by echoed client id, not response turn id", async () => {
     const { client, adapter } = make();
     const { derivedThreadId } = await adapter.fork({ sideThreadId: "side", sourceThreadId: "main", boundary: { kind: "through", turnId: "done" } });

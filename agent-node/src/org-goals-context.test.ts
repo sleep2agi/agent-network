@@ -279,16 +279,95 @@ describe("#6772 cli.ts wiring contract", () => {
   const cli = readFileSync(join(import.meta.dir, "cli.ts"), "utf8");
 
   test("cli.ts creates orgGoalsContextSyncer, warms up at startup, and injects into boundary & persistent runtimes without blocking getInbox", () => {
-    expect(cli).toContain("const orgGoalsContextSyncer = createOrgGoalsContextSyncer({");
+    expect(cli).toContain("const createNodeGoalsSyncer = () => createOrgGoalsContextSyncer({");
     expect(cli).toContain("fetchOrgWhoamiFromHub({");
     expect(cli).toContain("void refreshOrgGoalsContextIfStale();");
-    expect(cli).toContain("await refreshOrgGoalsContextIfStale();");
-    expect(cli).toContain("function buildGrokCommhubPrompt(task: string, from: string, explicitTaskId?: string | null, orgGoalsBlock = nextOrgGoalsContextForTurn())");
-    expect(cli).toContain("buildGrokCommhubPrompt(task, from, taskId)");
-    expect(cli).toMatch(/buildGrokCommhubPrompt\(\s*opts\.prompt, opts\.from, opts\.taskId,\s*nextOrgGoalsContextForTurn\(\{ sessionId: null, stateless: true \}\)/);
-    expect(cli).toContain("prependOrgGoalsContext(task, nextOrgGoalsContextForTurn())");
+    expect(cli).not.toContain("await refreshOrgGoalsContextIfStale(");
+    expect(cli).toContain("setTimeout(refreshOrgGoalsContextIfStale, ORG_GOALS_DEFAULT_TTL_MS)");
+    expect(cli).toContain("preparePrompt: withOrgGoals");
     // Must never block inside getInbox
     const getInboxSlice = cli.slice(cli.indexOf("let warnedLegacyHumanInbox = false;"), cli.indexOf("const ackMessage"));
     expect(getInboxSlice).not.toContain("orgGoals");
   });
+});
+
+describe("#9 cache and bounded summaries", () => {
+  test("cold and expired reads never await or inject stale goals; one fetch per window", async () => {
+    let time = 0, requests = 0;
+    let resolve!: (value: OrgWhoamiGoalsPayload | null) => void;
+    const sync = createOrgGoalsContextSyncer({
+      now: () => time,
+      fetchWhoami: () => new Promise(r => { requests++; resolve = r; }),
+    });
+    const payload = { ok: true, org_goals: { root_goal: "initial" } };
+    for (let i = 0; i < 10; i++) expect(sync.nextBlockForTurn("a")).toBe("");
+    await Promise.resolve();
+    expect(requests).toBe(1);
+    resolve(payload);
+    await sync.refreshIfStale();
+    expect(sync.nextBlockForTurn("a")).toContain("initial");
+    time += 300000;
+    expect(sync.nextBlockForTurn("b")).toBe("");
+    expect(sync.getCachedBlock()).toBe("");
+    await Promise.resolve();
+    expect(requests).toBe(2);
+    resolve(null);
+    expect(await sync.refreshIfStale()).toBe("");
+    time += 300000;
+    const fetch = sync.refreshIfStale();
+    await Promise.resolve();
+    resolve(payload);
+    await fetch;
+    expect(sync.nextBlockForTurn("a")).toBe("");
+    expect(sync.nextBlockForTurn("b")).toContain("initial");
+  });
+
+  test("budget cannot be raised by caller; long ancestors preserve owner, team index and hint", () => {
+    const body = {
+      ok: true, doc: "PRIVATE_DOC".repeat(2000),
+      org_goals: { root_goal: "root", department_goal: "team",
+        ancestors: Array.from({ length: 10 }, (_, i) => ({ scope_id: String(i), name: "ancestor", goal: "a".repeat(400) })) },
+      owner_goals: { goal: "owner", okrs: [{ text: "measure".repeat(100) }] },
+      team_goals: [{ scope_id: "other", name: "sibling", goal: "index", doc: "PRIVATE_DOC" }],
+    };
+    const text = formatOrgGoalsContextBlock(body, 1e6);
+    expect(text.length).toBeLessThanOrEqual(1200);
+    for (const key of ["root", "team", "ancestor", "owner", "measure", "sibling", ORG_GOALS_MORE_HINT]) expect(text).toContain(key);
+    expect(text).not.toContain("PRIVATE_DOC");
+    expect(formatOrgGoalsContextBlock(body, 32).length).toBeLessThanOrEqual(32);
+  });
+
+  test("MCP tool errors cannot be interpreted as successful goals", async () => {
+    const result = await fetchOrgWhoamiFromHub({
+      hubUrl: "https://test.invalid", authToken: "fixture",
+      fetchImpl: (async () => Response.json({ result: { isError: true, content: [
+        { text: JSON.stringify({ ok: true, org_goals: { root_goal: "ignore" } }) },
+      ] } })) as unknown as typeof fetch,
+    });
+    expect(result).toBeNull();
+  });
+});
+
+test("the actual prompt prefix including separators fits 1200, and metadata never changes the fingerprint", async () => {
+  let now = 0;
+  const sync = createOrgGoalsContextSyncer({
+    now: () => now,
+    fetchWhoami: async () => ({
+      ok: true,
+      team_goals: Array.from({ length: 40 }, (_, i) => ({
+        scope_id: String(i), name: String(i), goal: "🚀".repeat(200), updated_at: String(now), doc: "NOT_IN_PROMPT",
+      })),
+    }),
+  });
+  await sync.refreshIfStale();
+  const text = prependOrgGoalsContext("", sync.nextBlockForTurn("primary"));
+  expect(text.length).toBeLessThanOrEqual(1200);
+  expect(text).toContain(ORG_GOALS_MORE_HINT);
+  expect(text).not.toContain("NOT_IN_PROMPT");
+  expect(text).not.toMatch(/[\uD800-\uDFFF]/u);
+  now += 300000;
+  await sync.refreshIfStale();
+  expect(sync.nextBlockForTurn("primary")).toBe("");
+  sync.resetSession();
+  expect(sync.nextBlockForTurn("primary")).toContain(ORG_GOALS_HEADER);
 });

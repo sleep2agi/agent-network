@@ -24,6 +24,7 @@ export function detectCodexRuntimeVersion(binary = "codex"): string {
 export function createProductionSideThreadNode(opts: {
   enabled: boolean;
   client: SideThreadCodexClient;
+  preparePrompt?: (text: string, threadId: string) => string;
   hubUrl: string;
   nodeId: string;
   token: string | (() => string);
@@ -45,6 +46,7 @@ export function createProductionSideThreadNode(opts: {
   const commandClaimStore = new PrivateFileForkLeaseStore(join(root, "command-claims"));
   const adapter = new CodexAppServerSideThreadAdapter({
     client: opts.client,
+    preparePrompt: opts.preparePrompt,
     runtimeVersion: opts.runtimeVersion,
     topology: opts.topology,
     evidenceRevision: SIDE_THREAD_EVIDENCE_REVISION,
@@ -57,10 +59,11 @@ export function createProductionSideThreadNode(opts: {
   if (!capability.supported) { adapter.close(); return disabled(capability.reason ?? "runtime", capability); }
   const terminalOutbox = new PrivateFileTerminalOutbox(join(root, "terminal-outbox"));
   const bringBack = new JournaledBringBackExecutor(join(root, "bring-back"), async (input) => {
+    const text = `[BTW bring-back]\n${input.text}`;
     const response = await opts.client.request<{ turn?: { id?: string }; turnId?: string }>("turn/start", {
       threadId: input.destinationThreadId,
       clientUserMessageId: `anet-btw-bring-back:${input.clientRequestId}`,
-      input: [{ type: "text", text: `[BTW bring-back]\n${input.text}` }],
+      input: [{ type: "text", text: opts.preparePrompt?.(text, input.destinationThreadId) ?? text }],
     });
     const destinationTurnId = response?.turn?.id ?? response?.turnId;
     if (!destinationTurnId) throw new Error("Codex bring-back returned no turn identity");

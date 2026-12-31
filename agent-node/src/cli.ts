@@ -170,6 +170,7 @@ import {
 } from "./node-secret-keys.js";
 import {
   createOrgGoalsContextSyncer,
+  ORG_GOALS_DEFAULT_TTL_MS,
   fetchOrgWhoamiFromHub,
   prependOrgGoalsContext,
 } from "./org-goals-context";
@@ -1539,6 +1540,8 @@ function reloadNodeToken(): boolean {
   sessionControlCredentialEpoch++;
   sessionControlCredentialAbort.abort();
   AUTH_TOKEN = freshToken;
+  // A response already in flight belongs to the old node identity.
+  orgGoalsContextSyncer = createNodeGoalsSyncer();
   fileConfig.token = freshToken;
   refreshPersistenceRedactor();
   warn(`reloaded node token from ${configFilePath}`);
@@ -1551,7 +1554,7 @@ const currentNodeSecretKeysGuidance = (): string => formatConfiguredSecretKeysGu
 const persistentSecretKeysHint = createSecretKeysHintTracker(currentNodeSecretKeys);
 // #6772 — 5 分钟 TTL 非阻塞拉取 Hub `org_whoami`（org_goals / owner_goals / team_goals），
 // 自动注入精简 OKR 摘要到各运行时上下文；老 Hub 404/超时/未配置目标时 0 字符 0 告警。
-const orgGoalsContextSyncer = createOrgGoalsContextSyncer({
+const createNodeGoalsSyncer = () => createOrgGoalsContextSyncer({
   fetchWhoami: () =>
     isDaemonPureProgramNode(fileConfig.role)
       ? Promise.resolve(null)
@@ -1560,12 +1563,15 @@ const orgGoalsContextSyncer = createOrgGoalsContextSyncer({
           authToken: AUTH_TOKEN,
         }),
 });
-const refreshOrgGoalsContextIfStale = (): Promise<string> => orgGoalsContextSyncer.refreshIfStale();
-const nextOrgGoalsContextForTurn = (opts?: { sessionId?: string | null; stateless?: boolean }): string =>
-  orgGoalsContextSyncer.nextBlockForTurn(
-    opts?.sessionId !== undefined ? opts.sessionId : SESSION_ID,
-    opts?.stateless ? { stateless: true } : undefined,
-  );
+let orgGoalsContextSyncer = createNodeGoalsSyncer();
+// Warm before the inbox starts. No turn, including the first, waits for the Hub.
+async function refreshOrgGoalsContextIfStale(): Promise<void> {
+  await orgGoalsContextSyncer.refreshIfStale();
+  if (!shuttingDown) setTimeout(refreshOrgGoalsContextIfStale, ORG_GOALS_DEFAULT_TTL_MS).unref();
+}
+function withOrgGoals(prompt: string, sessionId: string | null | undefined, stateless = false): string {
+  return prependOrgGoalsContext(prompt, orgGoalsContextSyncer.nextBlockForTurn(sessionId, { stateless }));
+}
 let claudeHubProviderState: ClaudeHubProviderSummary | null = null;
 function refreshClaudeHubProviderState(reason: string): { state: ClaudeHubProviderSummary | null; changed: boolean } {
   if (RUNTIME !== "claude" || fileConfig.role === "host_supervisor") {
@@ -1811,6 +1817,7 @@ function writebackCodexPendingThread(threadId: string, serverUrl: string) {
 }
 
 function clearGrokSession(reason: string) {
+  orgGoalsContextSyncer.resetSession();
   grokSessionId = undefined;
   grokUsageAccumulator.reset();
   if (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp") {
@@ -1837,6 +1844,7 @@ function clearGrokSession(reason: string) {
 // 补齐同一套机制：复用通用的 writebackSession()（agy 没有自己专属的 config 键，SESSION_ID
 // 的兜底链本来就读 fileConfig.session，不用新开键）。
 function clearAgySession(reason: string) {
+  orgGoalsContextSyncer.resetSession();
   // 会话被丢弃时把它记住的重放历史一起清掉，否则下次万一拿到同一个 session id，
   // 会拿旧前缀去剥新会话的回复（不同 id 天然不撞 key，所以这里是兜底，不承担主逻辑）。
   const deadSessionId = agySessionId;
@@ -5391,10 +5399,6 @@ async function processWithClaude(
     // admin 2026-11-24 —— 真机验收里 opencode 节点没用密钥卡片、反而让人把密钥写进本地文件:把规则写进任务提示。
     `- mcp__commhub__request_secret(key, label, in_reply_to="${currentTaskId}") — 用户要给你密钥 / 令牌 / 密码时**必须**用它在聊天里弹加密卡片（如 key=GITHUB_TOKEN, label="GitHub 密钥"），然后结束这一轮；**绝不**让用户把密钥贴进聊天或写进文件。保存后它会作为环境变量在你下次启动时生效。`,
     ...(currentNodeSecretKeysGuidance() ? [`- ${currentNodeSecretKeysGuidance()}`] : []),
-    ...(() => {
-      const orgGoalsBlock = nextOrgGoalsContextForTurn();
-      return orgGoalsBlock ? [``, orgGoalsBlock, ``] : [];
-    })(),
     `- mcp__commhub__get_session_status(alias) — 单 agent 详情。`,
     `- mcp__commhub__list_tasks(...) — 查询任务列表。`,
     `由你汇总子任务结果并向 ${from} 提交最终回复。需要自己汇总时在 send_task 中传 meta.chain=false。`,
@@ -5419,11 +5423,12 @@ async function processWithClaude(
     ``,
     `执行完后简要汇报结果。`,
   ].join("\n");
-  const rawPromptText = SYSTEM_PROMPT
+  const claudePrompt = SYSTEM_PROMPT
     ? `${SYSTEM_PROMPT}\n\n${toolCapabilityGuidance}\n\n${commhubToolGuidance}${
         feishuOutboundFileGuidance ? `\n\n${feishuOutboundFileGuidance}` : ""
       }\n\n收到来自 ${from} 的任务：\n\n${task}`
     : defaultPrompt;
+  const rawPromptText = withOrgGoals(claudePrompt, claudeSessionId);
 
   // RFC-020 §19 outbound secret-mask (2026-07-01 Vincent PAT case): scan
   // the constructed prompt for credential literals (`ghp_ / github_pat_ /
@@ -6340,7 +6345,7 @@ async function processWithCodex(
   const codexModelName = resolveCodexModel(MODEL);
   log(`[codex] model=${codexModelName} thread=${codexThread?.id || "new"}`);
   let promptText = prependConfiguredSecretKeysHint(task, codexSecretKeysHint.nextHint()); // developer_instructions 已包含行为规则，首轮/热更新时补充最新密钥变量名
-  promptText = prependOrgGoalsContext(promptText, nextOrgGoalsContextForTurn({ sessionId: codexThread?.id || SESSION_ID }));
+  promptText = withOrgGoals(promptText, codexThread?.id || SESSION_ID);
   // Codex SDK 支持 structured input: text + local_image
   const input: any = images?.length
     ? [{ type: "text", text: promptText }, ...images.map(p => ({ type: "local_image", path: p }))]
@@ -6576,7 +6581,7 @@ async function processWithCodexStdio(
 
   // Build UserInput[] mirroring the SDK runtime's text + local_image shape.
   let promptText = prependConfiguredSecretKeysHint(task, codexSecretKeysHint.nextHint());
-  promptText = prependOrgGoalsContext(promptText, nextOrgGoalsContextForTurn({ sessionId: codexStdioThreadId || SESSION_ID }));
+  promptText = withOrgGoals(promptText, codexStdioThreadId || SESSION_ID);
   const input: Array<{ type: string; text?: string; path?: string }> = [{ type: "text", text: promptText }];
   if (images?.length) for (const p of images) input.push({ type: "localImage", path: p });
 
@@ -6658,7 +6663,7 @@ async function processWithCodexStdio(
 // ══════════════════════════════════════
 // Grok Build ACP Runtime (#187 — Phase 1 minimal adapter)
 // ══════════════════════════════════════
-function buildGrokCommhubPrompt(task: string, from: string, explicitTaskId?: string | null, orgGoalsBlock = nextOrgGoalsContextForTurn()): string {
+function buildGrokCommhubPrompt(task: string, from: string, explicitTaskId?: string | null): string {
   const currentTaskId = explicitTaskId || process.env.CURRENT_TASK_ID || "(unknown)";
   const runtimeLabel = RUNTIME === "antigravity" ? "Antigravity ACP" : "Grok Build ACP";
   const secretGuidance = currentNodeSecretKeysGuidance();
@@ -6669,7 +6674,6 @@ function buildGrokCommhubPrompt(task: string, from: string, explicitTaskId?: str
     `- agent-node 已负责从 CommHub 收取任务、上报状态，并把你的最终文本回复给 ${from}。`,
     `- 你当前通过 ${runtimeLabel} 推理，不要声称 MCP servers 正在连接，也不要要求用户等待 MCP 工具就绪。`,
     ...(secretGuidance ? [`- ${secretGuidance}`] : []),
-    ...(orgGoalsBlock ? [``, orgGoalsBlock, ``] : []),
     `- 如果任务只是要求回答、总结、分析或生成文本，请直接完成任务。`,
     // #201 Layer 1 — soften defensive prompt: agent-node 的 explicit-delegation
     // wrapper 会优先拦截派发指令，但 parser 可能漏拦（已知 long tail）。当
@@ -6787,6 +6791,7 @@ async function processWithOpencode(
     }
     // #1879 ③ —— 归属：这条排队项是谁的（task id + 提交者）。
     const queueOwner = { taskId: taskId ?? null, sender: _from || null };
+    task = withOrgGoals(task, runtime.sessionId || opencodeSessionId);
     const outcome = await runtime.submit(task, currentOpencodeTimeout().valueMs, _from, {
       onSubmitted: evidence?.submitted,
       onConsumed: evidence?.consumed,
@@ -6914,7 +6919,7 @@ async function processWithOpencode(
   // readable safe-preset explanation.
   const { withOpenCodeFreeTierHint } = await import("./runtime/opencode-provider-error");
   const outcome = await opencodeThink(opencodeRuntimeSession, {
-    prompt: task,
+    prompt: withOrgGoals(task, opencodeRuntimeSession.sessionId),
     cwd: process.cwd(),
     workDir: NODE_DIR,
     sessionId: opencodeRuntimeSession.sessionId,
@@ -7359,7 +7364,7 @@ async function processWithCodexAppServer(
   let followUpOwnerTurnId: string | undefined;
   const outcome = await codexAppServerThink(session, {
     taskId: taskId || `local-${Date.now()}`,
-    text: task,
+    text: withOrgGoals(task, session.bridge.getThreadId() || session.threadId),
     imagePaths,
     from: _from,
     steerIfExternalTurn,
@@ -7524,7 +7529,7 @@ async function processWithAntigravity(
     const attemptLoginGen = agyLoginGeneration;
     let boundSessionId = sessionId;
     return runAgyAcpTurn({
-    prompt: buildGrokCommhubPrompt(task, from, taskId),
+    prompt: withOrgGoals(buildGrokCommhubPrompt(task, from, taskId), sessionId),
     cwd: process.cwd(),
     sessionId,
     ...(taskId ? { taskId } : {}),
@@ -7695,7 +7700,6 @@ async function processWithPi(
   const thinking = (process.env.PI_THINKING || (typeof piFlags.piThinking === "string" ? piFlags.piThinking : "")).trim() || undefined;
   const sessionDir = (process.env.PI_SESSION_DIR || (typeof piFlags.piSessionDir === "string" ? piFlags.piSessionDir : "")).trim() || undefined;
   const timeoutMs = resolvePiIdleTimeoutMs();
-  const promptText = buildGrokCommhubPrompt(task, from, taskId);
 
   const runOnce = async (sessionId?: string) => {
     const ac = new AbortController();
@@ -7703,7 +7707,7 @@ async function processWithPi(
     let boundSessionId = sessionId;
     try {
       return await runPiCliTurn({
-        prompt: promptText,
+        prompt: withOrgGoals(buildGrokCommhubPrompt(task, from, taskId), sessionId),
         cwd: process.cwd(),
         sessionId,
         sessionDir,
@@ -7778,6 +7782,7 @@ async function processWithPi(
     if (firstSessionId && !suppressActiveTurnRetries) {
       warn(`[pi-cli] resumed session ${firstSessionId.slice(0, 8)} failed (${e?.message || e}); retrying once with a fresh session`);
       piSessionId = undefined;
+      orgGoalsContextSyncer.resetSession();
       const result = await runOnce(undefined);
       if (result.model && result.model !== piEffectiveModel) {
         piEffectiveModel = result.model;
@@ -7998,7 +8003,7 @@ async function processWithGrok(
     let result: Awaited<ReturnType<typeof runGrokAcpTurn>>;
     try {
     result = await runGrokAcpTurn({
-      prompt: promptPrefix + buildGrokCommhubPrompt(task, from, taskId),
+      prompt: withOrgGoals(promptPrefix + buildGrokCommhubPrompt(task, from, taskId), sessionId),
       binary: grokBinary,
       cwd: grokCwd,
       env: grokTurnEnv,
@@ -8214,7 +8219,7 @@ async function processWithGrok(
 // ══════════════════════════════════════
 // Grok Build CLI Runtime (TUI execution engine, push-driven via agent-node)
 // ══════════════════════════════════════
-function buildGrokCliCommhubPrompt(task: string, from: string, orgGoalsBlock = nextOrgGoalsContextForTurn()): string {
+function buildGrokCliCommhubPrompt(task: string, from: string): string {
   const currentTaskId = process.env.CURRENT_TASK_ID || "(unknown)";
   const secretGuidance = currentNodeSecretKeysGuidance();
   const runtimePrompt = [
@@ -8222,7 +8227,6 @@ function buildGrokCliCommhubPrompt(task: string, from: string, orgGoalsBlock = n
     `agent-node 已负责从 CommHub 收取任务，并会把你的最终文本回复给 ${from}。`,
     `你当前通过 Grok Build CLI 的 headless 单轮模式执行；不要声称自己正在等待 TUI 输入，也不要轮询或确认 inbox。`,
     ...(secretGuidance ? [secretGuidance] : []),
-    ...(orgGoalsBlock ? [``, orgGoalsBlock, ``] : []),
     `不要调用项目或用户配置中发现的 CommHub/MCP 工具；跨 agent 显式派发由 agent-node wrapper 在进入 Grok 前处理。`,
     `当前任务 ID 是 ${currentTaskId}。`,
     `请直接完成任务，不要只回复“收到”。`,
@@ -8791,10 +8795,7 @@ async function processWithGrokCopresence(
     const result = await session.submit({
       taskId: effectiveTaskId,
       from,
-      text: prependOrgGoalsContext(
-        prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint()),
-        nextOrgGoalsContextForTurn(),
-      ),
+      text: withOrgGoals(prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint()), session.sessionId),
       timeoutMs: grokCopresenceTimeoutMs(),
       onSubmitted: evidence?.submitted,
       onConsumed: evidence?.consumed,
@@ -8998,11 +8999,7 @@ async function processWithGrokCli(
     let result;
     try {
       result = await runGrokCliTurn({
-        prompt: buildGrokCliCommhubPrompt(
-          task,
-          from,
-          nextOrgGoalsContextForTurn({ sessionId: sessionId || null, stateless: !sessionId }),
-        ),
+        prompt: withOrgGoals(buildGrokCliCommhubPrompt(task, from), sessionId),
         cwd: grokCwd,
         sessionId,
         model: MODEL || undefined,
@@ -9258,10 +9255,7 @@ async function runCodexWorktreeTurn(input: {
   const { cwd, signal, taskId } = input;
   signal?.throwIfAborted();
   const model = resolveCodexModel(MODEL);
-  const prompt = prependOrgGoalsContext(
-    prependConfiguredSecretKeysHint(input.prompt, currentNodeSecretKeysGuidance()),
-    nextOrgGoalsContextForTurn({ sessionId: null, stateless: true }),
-  );
+  const prompt = withOrgGoals(prependConfiguredSecretKeysHint(input.prompt, currentNodeSecretKeysGuidance()), null, true);
   if (RUNTIME === "codex") {
     const sdk = await loadCodexSdkModule();
     signal?.throwIfAborted();
@@ -9387,13 +9381,9 @@ async function runIsolatedStudioShortSession(opts: {
   const env = isReadOnly
     ? (opts.readOnlyEnv ?? buildReadOnlyChildEnv(process.env, [AUTH_TOKEN, fileConfig.token, globalConfig.token]))
     : (opts.taskId ? { CURRENT_TASK_ID: opts.taskId } : undefined);
-  const promptText = isReadOnly
-    ? opts.prompt
-    // A fresh writer has no previous turn. Do not consume the primary session's goal update.
-    : buildGrokCommhubPrompt(
-        opts.prompt, opts.from, opts.taskId,
-        nextOrgGoalsContextForTurn({ sessionId: null, stateless: true }),
-      );
+  // Isolated sessions have no preceding turn. Keep read-only prompts free of tool guidance.
+  const workerPrompt = isReadOnly ? opts.prompt : buildGrokCommhubPrompt(opts.prompt, opts.from, opts.taskId);
+  const promptText = withOrgGoals(workerPrompt, null, true);
 
   let workerSessionId: string | null = null;
   const accountTurn = {
@@ -9728,7 +9718,6 @@ function think(
     incrementInFlight();
     if (stopTurn) activeStopTurns.add(stopTurn);
     try {
-      await refreshOrgGoalsContextIfStale();
       if (RUNTIME === "codex") {
         // #141 Phase 1.3 — opt-in to direct app-server stdio.
         if (process.env.ANET_CODEX_STDIO_DIRECT === "1") {
@@ -9752,12 +9741,10 @@ function think(
       if (RUNTIME === "opencode") {
         // #1879 ③ —— 把 taskId 带进去，排队项才有归属。
         task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
-        task = prependOrgGoalsContext(task, nextOrgGoalsContextForTurn());
         return await processWithOpencode(task, from, images, evidence, taskId);
       }
       if (RUNTIME === "codex-app-server") {
         task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
-        task = prependOrgGoalsContext(task, nextOrgGoalsContextForTurn());
         return await processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt);
       }
       return await processWithClaude(task, from, images, evidence);
@@ -9775,9 +9762,7 @@ function think(
   if (RUNTIME === "codex-app-server" && !isLiveMultiSessionStudioActive()) {
     incrementInFlight();
     if (stopTurn) activeStopTurns.add(stopTurn);
-    void refreshOrgGoalsContextIfStale();
     task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
-    task = prependOrgGoalsContext(task, nextOrgGoalsContextForTurn());
     return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, undefined, studioContext?.attachments?.imagePaths)
       .finally(() => {
         if (stopTurn) activeStopTurns.delete(stopTurn);
@@ -9808,10 +9793,7 @@ function think(
             return await processWithCodex(nextPrompt, sender, images, evidence, { taskId: studioTaskId, signal: meta.signal });
           }
           if (RUNTIME === "codex-app-server") {
-            void refreshOrgGoalsContextIfStale();
-            const prompt = prependOrgGoalsContext(
-              prependConfiguredSecretKeysHint(nextPrompt, persistentSecretKeysHint.nextHint()), nextOrgGoalsContextForTurn(),
-            );
+            const prompt = prependConfiguredSecretKeysHint(nextPrompt, persistentSecretKeysHint.nextHint());
             if (inboxId) queuedInboxRowByTask.set(studioTaskId, inboxId);
             try {
               return await processWithCodexAppServer(prompt, sender, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn, taskExpiresAtMs, meta.signal, studioContext?.attachments?.imagePaths);
@@ -13950,6 +13932,7 @@ if (sideThreadsEnabled) {
       sideThreadNodeRuntime = startCliSideThreadConsumer({
         enabled: true,
         client: session.client,
+        preparePrompt: withOrgGoals,
         hubUrl: COMMHUB_URL,
         nodeId: NODE_ID,
         token: () => AUTH_TOKEN,
@@ -14369,7 +14352,7 @@ if (RUNTIME === "opencode" && opencodeMode === "copresence") {
 if (!shuttingDown) {
   for (const channel of TELEGRAM_CHANNELS) connectTelegram(channel);
   for (const channel of FEISHU_CHANNELS) void connectFeishu(channel);
-  void refreshOrgGoalsContextIfStale();
+  if (!isDaemonPureProgramNode(fileConfig.role)) void refreshOrgGoalsContextIfStale();
   connectSSE();
 }
 
