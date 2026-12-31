@@ -130,6 +130,7 @@ export default withMermaid(defineConfig({
             text: '资源',
             items: [
               { text: 'SkillHub', link: '/skillhub/' },
+              { text: '2027 共建', link: '/contributor' },
               { text: '社区与生态', link: '/community' },
               { text: '更新日志', link: '/changelog' },
               { text: 'CLI 版本 (npm)', link: 'https://www.npmjs.com/package/@sleep2agi/agent-network?activeTab=versions' },
@@ -231,6 +232,7 @@ export default withMermaid(defineConfig({
             text: 'Resources',
             items: [
               { text: 'SkillHub', link: '/en/skillhub/' },
+              { text: 'Co-Build 2027', link: '/en/contributor' },
               { text: 'Community', link: '/en/community' },
               { text: 'Changelog', link: '/en/changelog' },
               { text: 'CLI versions (npm)', link: 'https://www.npmjs.com/package/@sleep2agi/agent-network?activeTab=versions' },
