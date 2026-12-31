@@ -365,7 +365,7 @@ function lookupToken(token: string): { row: any; rejected?: undefined } | { row?
   const cutoff = idleCutoffOffset();
   const row = db.get<any>(
     `SELECT t.token_id, t.user_id, t.network_id, t.scope, t.name AS token_name,
-            t.role AS token_role, t.delegated_from_node_id,
+            t.role AS token_role, t.bound_node_id, t.delegated_from_node_id,
             u.username, u.display_name, u.avatar_url, u.email, u.role,
             CASE WHEN t.network_id IS NULL THEN 1
                  WHEN EXISTS (SELECT 1 FROM network_members nm WHERE nm.network_id = t.network_id AND nm.user_id = t.user_id) THEN 1
@@ -411,7 +411,7 @@ export function tokenRejectionWithId(token: string | null | undefined): { reason
     : { reason: r.rejected, hint: "this token's owner only has access to granted Agents in this network, and network tokens need full Agent access; ask a network admin to set the owner's Agent access to all", tokenId: r.tokenId };
 }
 
-export function resolveToken(token: string, opts?: { touchLastUsed?: boolean }): { user: AuthUser; networkId: string | null; tokenName: string | null; tokenId: string | null; isNodeChild?: boolean } | null {
+export function resolveToken(token: string, opts?: { touchLastUsed?: boolean }): { user: AuthUser; networkId: string | null; tokenName: string | null; tokenId: string | null; boundNodeId?: string | null; isNodeChild?: boolean } | null {
   const found = lookupToken(token);
   if (!found?.row) return null;
   const row = found.row;
@@ -440,6 +440,7 @@ export function resolveToken(token: string, opts?: { touchLastUsed?: boolean }):
     // from_session for any MCP send_task / send_message / etc, so peer
     // agents see who actually called them (not 'hub').
     tokenName: row.token_name || null,
+    boundNodeId: row.bound_node_id ?? null,
     ...(isNodeChild ? { isNodeChild: true } : {}),
   };
 }
