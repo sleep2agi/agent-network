@@ -216,3 +216,18 @@ test("audit failure rolls back inbound delivery and prevents outbound dispatch",
     expect(db.get("SELECT 1 FROM inbox WHERE content LIKE ?1","%"+w.text+"%")).toBeFalsy();
   } finally { db.exec("DROP TRIGGER fail_audit"); }
 });
+
+test("an existing inbound grant stops delivering when the recipient becomes delegated", async () => {
+  const g = new FederationMessaging(local), w = message();
+  const original = db.get<{role:string|null}>("SELECT role FROM api_tokens WHERE token_id=?1",token)!;
+  try {
+    db.run("UPDATE api_tokens SET role='node_child' WHERE token_id=?1",[token]);
+    expect((await signed(w)(g)).status).toBe(403);
+    db.run("UPDATE api_tokens SET role=NULL,delegated_from_node_id='parent' WHERE token_id=?1",[token]);
+    expect((await signed(w)(g)).status).toBe(403);
+    expect(db.get("SELECT 1 FROM federation_deliveries WHERE origin_task_id=?1",w.remote_task_id)).toBeFalsy();
+    expect(db.get("SELECT 1 FROM inbox WHERE content LIKE ?1","%"+w.text+"%")).toBeFalsy();
+  } finally {
+    db.run("UPDATE api_tokens SET role=?1,delegated_from_node_id=NULL WHERE token_id=?2",[original.role,token]);
+  }
+});

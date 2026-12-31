@@ -1,4 +1,4 @@
-import { canonicalPeerName, FederationAudit, socketLimit } from "./federation-security";
+import { canonicalPeerName, delegatedTarget, FederationAudit, socketLimit } from "./federation-security";
 // RFC-044 PR2. No delivery endpoints. A peer belongs to its inviting network.
 import { createHash } from "node:crypto";
 import { request } from "node:https";
@@ -144,6 +144,7 @@ function changePeer(db: DbAdapter, localId: string, p: Peer, method: string, rou
       if (!Array.isArray(list) || list.length > 256 || new Set(list).size !== list.length) reject();
       for (const alias of list) {
         if (typeof alias !== "string" || !alias || alias.length > 128 || /[@*\s\p{C}]/u.test(alias)) reject();
+        if (direction === "inbound" && delegatedTarget(db, network, alias)) reject(400, "delegated_target");
         if (!db.get("SELECT 1 FROM nodes WHERE network_id = ?1 AND alias = ?2 AND COALESCE(lifecycle_state,'active') = 'active'", network, alias)) reject();
       }
     }

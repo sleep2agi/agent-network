@@ -1,4 +1,4 @@
-import { canonicalPeerName, externalText, FederationAudit, socketLimit } from "./federation-security";
+import { canonicalPeerName, delegatedTarget, externalText, FederationAudit, socketLimit } from "./federation-security";
 // RFC-044 PR3. The wire carries text, never arbitrary local metadata or credentials.
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod/v4";
@@ -51,7 +51,7 @@ function authorize(p: Peer, local: string, inbound: boolean) {
   const allow = inbound ? route?.exposed_aliases : route?.allowed_senders;
   if (!Array.isArray(allow) || !allow.includes(local)) deny();
   const nodes = db.all<{ node_id: string }>("SELECT node_id FROM nodes WHERE network_id=?1 AND alias=?2 AND COALESCE(lifecycle_state,'active')='active' LIMIT 2", net, local);
-  if (nodes.length !== 1) deny();
+  if (nodes.length !== 1 || (inbound && delegatedTarget(db, net, local))) deny();
   return nodes[0].node_id;
 }
 function key(p: Peer, kid: string | null) {
