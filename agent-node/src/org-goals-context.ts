@@ -63,15 +63,14 @@ function cleanInlineText(raw: unknown, maxLen = 220): string {
     .replace(/\s+/g, " ")
     .trim();
   if (!collapsed) return "";
-  if (collapsed.length <= maxLen) return collapsed;
-  return `${collapsed.slice(0, Math.max(1, maxLen - 1))}…`;
+  return clampLine(collapsed, maxLen);
 }
 
 function clampLine(line: string, budget: number): string {
   if (budget <= 0) return "";
   if (line.length <= budget) return line;
   if (budget === 1) return "…";
-  return `${line.slice(0, budget - 1)}…`;
+  return `${line.slice(0, budget - 1).replace(/[\uD800-\uDBFF]$/, "")}…`;
 }
 
 /**
@@ -87,7 +86,7 @@ export function formatOrgGoalsContextBlock(
 ): string {
   if (!payload || payload.ok === false) return "";
 
-  const budget = Math.max(80, Math.floor(maxChars));
+  const budget = Math.min(ORG_GOALS_MAX_CHARS, Math.max(0, Math.floor(maxChars) || 0));
   const orgGoals = payload.org_goals && typeof payload.org_goals === "object" ? payload.org_goals : null;
   const ownerGoals = payload.owner_goals && typeof payload.owner_goals === "object" ? payload.owner_goals : null;
   const teamGoals = Array.isArray(payload.team_goals) ? payload.team_goals : [];
@@ -133,10 +132,8 @@ export function formatOrgGoalsContextBlock(
   }
 
   const otherTeamParts: string[] = [];
-  let hasAnyTeamDoc = false;
   for (const entry of teamGoals) {
     if (!entry || typeof entry !== "object") continue;
-    if (entry.has_doc === true) hasAnyTeamDoc = true;
     const scopeId = typeof entry.scope_id === "string" ? entry.scope_id.trim() : "";
     const name = cleanInlineText(entry.name, 50);
     const goal = cleanInlineText(entry.goal, 140);
@@ -177,11 +174,7 @@ export function formatOrgGoalsContextBlock(
 
   if (bodyLines.length === 0) return "";
 
-  const includeMoreHintByDefault = otherTeamParts.length > 0 || hasAnyTeamDoc || teamGoals.length > 0;
-  const fullLines = includeMoreHintByDefault
-    ? [ORG_GOALS_HEADER, ...bodyLines, ORG_GOALS_MORE_HINT]
-    : [ORG_GOALS_HEADER, ...bodyLines];
-  const fullText = fullLines.join("\n");
+  const fullText = [ORG_GOALS_HEADER, ...bodyLines, ORG_GOALS_MORE_HINT].join("\n");
   if (fullText.length <= budget) return fullText;
 
   // Strictly enforce `<= budget` while always preserving header + truncation hint.
@@ -191,20 +184,15 @@ export function formatOrgGoalsContextBlock(
     return clampLine(`${ORG_GOALS_HEADER}${reservedTail}`, budget);
   }
 
+  // Reserve room for each category so long ancestor chains cannot crowd out KRs or the team index.
   const kept: string[] = [];
   let used = 0;
-  for (const line of bodyLines) {
-    const needed = 1 + line.length; // leading "\n"
-    if (used + needed <= contentBudget) {
-      kept.push(line);
-      used += needed;
-      continue;
-    }
-    const remaining = contentBudget - used - 1;
-    if (remaining >= 12) {
-      kept.push(clampLine(line, remaining));
-    }
-    break;
+  for (const [i, line] of bodyLines.entries()) {
+    const share = Math.floor((contentBudget - used) / (bodyLines.length - i)) - 1;
+    if (share < 1) break;
+    const part = clampLine(line, share);
+    kept.push(part);
+    used += 1 + part.length;
   }
 
   const out = kept.length > 0
@@ -228,7 +216,7 @@ function parseMcpToolPayload(raw: string): OrgWhoamiGoalsPayload | null {
     return null;
   }
   if (!envelope || typeof envelope !== "object") return null;
-  if (envelope.error) return null;
+  if (envelope.error || envelope.result?.isError) return null;
   const contentText = envelope?.result?.content?.[0]?.text;
   if (typeof contentText === "string" && contentText.trim()) {
     try {
@@ -259,6 +247,7 @@ export async function fetchOrgWhoamiFromHub(opts: {
   try {
     const res = await doFetch(`${hubUrl}/mcp`, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
@@ -316,16 +305,18 @@ export function createOrgGoalsContextSyncer(
 ): OrgGoalsContextSyncer {
   const ttlMs = Math.max(1_000, opts.ttlMs ?? ORG_GOALS_DEFAULT_TTL_MS);
   const timeoutMs = Math.max(50, opts.timeoutMs ?? ORG_GOALS_DEFAULT_TIMEOUT_MS);
-  const maxChars = Math.max(80, opts.maxChars ?? ORG_GOALS_MAX_CHARS);
+  // Count the two newlines added by prependOrgGoalsContext in the prompt budget.
+  const maxChars = Math.min(ORG_GOALS_MAX_CHARS - 2, opts.maxChars ?? ORG_GOALS_MAX_CHARS);
   const now = opts.now ?? (() => Date.now());
 
   let cachedBlock = "";
   let nextRefreshAt = 0;
   let inflight: Promise<string> | null = null;
 
-  // Cross-turn anti-bloat state for persistent sessions.
-  let lastInjectedBlock: string | null = null;
-  let lastSessionId = "";
+  // Only the visible block determines identity. Documents and metadata never enter the cache.
+  // The first send may precede assignment of the native session ID.
+  const injected = new Map<string, string>();
+  let bootstrap: string | null = null;
 
   async function runTimedFetch(): Promise<OrgWhoamiGoalsPayload | null> {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -345,52 +336,52 @@ export function createOrgGoalsContextSyncer(
     }
   }
 
-  return {
-    async refreshIfStale(): Promise<string> {
-      if (now() < nextRefreshAt) return cachedBlock;
-      if (inflight) return inflight;
-      inflight = (async () => {
+  async function refreshIfStale(): Promise<string> {
+    if (now() < nextRefreshAt) return cachedBlock;
+    if (inflight) return inflight;
+    cachedBlock = ""; // never inject expired context while a refresh is pending
+    inflight = (async () => {
+      try {
         const payload = await runTimedFetch();
         cachedBlock = formatOrgGoalsContextBlock(payload, maxChars);
+        if (payload?.ok && !cachedBlock) resetSession();
+      } catch {
+        cachedBlock = "";
+      } finally {
         nextRefreshAt = now() + ttlMs;
-        return cachedBlock;
-      })().finally(() => {
         inflight = null;
-      });
-      return inflight;
-    },
-
-    getCachedBlock(): string {
-      return cachedBlock;
-    },
-
-    nextBlockForTurn(sessionId?: string | null, turnOpts?: { stateless?: boolean }): string {
-      if (!cachedBlock) {
-        // Goals cleared or unconfigured: reset fingerprint so future goals announce cleanly.
-        lastInjectedBlock = "";
-        return "";
       }
-      if (turnOpts?.stateless) {
+      return cachedBlock;
+    })();
+    return inflight;
+  }
+
+  function resetSession() {
+    injected.clear();
+    bootstrap = null;
+  }
+
+  return {
+    refreshIfStale,
+    getCachedBlock: () => now() < nextRefreshAt ? cachedBlock : "",
+    nextBlockForTurn(sessionId, turnOpts) {
+      // Fire and forget, including on an idle node's first turn after expiry.
+      if (now() >= nextRefreshAt) void refreshIfStale();
+      if (!cachedBlock || turnOpts?.stateless) return cachedBlock;
+      const id = sessionId?.trim();
+      if (!id) {
+        if (bootstrap === cachedBlock) return "";
+        bootstrap = cachedBlock;
         return cachedBlock;
       }
-      const normalizedSession = typeof sessionId === "string" ? sessionId.trim() : "";
-      if (normalizedSession) {
-        if (lastSessionId && lastSessionId !== normalizedSession) {
-          // Real session switch (e.g. new thread / account switch): re-inject once.
-          lastInjectedBlock = null;
-        }
-        lastSessionId = normalizedSession;
-      }
-      if (lastInjectedBlock === cachedBlock) {
-        return "";
-      }
-      lastInjectedBlock = cachedBlock;
-      return cachedBlock;
+      const previous = injected.get(id) ?? bootstrap;
+      bootstrap = null;
+      // Bound churn from forked threads; retain the most recently active sessions.
+      injected.delete(id);
+      injected.set(id, cachedBlock);
+      if (injected.size > 512) injected.delete(injected.keys().next().value!);
+      return previous === cachedBlock ? "" : cachedBlock;
     },
-
-    resetSession(): void {
-      lastInjectedBlock = null;
-      lastSessionId = "";
-    },
+    resetSession,
   };
 }

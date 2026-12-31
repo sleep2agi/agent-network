@@ -100,10 +100,13 @@ test("#730 production CLI passes the authenticated Dashboard audience", async ()
   const compiled = new Bun.Transpiler({ loader: "ts" }).transformSync(original.replace(importExpr, "await Promise.resolve(injectedRuntime)"));
   const captured: any[] = [];
   const runtime = { codexAppServerThink: async (_session: unknown, opts: unknown) => { captured.push(opts); return { replyText: "fixture", failed: false }; }, codexAppServerReplyOrThrow: (outcome: any) => outcome.replyText };
-  const invoke = new Function("injectedRuntime", "ensureCodexAppServerSession", "codexModelAuth", "codexHealthMonitor", "log", "classifyModelAuthError", "reportCapacityRetry", "turnReceiptLedger", "codexAppServerThreadId", "latestCodexAppServerTokenUsage", "reportCodexTurnUsage", compiled + "; return processWithCodexAppServer;")(runtime, async () => ({ bridge: { getThreadId: () => "thr" } }), { noteSuccess() {} }, null, () => {}, () => null, () => {}, null, null, null, () => {});
+  const promptSessions: string[] = [];
+  const withOrgGoals = (text: string, id: string) => { promptSessions.push(id); return text; };
+  const invoke = new Function("withOrgGoals", "injectedRuntime", "ensureCodexAppServerSession", "codexModelAuth", "codexHealthMonitor", "log", "classifyModelAuthError", "reportCapacityRetry", "turnReceiptLedger", "codexAppServerThreadId", "latestCodexAppServerTokenUsage", "reportCodexTurnUsage", compiled + "; return processWithCodexAppServer;")(withOrgGoals, runtime, async () => ({ bridge: { getThreadId: () => "thr" } }), { noteSuccess() {} }, null, () => {}, () => null, () => {}, null, null, null, () => {});
   for (const message of [human, { ...human, meta: { ...human.meta, auth_origin: "node" } }]) {
     await invoke("fixture", "admin", "fixture", isInteractiveDashboardTask(message));
   }
+  expect(promptSessions).toEqual(["thr", "thr"]);
   expect(captured.map(opts => opts.interactiveDashboardTask)).toEqual([true, false]);
   expect(captured.map(opts => opts.steerIfExternalTurn)).toEqual([true, false]);
 });

@@ -18,6 +18,7 @@ export interface SideThreadCodexClient extends EventEmitter {
 
 export interface CodexSideThreadAdapterOptions {
   client: SideThreadCodexClient;
+  preparePrompt?: (text: string, threadId: string) => string;
   runtimeVersion: string;
   topology: "owned-stdio" | "owned-websocket" | "shared-websocket";
   evidenceRevision: string;
@@ -241,7 +242,7 @@ export class CodexAppServerSideThreadAdapter implements SideThreadRuntimeAdapter
         threadId: input.derivedThreadId,
         clientUserMessageId,
         input: [
-          { type: "text", text: input.prompt },
+          { type: "text", text: this.opts.preparePrompt?.(input.prompt, input.derivedThreadId) ?? input.prompt },
           ...(input.attachments ?? []).map((item) => ({ type: "localImage", path: item.path })),
         ],
         });
