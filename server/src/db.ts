@@ -3223,12 +3223,13 @@ export const FEDERATION_SCHEMA_SQL = `
     previous_public_key TEXT, previous_key_expires_at INTEGER
   );
   CREATE TABLE IF NOT EXISTS hub_peers (
-    peer_hub_id TEXT PRIMARY KEY NOT NULL, peer_name TEXT NOT NULL UNIQUE,
+    peer_hub_id TEXT PRIMARY KEY NOT NULL, peer_name TEXT NOT NULL UNIQUE, management_network_id TEXT,
     base_url TEXT NOT NULL UNIQUE, public_key TEXT NOT NULL, key_id TEXT NOT NULL,
     previous_public_key TEXT, previous_key_expires_at INTEGER,
     status TEXT NOT NULL DEFAULT 'suspended' CHECK (status IN ('active','suspended','revoked')),
     requests_per_minute INTEGER NOT NULL DEFAULT 60 CHECK (requests_per_minute > 0)
   );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_hub_peer_key ON hub_peers(public_key);
   CREATE TABLE IF NOT EXISTS federation_routes (
     peer_hub_id TEXT NOT NULL REFERENCES hub_peers(peer_hub_id) ON DELETE CASCADE,
     direction TEXT NOT NULL CHECK (direction IN ('inbound','outbound')),
@@ -3237,9 +3238,16 @@ export const FEDERATION_SCHEMA_SQL = `
     PRIMARY KEY (peer_hub_id, direction, local_network_id)
   );
   CREATE TABLE IF NOT EXISTS federation_nonces (
-    scope TEXT NOT NULL, nonce_hash TEXT NOT NULL, expires_at INTEGER NOT NULL,
+    scope TEXT NOT NULL, nonce_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, enrollment TEXT,
     PRIMARY KEY (scope, nonce_hash)
   );
   CREATE INDEX IF NOT EXISTS idx_federation_nonces_expiry ON federation_nonces(expires_at);
 `;
 db.exec(FEDERATION_SCHEMA_SQL);
+// PR1 installs may already have both tables. Never infer ownership of legacy rows.
+for (const ddl of [
+  "ALTER TABLE hub_peers ADD COLUMN management_network_id TEXT",
+  "ALTER TABLE federation_nonces ADD COLUMN enrollment TEXT",
+]) {
+  try { db.exec(ddl); } catch (err) { if (!isDuplicateColumnError(err)) throw err; }
+}

@@ -119,8 +119,8 @@ export function verifyFederationRequest(db: DbAdapter, peer: Peer, message: Mess
     if (!Number.isSafeInteger(now) || Math.abs(now - proof.timestamp) > 60) return false;
     const bytes = canonical(message, proof.timestamp, proof.nonce);
     if (!verify(null, bytes, parsePublic(peer.publicKey), decode(proof.signature, 64))) return false;
+    return reserve(db, "request:" + peer.hubId, proof.nonce, now + 180);
   } catch { return false; }
-  return reserve(db, "request:" + peer.hubId, proof.nonce, now + 180);
 }
 
 const invitePrefix = "anet-invite-v1.";
@@ -146,7 +146,7 @@ export function decodeConnectionCode(code: string, expectedFingerprint: string, 
     const data = JSON.parse(decode(payload).toString("utf8"));
     decode(data.hub_id, 32);
     decode(data.invite_token, 32);
-    if (!Number.isSafeInteger(data.expires_at) || data.expires_at <= now || data.expires_at > now + inviteTTL ||
+    if (!Number.isSafeInteger(data.expires_at) || data.expires_at <= now - 60 || data.expires_at > now + inviteTTL + 60 ||
         federationFingerprint(data.pub_key) !== expectedFingerprint ||
         !verify(null, Buffer.from(invitePrefix + payload), parsePublic(data.pub_key), decode(signature, 64))) invalid();
     return { origin: federationOrigin(data.hub_url), hubId: data.hub_id, publicKey: data.pub_key, expiresAt: data.expires_at };
