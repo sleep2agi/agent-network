@@ -3250,6 +3250,20 @@ export const FEDERATION_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_federation_nonces_expiry ON federation_nonces(expires_at);
 `;
 db.exec(FEDERATION_SCHEMA_SQL);
+// Partial indexes for externalWork() zero-trust guard: keeps both probes O(1)
+// instead of scanning node task history or the network-wide inbox table.
+// Kept outside FEDERATION_SCHEMA_SQL so minimal standalone federation tests
+// without tasks/inbox tables stay self-contained; uses substr() equality so
+// SQLite and PostgreSQL match identically without case_sensitive_like, LIKE
+// wildcard, or locale collation pitfalls.
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_tasks_fed_in_active
+    ON tasks(to_node_id, network_id)
+    WHERE substr(task_id, 1, 7) = 'fed_in_' AND status IN ('delivered', 'acked', 'running');
+  CREATE INDEX IF NOT EXISTS idx_inbox_fed_out_unacked
+    ON inbox(node_id, network_id)
+    WHERE acked = 0 AND substr(in_reply_to, 1, 8) = 'fed_out_';
+`);
 // PR1 installs may already have both tables. Never infer ownership of legacy rows.
 for (const ddl of [
   "ALTER TABLE hub_peers ADD COLUMN management_network_id TEXT",

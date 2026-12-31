@@ -1014,12 +1014,12 @@ function requireTmuxAccess(req: Request, server?: any): Response | null {
 
 // Extract user + network + token-binding identity from request token.
 // #5975 红线 ①：isNodeChild 在鉴权源头统一携带，供 restCallerNetworkRole / network-scope.ts 统一封顶。
-function resolveRequestAuth(req: Request, options: RequestTokenOptions = {}): { userId: string; networkId: string | null; username: string; tokenName: string | null; tokenId: string | null; isNodeChild: boolean } | null {
+function resolveRequestAuth(req: Request, options: RequestTokenOptions = {}): { userId: string; networkId: string | null; username: string; tokenName: string | null; tokenId: string | null; boundNodeId: string | null; isNodeChild: boolean } | null {
   const token = requestToken(req, options);
   if (!token) return null;
   const resolved = resolveToken(token);
   if (!resolved) return null;
-  return { userId: resolved.user.user_id, networkId: resolved.networkId, username: resolved.user.username, tokenName: resolved.tokenName, tokenId: resolved.tokenId, isNodeChild: !!resolved.isNodeChild };
+  return { userId: resolved.user.user_id, networkId: resolved.networkId, username: resolved.user.username, tokenName: resolved.tokenName, tokenId: resolved.tokenId, boundNodeId: resolved.boundNodeId ?? null, isNodeChild: !!resolved.isNodeChild };
 }
 
 function restCallerNetworkRole(
@@ -2794,9 +2794,16 @@ const served = Bun.serve({
         req.headers.has("x-anet-time") || req.headers.has("x-anet-nonce")) {
       return Response.json({ok:false,error:"federation_denied"},{status:403,headers:{"Cache-Control":"no-store"}});
     }
-    if (process.env.COMMHUB_FEDERATION_MESSAGING === "1" && url.pathname !== "/mcp"
-        && requestToken(req) && externalWork(db, resolveRequestAuth(req)?.tokenId)) {
-      return Response.json({ok:false,error:"federation_restricted"},{status:403,headers:{"Cache-Control":"no-store"}});
+    if (process.env.COMMHUB_FEDERATION_MESSAGING === "1" && url.pathname !== "/mcp" && requestToken(req)) {
+      const fedAuth = resolveRequestAuth(req);
+      // Short-circuit confirmed human session/CLI tokens and unbound non-node
+      // network tokens without querying nodes/tasks/inbox.
+      if (fedAuth?.tokenId
+          && (fedAuth.isNodeChild
+            || (fedAuth.networkId != null && (fedAuth.boundNodeId != null || !!fedAuth.tokenName?.startsWith("node:"))))
+          && externalWork(db, fedAuth.tokenId)) {
+        return Response.json({ok:false,error:"federation_restricted"},{status:403,headers:{"Cache-Control":"no-store"}});
+      }
     }
     if (url.pathname.startsWith("/api/federation/")) {
       return withCors(req, await federationRouter(req, url, server?.requestIP?.(req)?.address));
