@@ -10,8 +10,8 @@ describe("chooseGrokBinary", () => {
     expect(chooseGrokBinary({ env: { GROK_BINARY: "/opt/grok-1.0.5" }, config: { grokBinary: "/home/u/.grok/downloads/grok-1.0.5" }, existsSync: exists(["/home/u/.grok/downloads/grok-1.0.5"]) }))
       .toEqual({ binary: "/opt/grok-1.0.5", source: "env" });
   });
-  test("无 env、config 钉了且文件还在 → 用钉的", () => {
-    expect(chooseGrokBinary({ env: {}, config: { grokBinary: "/home/u/.grok/downloads/grok-1.0.5" }, existsSync: exists(["/home/u/.grok/downloads/grok-1.0.5"]) }))
+  test("无 env、config 钉了且文件可信 → 用钉的", () => {
+    expect(chooseGrokBinary({ env: {}, inspect: () => "trusted", config: { grokBinary: "/home/u/.grok/downloads/grok-1.0.5" }, existsSync: exists(["/home/u/.grok/downloads/grok-1.0.5"]) }))
       .toEqual({ binary: "/home/u/.grok/downloads/grok-1.0.5", source: "config" });
   });
   test("钉的文件没了 → 退回 PATH,并说清为什么", () => {
@@ -85,4 +85,68 @@ describe("#1615 recovery hint for an unverified PATH grok", () => {
     findVerifiedGrokCandidates({ ...base, isVerified: () => false, probeVersion: (p) => { calls++; return versions[p]; }, maxProbes: 2 });
     expect(calls).toBe(2);
   });
+});
+
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { inspectGrokBinary, resolveGrokBinary, type GrokResolutionInput } from "./grok-binary-pin";
+
+test("strict priority, user directory order, rejected pins and complete absence", () => {
+  const local = "/u/.local/bin/grok", official = "/u/.grok/bin/grok";
+  const trusted = new Set([local, official, "/pin"]);
+  const opts: GrokResolutionInput = {
+    env: { HOME:"/u", GROK_BINARY:"/explicit" }, config:{grokBinary:"/pin"}, platform:"linux",
+    resolveOnPath: () => "/path/grok", inspect: p => trusted.has(p) ? "trusted" : "missing",
+  };
+  expect(resolveGrokBinary(opts).binary).toBe("/explicit");
+  delete opts.env.GROK_BINARY;
+  expect(resolveGrokBinary(opts).source).toBe("config");
+  trusted.delete("/pin");
+  expect(resolveGrokBinary(opts)).toMatchObject({source:"path",binary:"/path/grok"});
+  opts.resolveOnPath = () => null;
+  expect(resolveGrokBinary(opts).binary).toBe(local);
+  trusted.delete(official);
+  expect(resolveGrokBinary(opts).source).toBe("local-bin");
+  trusted.clear();
+  trusted.add(official);
+  expect(resolveGrokBinary(opts).binary).toBe(official);
+  trusted.clear();
+  expect(resolveGrokBinary(opts)).toMatchObject({binary:null,source:"missing"});
+  expect(resolveGrokBinary(opts).warning).toContain("no longer exists");
+});
+
+test("Windows auto-discovery checks native executables under USERPROFILE only", () => {
+  const seen: string[] = [];
+  const choice = resolveGrokBinary({
+    platform:"win32",env:{USERPROFILE:"C:\\Users\\Ada"},resolveOnPath:()=>null,
+    inspect:p=>{seen.push(p); return seen.length === 1 ? "untrusted" : "trusted";},
+  });
+  expect(seen).toEqual(["C:\\Users\\Ada\\.local\\bin\\grok.exe","C:\\Users\\Ada\\.grok\\bin\\grok.exe"]);
+  expect(choice.source).toBe("grok-bin");
+  expect(choice.warning).toContain("untrusted");
+});
+
+test.skipIf(process.platform === "win32")("POSIX checks executable, ancestors, symlink and target before selection", () => {
+  const home = mkdtempSync(join(homedir(),"grok-trust-"));
+  try {
+    const bin = join(home,".local","bin"), target = join(home,"real"), file = join(bin,"grok");
+    mkdirSync(bin,{recursive:true,mode:0o700});
+    symlinkSync(target,file);
+    expect(inspectGrokBinary(file)).toBe("missing");
+    writeFileSync(target,"fixture",{mode:0o600});
+    expect(inspectGrokBinary(file)).toBe("not_executable");
+    chmodSync(target,0o700);
+    expect(inspectGrokBinary(file)).toBe("trusted");
+    expect(chooseGrokBinary({env:{HOME:home},config:null,existsSync:()=>true}).binary).toBe(file);
+    for (const mode of [0o720,0o702]) {
+      chmodSync(bin,mode);
+      expect(inspectGrokBinary(file)).toBe("untrusted");
+      expect(() => chooseGrokBinary({env:{HOME:home,PATH:bin},config:null,existsSync:()=>true})).toThrow("untrusted");
+    }
+    chmodSync(bin,0o700);
+    chmodSync(target,0o777);
+    expect(inspectGrokBinary(file)).toBe("untrusted");
+    expect(inspectGrokBinary(bin)).toBe("untrusted");
+  } finally { rmSync(home,{recursive:true,force:true}); }
 });

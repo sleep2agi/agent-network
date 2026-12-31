@@ -522,3 +522,18 @@ describe("#1611 显式代际按 PATH 顺序取可接受候选", () => {
     expect(st).toEqual({ cli: "found", command: "opencode", version: "1.18.1" });
   });
 });
+
+test("Grok readiness probes only the selected absolute candidate, without changing PATH", async () => {
+  const { requiredCliStatus } = await import("./runtime-readiness");
+  const env = {HOME:"/u",PATH:"/system"};
+  const probes: string[] = [];
+  const io = {
+    resolveOnPath: () => null, platform:"linux" as const,
+    inspectGrok: (p:string) => p.includes(".local") ? "untrusted" as const : "trusted" as const,
+    execVersion: async (p:string) => { probes.push(p); return {kind:"ok" as const,stdout:"1.0.24"}; },
+  };
+  for (const runtime of ["grok-build-acp","grok-build-cli"])
+    expect((await requiredCliStatus(runtime,env.PATH,env,io,100)).cli).toBe("found");
+  expect(probes).toEqual(["/u/.grok/bin/grok","/u/.grok/bin/grok"]);
+  expect(env.PATH).toBe("/system");
+});
