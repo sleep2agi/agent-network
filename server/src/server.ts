@@ -1,3 +1,4 @@
+import { federatedSend, startFederationMessaging } from "./federation-messaging.js";
 import { createFederationRouter } from "./federation-routes.js";
 import { createHash } from "node:crypto";
 import { existsSync, statfsSync } from "node:fs";
@@ -2644,6 +2645,7 @@ ensureSessionRequestsTable(db);   // #4821 只读 session 请求通道（daemon 
 ensureTenantQuotaSchema(db);      // #6952 幂等建空表（默认关零行为变化）
 ensureAuthIdentitiesSchema(db);   // #6949 幂等建双栈 user_identities 表（默认关零行为变化）
 const federationRouter = createFederationRouter(db, resolveToken);
+const federationMessages = startFederationMessaging();
 const externalAuthRouter = createExternalAuthRouter({ db, registrationClosed, logAudit, ...opts?.externalAuthDeps });
 const runCompleteStorageUpload = opts?.storageCompleteFn ?? completeStorageUpload;
 const guardNetworkSse = (req: Request, networkId: string | null | undefined): { ok: true; release?: () => void } | { ok: false; response: Response } => {
@@ -2778,6 +2780,10 @@ const served = Bun.serve({
       return new Response(null, { status: 204, headers: corsHeaders(req) });
     }
 
+    if (url.pathname === "/api/federation/v1/tasks" || url.pathname === "/api/federation/v1/replies") {
+      if (!federationMessages) return Response.json({ ok: false, error: "federation_messaging_disabled" }, { status: 503 });
+      return federationMessages.inbound(req, url);
+    }
     if (url.pathname === "/.well-known/anet-hub.json" || url.pathname.startsWith("/api/federation/")) {
       return withCors(req, await federationRouter(req, url, server?.requestIP?.(req)?.address));
     }
@@ -2841,9 +2847,6 @@ const served = Bun.serve({
         mcpInflightSettled = true;
         leaveMcpInflight();
       };
-      const transport = new WebStandardStreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-      });
       // 2026-10-01 —— /api/stats/routes 里 POST /mcp 是最大的一项(生产 15 req/s),但看不出是哪个工具。
       // 请求体我们自己读一次、解析一次,只取 method / params.name 做路由标签(mcpRouteLabel),
       // 解析结果作为 parsedBody 交给 transport,不重复解析。没有 Content-Length 或超过 MCP_LABEL_MAX_BYTES
@@ -2857,6 +2860,16 @@ const served = Bun.serve({
         }
         labelRoute(req, mcpParsedBody === undefined ? "?" : mcpRouteLabel(mcpParsedBody));
       }
+      // SSE returns before async tool completion. Wait for the remote ACK
+      // before returning this server to the pool, including unlabelled POSTs.
+      const call = (mcpParsedBody as any)?.params;
+      const transport = new WebStandardStreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: !!federationMessages && req.method === "POST" && (
+          !mcpParsedBody || Array.isArray(mcpParsedBody) ||
+          (call?.name === "send_task" && String(call.arguments?.alias).includes("@")) ||
+          ["send_reply", "send_peer_reply", "report_completion"].includes(call?.name)),
+      });
       // #478:tools/list 按调用者过滤;X-Anet-Tools: all / ?tools=all 时节点令牌也列出协议工具。
       // 复用池的键由这同一个对象生成（CREATE_SERVER_FIELDS = 全部字段，见 createServer 上方注释）。
       // 调用方 IP 不进池子的键（见 request-memo.ts setRequestClientIP），每个请求单独设置。
@@ -9907,6 +9920,14 @@ const served = Bun.serve({
           error: "network_id_required",
           message: "network_id is required when the user token has zero or multiple network memberships",
         }, { status: 400 })));
+      }
+      if (body.alias.includes("@")) {
+        if (voiceTask || replacement || !restAuth?.networkId || !canRestWriteNetwork(restAuth, taskNetId, isAdmin)) {
+          return reject(withCors(req, Response.json({ ok: false, error: "federation_denied" }, { status: 403 })));
+        }
+        const sent = await federatedSend(taskNetId, restAuth.tokenId, body);
+        const response = withCors(req, Response.json(sent, { status: typeof sent.status === "number" ? sent.status : 200 }));
+        return sent.ok ? response : reject(response);
       }
       // #1974 —— alias 不在请求的网络里、但在调用者**另一个**网络里(且唯一)⇒ 发到那儿去。
       // 客户端的 Agent 列表是跨网络的(/api/status?light=1 不带 network_id),发送却带着

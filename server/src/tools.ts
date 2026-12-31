@@ -1,3 +1,4 @@
+import { federatedReply, federatedSend } from "./federation-messaging.js";
 import { reportedOsUser } from "./os-user.js";
 import { allStatusScopeKey, cachedAllStatusBase, invalidateAllStatusCache, renderAllStatusFromSnapshot, rosterChanged } from "./all-status-cache.js";
 import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
@@ -1584,6 +1585,19 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         alias = actor.alias;
         executor = actor.principal.nodeId;
       }
+      // Match exact IDs first. Never let a remote description shadow a local task ID.
+      if (executor && !task.startsWith("fed_in_") && process.env.COMMHUB_FEDERATION_MESSAGING === "1"
+          && !db.get("SELECT 1 FROM tasks WHERE task_id=?1", task)) {
+        const matches = db.all<{ task_id: string }>(
+          `SELECT task_id FROM tasks WHERE network_id=?1 AND to_node_id=?2 AND content=?3
+           AND status IN ('delivered','acked','running') LIMIT 2`, effectiveNetId, executor, task);
+        if (matches.length === 1 && matches[0].task_id.startsWith("fed_in_")) task = matches[0].task_id;
+      }
+      if (/^fed_in_[0-9a-f]{64}$/.test(task)) {
+        const sent = await federatedReply(effectiveNetId, callerTokenIsNetwork ? callerTokenId : null, task, result, "replied");
+        if (!sent.ok) return { content: [{ type: "text" as const, text: JSON.stringify(sent) }] };
+        // Continue through local completion recording and session reset after ACK.
+      }
       const executorFilter = (args: unknown[]) => executor
         ? ` AND (to_node_id = ?${args.push(executor)} OR (to_node_id IS NULL AND to_name = ?${args.push(alias)}))`
         : "";
@@ -1622,7 +1636,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           // A completion described only by text must not close the newest queued copy.
           matchSql += executorFilter(matchParams);
           const matches = db.all<{ task_id: string }>(matchSql + " LIMIT 2", ...matchParams);
-          if (matches.length === 1) {
+          if (matches.length === 1 && !matches[0].task_id.startsWith("fed_in_")) {
             const match = matches[0];
             const matchUpdateParams: any[] = [result.slice(0, 4000), match.task_id];
             let matchUpdateSql = "UPDATE tasks SET status = 'replied', result = ?1, completed_at = datetime('now') WHERE task_id = ?2";
@@ -2511,6 +2525,12 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         if (sendDenied) return sendDenied;
       }
 
+      if (alias.includes("@")) {
+        const sent = await federatedSend(effectiveNetId, callerTokenIsNetwork ? callerTokenId : null,
+          { alias, task, priority, context, ttl_seconds, from: from_session, parent_task_id: parentIn, meta });
+        return { content: [{ type: "text" as const, text: JSON.stringify(sent) }] };
+      }
+
       // Resolve parent_task_id: explicit > inferred (caller's most recent
       // delivered inbox task). Inference is the safety net for when the LLM
       // forgets to pass parent_task_id.
@@ -3072,6 +3092,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             }),
           }],
         };
+      }
+      if (in_reply_to?.startsWith("fed_")) {
+        const sent = attachmentsResult.attachments.length ? { ok: false, error: "federation_text_only" }
+          : await federatedReply(effectiveNetId, callerTokenIsNetwork ? callerTokenId : null, in_reply_to, text, replyStatus, alias);
+        return { content: [{ type: "text" as const, text: JSON.stringify(sent) }] };
       }
       const mergedMeta = attachmentsResult.attachments.length
         ? { ...(meta && typeof meta === "object" ? meta : {}), attachments: attachmentsResult.attachments }
