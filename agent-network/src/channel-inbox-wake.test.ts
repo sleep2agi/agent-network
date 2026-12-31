@@ -137,6 +137,17 @@ describe("node-server wiring", () => {
     expect(src).toContain("const drainChannelInbox = createSingleFlight(");
   });
 
+  test("handleSSEEvent drains inbox on SSE connected catch-up and skips self-replies", () => {
+    const connectedBlock = handler.slice(handler.indexOf('event.type === "connected"'), handler.indexOf("return;", handler.indexOf('event.type === "connected"')));
+    expect(connectedBlock).toContain("void drainChannelInbox();");
+    expect(src).toContain("if (shouldSkipChannelSelfReply(msg, ALIAS))");
+  });
+
+  test("all three report_status payloads advertise peer_reply_inbox_capable in config_snapshot", () => {
+    const occurrences = src.match(/peer_reply_inbox_capable:\s*true as const/g) ?? [];
+    expect(occurrences).toHaveLength(3);
+  });
+
   test("main() starts the safety net with the env-configured period", () => {
     const main = src.slice(src.indexOf("async function main()"));
     expect(main).toContain("inboxPollIntervalMs(process.env.ANET_CHANNEL_INBOX_POLL_MS)");

@@ -233,10 +233,16 @@ export class CommHub extends EventEmitter {
               if (event.type === "connected") {
                 this.log("SSE connected");
                 this.emit("connected");
+                await this.processInbox();
                 continue;
               }
 
-              if (event.type === "new_task" || event.type === "new_message" || event.type === "broadcast") {
+              if (
+                event.type === "new_task"
+                || event.type === "new_message"
+                || event.type === "broadcast"
+                || event.type === "new_reply"
+              ) {
                 await this.processInbox();
               }
             } catch {

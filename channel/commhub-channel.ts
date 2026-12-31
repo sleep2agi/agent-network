@@ -368,9 +368,55 @@ async function connectSSE() {
   }
 }
 
+async function drainChannelInbox() {
+  const inbox = await callCommHub("get_inbox", {
+    alias: ALIAS,
+    limit: 5,
+  });
+
+  if (inbox?.ok && inbox.messages?.length > 0) {
+    for (const msg of inbox.messages) {
+      if (msg.type === "reply" && msg.from_session === ALIAS) {
+        log(`→ skip self-reply ${String(msg.id).slice(0, 8)} from ${ALIAS}; ack only`);
+        await callCommHub("ack_inbox", { alias: ALIAS, message_id: msg.id });
+        continue;
+      }
+      const msgType = typeof msg.type === "string" && msg.type.trim() ? msg.type.trim() : "task";
+      const meta: Record<string, string> = {
+        sender: msg.from_session || "hub",
+        sender_id: "commhub",
+        user: msg.from_session || "hub", // Claude Code 用 meta.user 显示 "commhub · {user}"
+        task_id: msg.id,
+        msg_type: msgType,
+        reply_expected: msgType === "reply" ? "false" : "true",
+        ...(msg.in_reply_to ? { in_reply_to: String(msg.in_reply_to) } : {}),
+        priority: msg.priority || "normal",
+      };
+      // V2: remember who sent this task so send_reply knows the target
+      taskOriginators.set(msg.id, msg.from_session || "hub");
+
+      await mcp.notification({
+        method: "notifications/claude/channel",
+        params: {
+          content: msg.content,
+          meta,
+        },
+      });
+
+      log(`→ injected ${msgType} ${msg.id.slice(0, 8)} from ${msg.from_session}: ${(msg.content as string).slice(0, 60)}`);
+
+      await callCommHub("ack_inbox", {
+        alias: ALIAS,
+        message_id: msg.id,
+      });
+    }
+  }
+}
+
 async function handleSSEEvent(event: any) {
   if (event.type === "connected") {
     log(`SSE connected as "${ALIAS}"`);
+    void drainChannelInbox().catch((e) => log(`connect catch-up drain failed: ${e}`));
     return;
   }
 
@@ -397,42 +443,9 @@ async function handleSSEEvent(event: any) {
     return;
   }
 
-  if (event.type === "new_task" || event.type === "broadcast") {
+  if (event.type === "new_task" || event.type === "broadcast" || event.type === "new_reply") {
     log(`← ${event.type}: inbox_count=${event.inbox_count} priority=${event.priority || "normal"}`);
-
-    const inbox = await callCommHub("get_inbox", {
-      alias: ALIAS,
-      limit: 5,
-    });
-
-    if (inbox?.ok && inbox.messages?.length > 0) {
-      for (const msg of inbox.messages) {
-        const meta: Record<string, string> = {
-          sender: msg.from_session || "hub",
-          sender_id: "commhub",
-          user: msg.from_session || "hub", // Claude Code 用 meta.user 显示 "commhub · {user}"
-          task_id: msg.id,
-          priority: msg.priority || "normal",
-        };
-        // V2: remember who sent this task so send_reply knows the target
-        taskOriginators.set(msg.id, msg.from_session || "hub");
-
-        await mcp.notification({
-          method: "notifications/claude/channel",
-          params: {
-            content: msg.content,
-            meta,
-          },
-        });
-
-        log(`→ injected task ${msg.id.slice(0, 8)} from ${msg.from_session}: ${(msg.content as string).slice(0, 60)}`);
-
-        await callCommHub("ack_inbox", {
-          alias: ALIAS,
-          message_id: msg.id,
-        });
-      }
-    }
+    await drainChannelInbox();
   }
 }
 
@@ -456,6 +469,7 @@ async function main() {
     tmux_name: TMUX_NAME || undefined,
     network_id: NETWORK_ID || undefined,
     node_id: NODE_CONFIG.node_id || undefined,
+    config_snapshot: { peer_reply_inbox_capable: true },
   })
     .then(() => log(`registered as "${ALIAS}" (${RESUME_ID.slice(0, 8)}) network=${NETWORK_ID || "global"}`))
     .catch((e) => log(`warning: could not register: ${e}`));
@@ -472,6 +486,8 @@ async function main() {
       project_dir: process.cwd(),
       tmux_name: TMUX_NAME || undefined,
       network_id: NETWORK_ID || undefined,
+      node_id: NODE_CONFIG.node_id || undefined,
+      config_snapshot: { peer_reply_inbox_capable: true },
     }).catch((e) => log(`heartbeat failed: ${e}`));
   }, 3 * 60 * 1000);
 

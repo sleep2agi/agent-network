@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { inboundChannelMeta } from "./channel-meta.js";
+import { inboundChannelMeta, shouldSkipChannelSelfReply } from "./channel-meta.js";
 
 // The row shape get_inbox actually returns (commhub-server 0.9.0-preview.29,
 // tools.ts: SELECT id, type, priority, content, context, from_session,
@@ -38,5 +38,20 @@ describe("inbound channel meta", () => {
     expect(m.sender_id).toBe("commhub");
     expect(m.user).toBe("node-b");
     expect(m.priority).toBe("high");
+    expect(m.msg_type).toBe("task");
+    expect(m.reply_expected).toBe("true");
+  });
+
+  test("marks type=reply rows as reply_expected=false with in_reply_to preserved", () => {
+    const m = inboundChannelMeta({ ...row, type: "reply", in_reply_to: "orig-task-9" });
+    expect(m.msg_type).toBe("reply");
+    expect(m.reply_expected).toBe("false");
+    expect(m.in_reply_to).toBe("orig-task-9");
+  });
+
+  test("shouldSkipChannelSelfReply skips only self-originated type=reply rows", () => {
+    expect(shouldSkipChannelSelfReply({ type: "reply", from_session: "node-a" }, "node-a")).toBe(true);
+    expect(shouldSkipChannelSelfReply({ type: "reply", from_session: "node-b" }, "node-a")).toBe(false);
+    expect(shouldSkipChannelSelfReply({ type: "task", from_session: "node-a" }, "node-a")).toBe(false);
   });
 });
