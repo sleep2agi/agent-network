@@ -672,6 +672,8 @@ export function codexAppServerThink(
     onActivity?: (event: CodexAppServerTaskActivity) => void;
     /** #6004 — real-time owned-turn thinking/text_delta/tool_start/tool_end stream for localStreamBus. */
     onLiveEvent?: (event: CodexAppServerLiveEvent) => void;
+    /** Local opt-in only. Never inferred from messages or Hub metadata. */
+    publicSummaryEnabled?: boolean;
     onQueueReceipt?: QueueReceiptSink;
     /** Exact body entered turn/start or turn/steer; FIFO admission is excluded. */
     onSubmitted?: (event: { taskId: string; turnId?: string; steered?: boolean }) => void;
@@ -735,10 +737,18 @@ export function codexAppServerThink(
     let toolsRan = false;
     let acceptedFollowUpInput = false;
     const sideEffectTurns = new Set<string>();
+    // Only task_started proves ownership. Activity, steer and resume are insufficient.
+    const currentThreadId = () => (typeof bridge.getThreadId === "function" ? bridge.getThreadId() : session.threadId) || "";
+    let summaryThreadId: string | undefined;
+    let summaryTurnId: string | undefined;
     const liveTracker = opts.onLiveEvent && typeof client?.on === "function"
       ? createCodexAppServerLiveStreamTracker({
-          threadId: () => (typeof bridge.getThreadId === "function" ? bridge.getThreadId() : session.threadId) || "",
+          threadId: currentThreadId,
           onEvent: opts.onLiveEvent,
+          publicSummary: opts.publicSummaryEnabled === true ? {
+            taskId: opts.taskId,
+            ownsTurn: id => id === summaryTurnId && currentThreadId() === summaryThreadId,
+          } : undefined,
         })
       : null;
     if (liveTracker && opts.resumeOwnedFollowUp?.ownerTurnId) {
@@ -747,6 +757,8 @@ export function codexAppServerThink(
     const clientLiveHandlers: Array<readonly [string, (params: unknown) => void]> = [];
     if (liveTracker) {
       for (const method of CODEX_APPSERVER_STREAM_METHODS) {
+        if (opts.publicSummaryEnabled === true &&
+          (method === "item/reasoning/textDelta" || method === "item/reasoning/delta")) continue;
         const handler = (params: unknown) => {
           try {
             liveTracker.handleNotification(method, params);
@@ -768,9 +780,12 @@ export function codexAppServerThink(
       liveTracker?.reset();
     };
     const humanOwnedTurn = opts.interactiveDashboardTask === true;
-    const onTurnRebound = (ev: { taskId?: string; toTurnId?: string }) => {
+    const onTurnRebound = (ev: { taskId?: string; fromTurnId?: string; toTurnId?: string }) => {
       if (ev.taskId !== opts.taskId || typeof ev.toTurnId !== "string") return;
       const previousTurnId = attemptTurnId;
+      if (summaryTurnId && summaryTurnId === previousTurnId && ev.fromTurnId === summaryTurnId) {
+        summaryTurnId = ev.toTurnId;
+      }
       attemptTurnId = ev.toTurnId;
       session.steerController?.rebindOwnedTurn(previousTurnId, ev.toTurnId, humanOwnedTurn);
       liveTracker?.bindTurn(ev.toTurnId);
@@ -863,6 +878,7 @@ export function codexAppServerThink(
       if (capacityDecision.action === "retry") {
         capacityRetrying = true;
         capacityRetries += 1;
+        summaryTurnId = undefined;
         liveTracker?.reset();
         pauseDeadlinesForCapacityWait();
         log(`[codex-app-server] model at capacity; retry ${capacityDecision.attempt}/${CAPACITY_RETRY_LIMIT} in ${capacityDecision.waitMs}ms; same model, deadlines paused`);
@@ -1001,10 +1017,17 @@ export function codexAppServerThink(
       if (ev.turnId === attemptTurnId) toolsRan = true;
     };
     const onStarted = (ev: { taskId: string; turnId: string; steered?: boolean }) => {
-      if (ev.taskId !== opts.taskId) return;
+      if (ev.taskId !== opts.taskId) {
+        if (ev.turnId === summaryTurnId) summaryTurnId = undefined;
+        return;
+      }
       if (ev.turnId !== attemptTurnId) {
         attemptTurnId = ev.turnId;
         toolsRan = sideEffectTurns.has(ev.turnId);
+      }
+      if (opts.publicSummaryEnabled === true) {
+        summaryThreadId = currentThreadId();
+        summaryTurnId = ev.steered === false && !opts.resumeOwnedFollowUp ? ev.turnId : undefined;
       }
       session.steerController?.noteOwnedTurnActive(ev.turnId, humanOwnedTurn);
       liveTracker?.bindTurn(ev.turnId);

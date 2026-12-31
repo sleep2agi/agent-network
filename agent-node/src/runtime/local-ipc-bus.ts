@@ -27,6 +27,7 @@ export type LocalIpcPhase =
   | "streaming";
 
 export type LocalIpcEventKind =
+  | "public_summary"
   | "phase"
   | "thinking"
   | "tool_start"
@@ -615,6 +616,7 @@ export function emitCodexEventToBus(
 
 /** 归一化实时流事件（供 OpenCode 共存与 Codex App-Server 复用）。 */
 export type LocalStreamLiveEvent =
+  | { kind: "public_summary"; source: "item/reasoning/summaryTextDelta"; taskId: string; text: string }
   | { kind: "thinking"; text: string }
   | { kind: "text_delta"; text: string }
   | { kind: "tool_start"; callId: string; name: string; summary?: string }
@@ -631,6 +633,13 @@ export function emitLiveStreamEventToBus(
 ): void {
   if (!ev || typeof ev !== "object") return;
   const subscribed = bus.hasSubscribers();
+  if (ev.kind === "public_summary") {
+    // Never inherit the bus's current task or accept an unlabelled summary.
+    if (ev.source !== "item/reasoning/summaryTextDelta" || !taskId?.trim() || ev.taskId !== taskId
+      || typeof ev.text !== "string" || !ev.text || !subscribed) return;
+    bus.emit("public_summary", { source: ev.source, text: ev.text }, taskId);
+    return;
+  }
   if (ev.kind === "thinking") {
     if (!ev.text) return;
     bus.emit("thinking", subscribed ? { text: ev.text } : MAPPER_EMPTY_DATA, taskId);
