@@ -31,6 +31,8 @@
 //   notify          V2 has no /tui/* routes (405) — informational messages
 //                   are logged only in this preview.
 
+import { setTimeout as sleep } from "node:timers/promises";
+import { redactUpstreamText } from "./redact-upstream-text";
 import { spawn } from "child_process";
 import { randomBytes } from "crypto";
 import { publishLaunchHealth, publishSharedLaunchHealth } from "./launcher-health";
@@ -46,7 +48,6 @@ import { join } from "path";
 import {
   OpenCodeCopresenceTimeoutError,
   OpenCodeModelNotConfiguredError,
-  appendBounded,
   fetchOpenCodeJson,
   normalizeNoticeSender,
   parseModelRef,
@@ -580,7 +581,8 @@ async function readEntriesWithHistorySlice(
     const remaining = queueDeadline - Date.now();
     if (remaining <= 0) return { after: null, historySlice: newerFirst.reverse(), truncated: true };
     const body = await fetchOpenCodeJson(url, password, path, {}, Math.min(historyReadTimeoutMs(), remaining));
-    const data: OpenCodeV2Entry[] = Array.isArray(body?.data) ? body.data : [];
+    if (!Array.isArray(body?.data)) throw Error("Invalid OpenCode v2 history response");
+    const data: OpenCodeV2Entry[] = body.data;
     for (let i = 0; i < data.length; i++) {
       const entry = data[i]!;
       if (entry?.id === messageId) {
@@ -615,7 +617,8 @@ async function readEntriesAfter(
 
 async function inboxHas(url: string, password: string, sessionId: string, messageId: string): Promise<boolean> {
   const body = await fetchOpenCodeJson(url, password, `/api/session/${sessionId}/inbox`, {}, 5_000);
-  return Array.isArray(body?.data) && body.data.some((entry: any) => entry?.id === messageId);
+  if (!Array.isArray(body?.data)) throw Error("Invalid OpenCode v2 inbox response");
+  return body.data.some((entry: any) => entry?.id === messageId);
 }
 
 export async function openVettedOpenCodeV2Copresence(
@@ -643,39 +646,79 @@ export async function openVettedOpenCodeV2Copresence(
       ...(opts.managedChildEnv ?? {}),
     } : {}),
   };
-  const child = shared ? undefined : spawn(opts.binary, backend.serveArgs({ hostname: "127.0.0.1", port: port! }), {
-    cwd: opts.cwd,
-    env: childEnv,
-    stdio: ["pipe", "pipe", "pipe"],
-    detached: process.platform === "linux",
-  });
-  let startupOutput = "";
-  child?.stdout.setEncoding("utf8");
-  child?.stderr.setEncoding("utf8");
-  child?.stdout.on("data", (chunk: string) => { startupOutput = appendBounded(startupOutput, chunk); });
-  child?.stderr.on("data", (chunk: string) => { startupOutput = appendBounded(startupOutput, chunk); });
-  if (child && !child.pid) throw new Error("OpenCode v2 serve spawn returned no pid");
-  const identity = child?.pid ? readLinuxProcessGroupIdentity(child.pid) : undefined;
-  if (child && process.platform === "linux" && (!identity || identity.pgrp !== child.pid)) {
-    try { child.kill("SIGKILL"); } catch {}
-    throw new Error("OpenCode v2 serve failed the detached process-group identity handshake");
+  const secrets = Object.entries(childEnv)
+    .filter(([key, value]) => value && /token|password|secret|api_?key|credential/i.test(key))
+    .map(([, value]) => value!);
+  function redact(line: string) {
+    for (const value of secrets) line = line.replaceAll(value, "***");
+    return redactUpstreamText(line
+      .replace(/(?:authorization|cookie|token|password|passwd|secret|api[_-]?key|credential)["']?\s*[:=].*/i, "[redacted]")
+      .replace(/\b(?:Bearer|Basic)\s+\S+|(?:atok_|ntok_)\S+/gi, "***"), 512);
   }
-  const managedServeRecord = child?.pid && !shared
-    ? registerManagedChild(opts.workDir, {
-        kind: "opencode-serve",
-        pid: child.pid,
-        detached: process.platform === "linux",
-        identity,
-        warn,
-      })
-    : null;
-  const clearManagedServe = () => {
-    if (managedServeRecord) {
-      unregisterManagedChild(opts.workDir, managedServeRecord.pid, managedServeRecord.startTicks, warn);
+
+  function startPrivateServe() {
+    const proc = spawn(opts.binary, backend!.serveArgs({ hostname: "127.0.0.1", port: port! }), {
+      cwd: opts.cwd, env: childEnv, stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform === "linux",
+    });
+    proc.once("error", (error) => warn(`[opencode-copresence] v2 serve error: ${redact(error.message)}`));
+    if (!proc.pid) throw new Error("OpenCode v2 serve spawn returned no pid");
+    const identity = readLinuxProcessGroupIdentity(proc.pid);
+    if (process.platform === "linux" && (!identity || identity.pgrp !== proc.pid)) {
+      try { proc.kill("SIGKILL"); } catch {}
+      throw new Error("OpenCode v2 serve failed the detached process-group identity handshake");
     }
-  };
+    const record = registerManagedChild(opts.workDir, {
+      kind: "opencode-serve", pid: proc.pid, detached: process.platform === "linux", identity, warn,
+    });
+    // Keep complete lines across stream chunks. Drop oversized lines in
+    // full so a credential suffix can never outlive its redaction prefix.
+    function capture(stream: typeof proc.stderr) {
+      const lines: string[] = [];
+      let partial = "";
+      let oversized = false;
+      stream.setEncoding("utf8").on("data", (chunk: string) => {
+        const parts = chunk.split("\n");
+        for (const [i, part] of parts.entries()) {
+          if (partial.length + part.length > 8192) oversized = true;
+          if (!oversized) partial += part;
+          if (i === parts.length - 1) break;
+          lines.push(oversized ? "[truncated]" : redact(partial.replace(/\r$/, "")));
+          if (lines.length > 20) lines.shift();
+          partial = "";
+          oversized = false;
+        }
+      });
+      return () => oversized || partial
+        ? [...lines.slice(-19), oversized ? "[truncated]" : redact(partial)] : lines;
+    }
+    const stdout = capture(proc.stdout);
+    const stderr = capture(proc.stderr);
+    const details = () => {
+      const hint = proc.signalCode === "SIGKILL" ? " (possible OOM / 疑似 OOM)" : "";
+      return `exitCode=${proc.exitCode} signalCode=${proc.signalCode}${hint} stderr=${JSON.stringify(stderr())}`;
+    };
+    let stopped = false;
+    const exited = () => proc.exitCode !== null || proc.signalCode !== null;
+    proc.once("exit", () => {
+      if (record) unregisterManagedChild(opts.workDir, record.pid, record.startTicks, warn);
+      if (!stopped && !closed) warn(`[opencode-copresence] v2 serve exited ${details()}`);
+    });
+    return {
+      proc, details, exited,
+      startupOutput: () => [...stdout(), ...stderr()].join("\n").slice(-1000),
+      async stop() {
+        if (stopped) return;
+        stopped = true;
+        if (identity) await stopProcessGroup(proc, identity);
+        else if (!exited()) try { proc.kill("SIGKILL"); } catch {}
+      },
+    };
+  }
 
   let closed = false;
+  let serve = shared ? undefined : startPrivateServe();
+  let child = serve?.proc;
   const closeAbort = new AbortController();
   // #3166 —— 从粘滞布尔改成时间戳（理由见 openCodeV2SessionAlive）
   let sharedDisconnectedAt: number | null = null;
@@ -804,16 +847,19 @@ export async function openVettedOpenCodeV2Copresence(
         attachScriptWritten = true;
       }
     }
-    if (!windows) try {
-      writeOpenCodeV2CatalogEndpoint(opts.workDir, {
-        url,
-        authorization: `Basic ${Buffer.from(`${USERNAME}:${password}`).toString("base64")}`,
-        directory: resolve(opts.cwd),
-      });
-      catalogEndpointWritten = true;
-    } catch {
-      warn("[opencode-copresence] v2 catalog endpoint was not recorded");
+    function publishCatalog() {
+      if (!windows) try {
+        writeOpenCodeV2CatalogEndpoint(opts.workDir, {
+          url,
+          authorization: `Basic ${Buffer.from(`${USERNAME}:${password}`).toString("base64")}`,
+          directory: resolve(opts.cwd),
+        });
+        catalogEndpointWritten = true;
+      } catch {
+        warn("[opencode-copresence] v2 catalog endpoint was not recorded");
+      }
     }
+    publishCatalog();
     if (sessionId) {
       log(`[opencode-copresence] v2 ${shared ? "shared" : "private"} ready version=${version} session=${sessionId.slice(0, 12)} attach=${
         windows ? `opencode ${backend.attachArgs({ url, sessionId, cwd: opts.cwd }).join(" ")}` : attachScriptPath}`);
@@ -959,6 +1005,62 @@ export async function openVettedOpenCodeV2Copresence(
       try { return await deferredSessionOpening; }
       finally { deferredSessionOpening = null; }
     };
+    // Only a fully vetted generation can start another recovery. Rapid deaths
+    // after readiness share the same budget, including crashes while idle.
+    let recovery: Promise<void> | undefined;
+    let exhausted = false;
+    const restartDelays = [250, 500, 1000];
+    let attempts = 0;
+    function supervise(current: NonNullable<typeof serve>) {
+      const readyAt = Date.now();
+      const restart = () => {
+        if (closed || serve !== current) return;
+        clearLaunchHealth();
+        clearCatalogEndpoint();
+        if (Date.now() - readyAt >= 60_000) attempts = 0;
+        recovery = recover().finally(() => { recovery = undefined; });
+      };
+      if (current.exited()) restart();
+      else current.proc.once("exit", restart);
+    }
+    async function recover() {
+      while (!closed && attempts < restartDelays.length) {
+        const delay = restartDelays[attempts++];
+        warn(`[opencode-copresence] v2 serve restart ${attempts}/${restartDelays.length} in ${delay}ms`);
+        await sleep(delay, undefined, { signal: closeAbort.signal }).catch(() => {});
+        if (closed) return;
+        try {
+          await serve!.stop();
+          if (closed) return;
+          const next = startPrivateServe();
+          serve = next;
+          child = next.proc;
+          const timeout = opts.startupTimeoutMs ?? 20_000;
+          const info = await waitForV2Health(child, url, password, timeout);
+          if (info.version !== version || (ownedTestBuild && !await isOwnedTestBuild({
+            version, serverPid: info.pid, childPid: child.pid,
+          }))) throw Error("unexpected OpenCode build");
+          if (JSON.parse(childEnv.OPENCODE_CONFIG_CONTENT ?? "{}").mcp?.servers?.commhub) {
+            await waitForOpenCodeV2Commhub(url, password, timeout, () => !closed && !next.exited());
+          }
+          if (sessionId) await resumeV2Session({ sessionId, directory, request: scopedRequest });
+          if (closed) return;
+          if (next.exited()) throw Error("serve exited during recovery");
+          if (sessionId) clearLaunchHealth = publishLaunchHealth(opts.workDir, sessionId, child.pid!);
+          publishCatalog();
+          supervise(next);
+          log(`[opencode-copresence] v2 serve recovered session=${sessionId}`);
+          return;
+        } catch (error) {
+          if (closed) return;
+          warn(`[opencode-copresence] v2 restart failed: ${redact(String(error))}`);
+        }
+      }
+      exhausted = true;
+      warn("[opencode-copresence] v2 serve restart limit reached");
+      await serve?.stop().catch(() => {});
+    }
+
     let backgroundControlCache: ReturnType<typeof createSessionBackgroundControl> | undefined;
     const session: OpenCodeCopresenceSession = {
       url,
@@ -993,6 +1095,9 @@ export async function openVettedOpenCodeV2Copresence(
         } catch { return undefined; }
       },
       get isRunning() {
+        if (exhausted) return false;
+        // Keep the CLI from disposing this session and opening a second private serve.
+        if (recovery) return !closed;
         return openCodeV2SessionAlive({
           closed,
           disconnectedAt: sharedDisconnectedAt,
@@ -1001,7 +1106,7 @@ export async function openVettedOpenCodeV2Copresence(
         });
       },
       async admissionState() {
-        if (inFlight) return "busy";
+        if (inFlight || recovery) return "busy";
         if (!sessionId) return session.isRunning ? "idle" : "unknown";
         const state = await v2Admission(sessionId, scopedRequest);
         return !session.isRunning ? "unknown" : inFlight ? "busy" : state;
@@ -1022,7 +1127,7 @@ export async function openVettedOpenCodeV2Copresence(
         const text = prompt.trim();
         if (!text) throw new Error("steer needs a non-empty instruction");
         const turn = livePrompt;
-        if (!sessionId || !session.isRunning || !turn || !sender || turn.sender !== sender || turn.posting) return false;
+        if (recovery || !sessionId || !session.isRunning || !turn || !sender || turn.sender !== sender || turn.posting) return false;
         // A queued Hub prompt may still be waiting behind a human at the TUI.
         // Confirm the native turn and its most recent user entry before writing.
         const active = await scopedRequest("/api/session/active");
@@ -1030,7 +1135,7 @@ export async function openVettedOpenCodeV2Copresence(
         const page = await scopedRequest(`/api/session/${sessionId}/message?order=desc&limit=${HISTORY_PAGE_LIMIT}`);
         const owner = page?.data?.find((row: OpenCodeV2Entry) => row.type === "user" || row.type === "idle");
         if (owner?.type !== "user" || (owner.id !== turn.id && !turn.steers.has(owner.id))) return false;
-        if (turn !== livePrompt || !session.isRunning || turn.posting) return false;
+        if (recovery || turn !== livePrompt || !session.isRunning || turn.posting) return false;
         turn.posting = true;
         try {
           const accepted = await scopedRequest(`/api/session/${sessionId}/prompt`, {
@@ -1149,7 +1254,7 @@ export async function openVettedOpenCodeV2Copresence(
         return session.setSelectedVariant!(variant, modelRef);
       },
       async setSelectedVariant(variant: string | null, modelRef?: string) {
-        if (!session.isRunning) throw new Error("OpenCode copresence server is not running");
+        if (recovery || !session.isRunning) throw new Error("OpenCode copresence server is not running");
         if (variantSwitching) throw new Error("variant_busy (concurrent selection)");
         const target = modelRef === undefined ? undefined : parseModelRef(modelRef);
         if (modelRef !== undefined && (!target || modelRef !== `${target.providerID}/${target.modelID}` || modelRef.includes("#"))) throw new Error("variant_invalid model reference");
@@ -1205,7 +1310,7 @@ export async function openVettedOpenCodeV2Copresence(
         } finally { variantSwitching = false; }
       },
       async setSelectedModel(modelRef: string) {
-        if (!session.isRunning) throw new Error("OpenCode copresence server is not running");
+        if (recovery || !session.isRunning) throw new Error("OpenCode copresence server is not running");
         const parsed = parseModelRef(modelRef);
         if (!parsed || modelRef !== `${parsed.providerID}/${parsed.modelID}`) {
           throw new Error("OpenCode model must use provider/model form");
@@ -1233,7 +1338,7 @@ export async function openVettedOpenCodeV2Copresence(
         }
       },
       async notify(message: string, _timeoutMs?: number, sender?: string) {
-        if (!session.isRunning) throw new Error("OpenCode copresence server is not running");
+        if (recovery || !session.isRunning) throw new Error("OpenCode copresence server is not running");
         // V2 has no TUI toast route. Logging (and resolving, so the message is
         // acked instead of retried forever) is the preview behaviour.
         if (!notifyWarned) {
@@ -1245,7 +1350,8 @@ export async function openVettedOpenCodeV2Copresence(
       },
       submit(prompt, timeoutMs = OPENCODE_DEFAULT_TASK_TIMEOUT_MS, sender, evidence) {
         const operation = queue.then(async () => {
-          if (!session.isRunning) throw new Error("OpenCode copresence server is not running");
+          if (recovery) await recovery;
+          if (recovery || !session.isRunning) throw new Error("OpenCode copresence server is not running");
           if (!sessionId) throw new OpenCodeModelNotConfiguredError();
           const budgetMs = timeoutMs > 0 ? timeoutMs : 0;
           const admissionMs = admissionBudgetFor(budgetMs, resolveAdmissionCapMs({
@@ -1267,6 +1373,11 @@ export async function openVettedOpenCodeV2Copresence(
           // "queue", never the default "steer": a human turn in progress
           // finishes first and our prompt starts its own segment.
           capacityAttempts: for (;;) {
+          const origin = serve;
+          const interrupted = () => !!origin && (origin !== serve || origin.exited());
+          const failure = (reason: string) => new Error(
+            `OpenCode v2 serve exited while the network turn was pending: ${origin?.details()}; ${reason}; prompt not replayed`,
+          );
           const needSseTap = Boolean(liveTracker || brokerHook);
           const sseAbort = needSseTap ? new AbortController() : null;
           let preSubmitEvents: unknown[] | null = liveTracker ? [] : null;
@@ -1293,10 +1404,14 @@ export async function openVettedOpenCodeV2Copresence(
             }
           }
           try {
+          if (interrupted()) throw failure("prompt not submitted");
           const accepted = await fetchOpenCodeJson(url, password, `/api/session/${sessionId}/prompt`, {
             method: "POST",
             body: JSON.stringify({ text: visiblePrompt, delivery: "queue" }),
-          }, 30_000);
+          }, 30_000).catch(error => {
+            if (interrupted()) throw failure("submission status unknown");
+            throw error;
+          });
           const messageId = accepted?.data?.id;
           if (typeof messageId !== "string" || !/^msg_[A-Za-z0-9]+$/.test(messageId)) {
             throw new Error("OpenCode v2 prompt returned no message id");
@@ -1326,7 +1441,36 @@ export async function openVettedOpenCodeV2Copresence(
           const withdraw = () => fetchOpenCodeJson(url, password, `/api/session/${sessionId}/inbox/${messageId}`, {
             method: "DELETE",
           }, 5_000).then(() => true, () => false);
-          while (window.pending()) {
+          while (window.pending() || interrupted()) {
+            if (interrupted()) {
+              if (recovery) await recovery;
+              if (closed || !session.isRunning) throw failure("recovery unavailable or restart limit reached");
+              const read = await readEntriesWithHistorySlice(url, password, sessionId, messageId, Date.now() + 10_000)
+                .catch(() => { throw failure("history unavailable; verify before retry"); });
+              if (read.truncated) throw failure("history incomplete; verify before retry");
+              const rows = read.after;
+              if (rows) {
+                if (!delivered) evidence?.onConsumed?.();
+                const verdict = openCodeV2TurnVerdict(afterOwnedSteers(rows, turn.steers));
+                if (turn.posting) throw failure("steer status unknown; verify before retry");
+                if (verdict.state === "done" && verdict.assistants.length) {
+                  // Do not enter the capacity retry path during recovery.
+                  try {
+                    const outcome = openCodeV2Outcome(verdict, messageId);
+                    return { replyText: outcome.replyText, stdout: JSON.stringify(rows) };
+                  } catch (error) {
+                    if (error instanceof Error) error.message = failure(redact(error.message)).message;
+                    throw error;
+                  }
+                }
+                if (rows.some(entry => entry.type === "assistant" && entry.content?.some(part => isOpencodeSideEffectPart(part?.type)))) {
+                  throw failure("partial tool execution; verify side effects before retry");
+                }
+              } else if (await inboxHas(url, password, sessionId, messageId).catch(() => true)) {
+                throw failure("prompt may still be queued; verify before retry");
+              }
+              throw failure(`messageId=${messageId} incomplete; safe to retry after checking for partial side effects`);
+            }
             if (!session.isRunning) throw new Error("OpenCode v2 serve exited while the network turn was pending");
             let after: OpenCodeV2Entry[] | null = null;
             let historySlice: OpenCodeV2Entry[] | null = null;
@@ -1344,6 +1488,7 @@ export async function openVettedOpenCodeV2Copresence(
                 warn(`[opencode-copresence] v2 history read failed (will retry, #${readFailures}): ${error?.message ?? error}`);
               }
             }
+            if (interrupted()) continue;
             if (historySlice) {
               // Feed the real chronological history slice (never synthesize a
               // fake user anchor): while still queued this poisons observed
@@ -1385,6 +1530,7 @@ export async function openVettedOpenCodeV2Copresence(
                         sleep: evidence?.capacityRetrySleep,
                         onRetry: evidence?.onCapacityRetry,
                       });
+                      if (interrupted()) throw failure("capacity retry cancelled");
                       continue capacityAttempts;
                     }
                     warn(`[opencode-copresence] provider error for this turn: ${error.upstreamName}: ${error.upstreamMessage}`);
@@ -1412,6 +1558,7 @@ export async function openVettedOpenCodeV2Copresence(
                 queued = await inboxHas(url, password, sessionId, messageId);
                 known = true;
               } catch {}
+              if (interrupted()) continue;
               // 只有**确认读到**才算「见过」；读失败仍然保守当作还在队列（不改原有行为）。
               if (known && queued) everQueued = true;
               if (Date.now() >= queueDeadline) {
@@ -1597,27 +1744,19 @@ export async function openVettedOpenCodeV2Copresence(
         bridgeClaim?.release();
         stopRecordedAttach(opts.workDir, { restart: mode?.restart === true, log, warn, tmux: opts.tmuxRunner });
         rmSync(attachScriptPath, { force: true });
-        if (identity) await stopProcessGroup(child as any, identity);
-        else if (child) try { child.kill("SIGKILL"); } catch {}
-        clearManagedServe();
+        await serve?.stop();
       },
     };
-    child?.once("exit", (code, signal) => {
-      clearLaunchHealth();
-      clearCatalogEndpoint();
-      clearManagedServe();
-      if (!closed) warn(`[opencode-copresence] v2 serve exited code=${code} signal=${signal}; next task must reopen`);
-    });
+    if (serve) supervise(serve);
     return session;
   } catch (error) {
     clearLaunchHealth();
     if (catalogEndpointWritten) clearCatalogEndpoint();
     if (attachScriptWritten) rmSync(attachScriptPath, { force: true });
-    if (identity) await stopProcessGroup(child as any, identity).catch(() => {});
-    else if (child) try { child.kill("SIGKILL"); } catch {}
-    clearManagedServe();
+    if (serve?.exited() && error instanceof Error) error.message += `: ${serve.details()}`;
+    await serve?.stop().catch(() => {});
     throw Object.assign(error instanceof Error ? error : new Error(String(error)), {
-      startupOutput: startupOutput.slice(-1_000),
+      startupOutput: serve?.startupOutput() ?? "",
     });
   }
 }

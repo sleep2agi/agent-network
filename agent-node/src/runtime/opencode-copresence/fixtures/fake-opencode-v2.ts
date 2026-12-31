@@ -14,7 +14,7 @@
 // stays flat. `export {}` keeps this a module: as a global script the `const`
 // would declare `Bun` for every file and hide their real TS2868 errors.
 export {};
-import { appendFileSync, existsSync, readFileSync } from "fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 const Bun: any = (globalThis as any).Bun;
 
@@ -30,6 +30,15 @@ const expectedAuth = `Basic ${Buffer.from(`opencode:${password}`).toString("base
 
 type Entry = Record<string, any>;
 const sessions = new Map<string, { entries: Entry[]; inbox: Entry[]; running: boolean; steer: string[]; location?: unknown; model?: any }>();
+// Recovery tests persist the exact session across a real process death.
+const crash = process.env.TEST_V2_CRASH;
+const snapshot = join(process.cwd(), "v2-test-session.json");
+const restored = crash && existsSync(snapshot);
+if (restored) {
+  if (crash === "exhaust") process.exit(42);
+  const [sid, state] = JSON.parse(readFileSync(snapshot, "utf8"));
+  sessions.set(sid, state);
+}
 let counter = 0;
 const id = (prefix: string) => `${prefix}_${Date.now().toString(16)}${(++counter).toString().padStart(6, "0")}Fk`;
 
@@ -169,6 +178,22 @@ Bun.serve({
       const body: any = await request.json();
       if (body.delivery !== "queue") return json({ error: "this fake only models delivery=queue for network prompts" }, 400);
       const entry = { id: id("msg"), type: "user", payload: { text: body.text }, delivery: "queue" };
+      if (crash && !existsSync(snapshot)) {
+        if (crash === "queued") s.inbox.push(entry);
+        else s.entries.push({ id: entry.id, type: "user", text: body.text });
+        if (crash === "done") {
+          s.entries.push({ id: id("msg"), type: "assistant", content: [{ type: "text", text: "PERSISTED" }], finish: "stop" });
+          s.entries.push({ id: id("msg"), type: "idle", outcome: "succeeded" });
+        }
+        writeFileSync(snapshot, JSON.stringify([m![1], s]));
+        for (let i = 1; i <= 21; i++) console.error("diagnostic-" + i);
+        console.error("Authorization: Bearer synthetic-sensitive");
+        console.error("api_key=synthetic-sensitive");
+        console.error("private " + password);
+        console.error("last diagnostic");
+        setTimeout(() => process.kill(process.pid, "SIGKILL"), 40);
+        return json({ data: entry });
+      }
       s.inbox.push(entry);
       queueMicrotask(() => { void run(m![1]); });
       return json({ data: entry });
@@ -182,6 +207,8 @@ Bun.serve({
       return new Response(null, { status: 204 });
     }
     if (kind === "message" && request.method === "GET") {
+      if (crash === "unreadable" && restored) return json({}, 503);
+      if (crash && !restored) return new Promise<Response>(() => {});
       if (url.searchParams.has("cursor") && url.searchParams.has("order")) {
         return json({ name: "InvalidRequestError", message: "cursor cannot be combined with order" }, 400);
       }
