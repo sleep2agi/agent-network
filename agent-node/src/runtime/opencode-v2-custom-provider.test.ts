@@ -448,6 +448,28 @@ describe("#6075 mapHubProviderToOpenCodeV2Custom lossless mapping & runtime wiri
       }
 
       // End-to-end compatibility check against `wireOpenCodeV2NativeProviders`!
+      // Both with configEnvKeys/parentEnv AND real-world zero-configEnvKeys mode
+      // where credentials live solely in `0600` `<workDir>/.env` (#7040).
+      const childEnvFromDotEnv: NodeJS.ProcessEnv = {
+        OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { "*": "allow" } }),
+      };
+      const wiredFromDotEnv = wireOpenCodeV2NativeProviders(childEnvFromDotEnv, {
+        workDir: dir,
+        parentEnv: {},
+        configEnvKeys: [],
+      });
+      expect(wiredFromDotEnv.wiredProviders.sort()).toEqual(["corp-chat", "corp-claude", "corp-responses"]);
+      expect(wiredFromDotEnv.skippedProviders).toEqual([]);
+      expect(wiredFromDotEnv.declaredCredentialEnvNames).toEqual([
+        "CORP_CLAUDE_KEY",
+        "CORP_RESPONSES_KEY",
+        "CUSTOM_CORP_CHAT_API_KEY",
+      ]);
+      expect(childEnvFromDotEnv.CORP_RESPONSES_KEY).toBe("sk-hub-responses-secret-111");
+      expect(childEnvFromDotEnv.CUSTOM_CORP_CHAT_API_KEY).toBe("sk-hub-chat-secret-222");
+      expect(childEnvFromDotEnv.CORP_CLAUDE_KEY).toBe("sk-hub-claude-secret-333");
+      expect(childEnvFromDotEnv.OPENCODE_CONFIG_CONTENT).not.toContain("sk-hub-");
+
       const childEnv: NodeJS.ProcessEnv = { OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { "*": "allow" } }) };
       const wired = wireOpenCodeV2NativeProviders(childEnv, {
         workDir: dir,

@@ -257,7 +257,7 @@ function assertNoSymlinkAncestors(workDir: string, targetPath: string): void {
   }
 }
 
-function readStrictPrivateFile(
+export function readStrictPrivateFile(
   workDir: string,
   filePath: string,
   label: string,
@@ -324,28 +324,70 @@ function writeStrictPrivateFileAtomic(
 }
 
 /** Parse simple KEY=VALUE lines from node `.env`. Values are never logged or returned. */
-function parseDotEnv(raw: string | undefined): Map<string, string> {
+function parseDotEnv(
+  raw: string | undefined,
+  opts: { strictKeys?: boolean } = {},
+): Map<string, string> {
   const map = new Map<string, string>();
   if (!raw) return map;
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
     const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
+    if (eq <= 0) {
+      if (opts.strictKeys) {
+        throw new OpenCodeV2CustomProviderError("invalid_env_name", ".env contains an invalid entry");
+      }
+      continue;
+    }
     let key = trimmed.slice(0, eq).trim();
-    if (key.startsWith("export ")) key = key.slice(7).trim();
-    if (!ENV_NAME_RE.test(key)) continue;
+    if (/^export\s+/.test(key)) key = key.replace(/^export\s+/, "").trim();
+    if (opts.strictKeys) {
+      assertValidCustomEnvName(key);
+    } else if (!ENV_NAME_RE.test(key)) {
+      continue;
+    }
     let val = trimmed.slice(eq + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+    if (
+      val.length >= 2 &&
+      ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+    ) {
       try {
         val = val.startsWith('"') ? JSON.parse(val) : val.slice(1, -1);
       } catch {
         val = val.slice(1, -1);
       }
     }
+    if (opts.strictKeys && /[\r\n\u0000]/.test(val)) {
+      throw new OpenCodeV2CustomProviderError(
+        "invalid_api_key",
+        `.env entry ${key} contains disallowed control characters`,
+      );
+    }
     map.set(key, val);
   }
   return map;
+}
+
+/**
+ * Strictly read `<workDir>/.config/opencode/opencode.json` using fail-closed
+ * 0600 / non-symlink / same-owner validation. Returns `undefined` if missing.
+ */
+export function readStrictOpenCodeV2Config(workDir: string): string | undefined {
+  const dir = assertWorkDir(workDir);
+  return readStrictPrivateFile(dir, openCodeV2ConfigPath(dir), "opencode.json");
+}
+
+/**
+ * Strictly read and validate `<workDir>/.env` using fail-closed 0600 /
+ * non-symlink / same-owner validation and strict env key checks (rejecting
+ * malformed names, reserved keys, and `ANET_`/`COMMHUB_`/`OPENCODE_` prefixes).
+ * Returns an empty map when `<workDir>/.env` does not exist.
+ */
+export function readStrictOpenCodeV2DotEnv(workDir: string): Map<string, string> {
+  const dir = assertWorkDir(workDir);
+  const raw = readStrictPrivateFile(dir, openCodeV2DotEnvPath(dir), ".env");
+  return parseDotEnv(raw, { strictKeys: true });
 }
 
 function formatDotEnvValue(value: string): string {
