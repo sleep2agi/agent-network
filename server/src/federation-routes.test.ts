@@ -77,7 +77,8 @@ beforeAll(async () => {
   servers.push(hub);
   port = hub.port!;
   rightDb.exec(FEDERATION_SCHEMA_SQL);
-  rightDb.exec(`CREATE TABLE networks(network_id TEXT PRIMARY KEY);
+  rightDb.exec(`CREATE TABLE audit_log(action TEXT,target_type TEXT,target_id TEXT,detail TEXT,network_id TEXT);
+    CREATE TABLE networks(network_id TEXT PRIMARY KEY);
     CREATE TABLE users(user_id TEXT, role TEXT);
     CREATE TABLE network_members(user_id TEXT, network_id TEXT, role TEXT);`);
   rightDb.run("INSERT INTO users VALUES (?1,'user')", [account.user!.user_id]);
@@ -154,19 +155,28 @@ test("bilateral challenge, independent pin, single use, route scoping and explic
   expect((await api(b, "/api/federation/handshake", "", "POST", replay)).status).toBe(409);
   const path = peers + "/" + r.data.peer_id;
   const permit = { direction: "inbound", exposed_aliases: ["local"] };
-  expect((await api(port, path, member, "DELETE")).status).toBe(403);
-  expect((await api(port, path + "/routes", member, "PUT", { ...permit, network_id: other })).status).toBe(403);
+  const hidden = await api(port, path, member, "DELETE");
+  expect(hidden.status).toBe(404);
+  expect(hidden).toEqual(await api(port, peers+"/unknown", member, "DELETE"));
+  expect((await api(port, path + "/routes", member, "PUT", { ...permit, network_id: other })).status).toBe(404);
   expect((await api(port, path + "/routes", admin, "PUT", { ...permit, exposed_aliases: ["foreign"] })).status).toBe(400);
   expect((await api(port, path + "/routes", admin, "PUT", permit)).status).toBe(200);
   expect((await api(port, path + "/routes", owner, "PUT", { direction: "outbound", allowed_senders: ["local"] })).status).toBe(200);
   expect((await list())[0].routes.length).toBe(2);
+  db.run("INSERT INTO federation_deliveries(task_id,peer_id,network_id,direction,origin_task_id,request_hash,visited) VALUES ('cleanup',?1,?2,'inbound','id','hash','[]')",[r.data.peer_id,network]);
   for (const status of ["suspended","active","revoked"]) {
     expect((await api(port, path, owner, "PATCH", { status })).status).toBe(200);
     expect((await list())[0].routes.length).toBe(status === "active" ? 2 : 0);
   }
   expect(db.get("SELECT 1 FROM federation_routes")).toBeNull();
+  expect(db.get("SELECT 1 FROM federation_deliveries")).toBeNull();
   expect((await api(port, path, owner, "PATCH", { status: "active" })).status).toBe(409);
   expect((await api(port, path, owner, "DELETE")).status).toBe(200);
+  const logs = db.all<{action:string;detail:string}>("SELECT action,detail FROM audit_log WHERE target_type='federation'");
+  for (const op of ["accept","routes","suspended","active","revoked","delete"]) {
+    expect(logs.some(l=>l.action==="federation."+op && JSON.parse(l.detail).result==="ok")).toBe(true);
+  }
+  expect(JSON.stringify(logs).includes(data.code)).toBe(false);
   expect((await accept(data)).status).not.toBe(200);
   expect((await list()).length).toBe(0);
   expect((await api(b, peers + "/" + (await api(a, discover)).data.hub_id, owner, "DELETE")).status).toBe(200);
@@ -188,6 +198,9 @@ test("rotation requires two fresh proofs over the same deadline, keys are unique
     expect((await patch(change)).status).not.toBe(200);
   }
   expect((await patch({})).status).toBe(200);
+  const rotations = db.all<{detail:string}>("SELECT detail FROM audit_log WHERE action='federation.rotate'");
+  expect(rotations.some(r=>JSON.parse(r.detail).result==="ok")).toBe(true);
+  expect(rotations.some(r=>r.detail.includes(next.publicKey) || r.detail.includes(rotation.old_proof.signature))).toBe(false);
   expect((await patch({})).status).not.toBe(200);
   expect((await list())[0].key_id).toBe(next.keyId);
   expect((await list())[0].previous_public_key).toBe(old.publicKey);
@@ -260,4 +273,47 @@ test("withdrawn manager authority cannot redeem an outstanding invitation", asyn
     expect(rightDb.get("SELECT 1 FROM hub_peers")).toBeNull();
   } finally { rightDb.run("UPDATE network_members SET role='owner'"); }
   expect((await accept(data)).status).toBe(200);
+});
+
+test("discovery has its own socket bucket and never caches", async () => {
+  const handler = createFederationRouter(db,resolveToken,exchange);
+  const url = new URL(left+discover);
+  for(let i=0;i<=60;i++) {
+    const r = await handler(new Request(url,{headers:{"X-Forwarded-For":"192.0.2."+i}}),url,"192.0.2.1");
+    expect(r.status).toBe(i===60 ? 429 : 200);
+    expect(r.headers.get("cache-control")).toBe("no-store");
+  }
+  expect((await handler(new Request(url),url,"192.0.2.2")).status).toBe(200);
+});
+
+test("canonical ASCII names and database uniqueness apply on both sides",async () => {
+  const data = await invite();
+  const peer_fingerprint = data.fingerprint;
+  for (const peer_name of ["Hub","аbc","_bad","a@b","a b","a".repeat(64)]) {
+    expect((await api(port,invites,owner,"POST",{peer_name,peer_fingerprint})).status).toBe(400);
+    expect((await accept({...data,peer_name})).status).toBe(400);
+  }
+  const accepted = await accept({...data,peer_name:"right.1-x_y"});
+  expect(accepted.status).toBe(200);
+  const k = generateHubIdentity();
+  expect(()=>db.run(`INSERT INTO hub_peers(peer_hub_id,peer_name,base_url,public_key,key_id)
+    VALUES (?1,'RIGHT.1-X_Y','https://unique.example',?2,?3)`,[k.hubId,k.publicKey,k.keyId])).toThrow();
+  const id = accepted.data.peer_id;
+  db.run("INSERT INTO federation_deliveries(task_id,peer_id,network_id,direction,origin_task_id,request_hash,visited) VALUES ('del',?1,?2,'outbound','id','hash','[]')",[id,network]);
+  expect((await api(port,peers+"/"+id,owner,"DELETE")).status).toBe(200);
+  expect(db.get("SELECT 1 FROM federation_deliveries WHERE task_id='del'")).toBeNull();
+  for (const [store,action] of [[db,"invite"],[rightDb,"claim"]] as const) {
+    const rows = store.all<{detail:string}>("SELECT detail FROM audit_log WHERE action=?1", "federation."+action);
+    expect(rows.some(r=>JSON.parse(r.detail).result==="ok")).toBe(true);
+    expect(rows.some(r=>r.detail.includes(data.code) || r.detail.includes(data.fingerprint))).toBe(false);
+  }
+});
+
+test("federation headers never authorize local management or MCP calls",async () => {
+  for (const path of ["/api/providers","/api/secrets","/api/federation/invites","/api/nodes/local/rules","/mcp"]) {
+    const r = await fetch("http://127.0.0.1:"+port+path,{method:"POST",headers:{"X-Anet-Hub":"external",
+      "X-Anet-Signature":"invalid",Authorization:"Bearer "+owner},body:"{}"});
+    expect(r.status).toBe(403);
+    expect(await r.json()).toEqual({ok:false,error:"federation_denied"});
+  }
 });

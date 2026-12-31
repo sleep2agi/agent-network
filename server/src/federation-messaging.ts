@@ -1,3 +1,4 @@
+import { canonicalPeerName, externalText, FederationAudit, socketLimit } from "./federation-security";
 // RFC-044 PR3. The wire carries text, never arbitrary local metadata or credentials.
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod/v4";
@@ -41,7 +42,7 @@ function failure(e: unknown) {
 function peer(value: string, byName = false, lock = false): Peer {
   const row = db.get<Peer>(`SELECT * FROM hub_peers WHERE ${byName ? "peer_name" : "peer_hub_id"}=?1 AND status='active'` +
     (lock && db.dialect === "postgres" ? " FOR UPDATE" : ""), value);
-  if (!row || federationFingerprint(row.public_key) !== row.key_id || !checkNetworkNotFrozen(db, row.management_network_id).ok) deny();
+  if (!row || !canonicalPeerName.test(row.peer_name) || federationFingerprint(row.public_key) !== row.key_id || !checkNetworkNotFrozen(db, row.management_network_id).ok) deny();
   return row;
 }
 function authorize(p: Peer, local: string, inbound: boolean) {
@@ -93,6 +94,8 @@ function receive(p: Peer, w: Wire, reply: boolean, hash: string) {
   const net = p.management_network_id, id = reply ? w.remote_task_id : "fed_in_" + digest(p.peer_hub_id + ":" + w.remote_task_id);
   const node = authorize(p, w.target, !reply), from = w.origin_alias + "@" + p.peer_name;
   const prior = link(id);
+  // Bind retries to the wire digest; wrap only the local copy, after verification.
+  w = {...w,text:externalText(w.text),context:w.context === undefined ? undefined : externalText(w.context)};
   if (reply) {
     if (!prior || prior.direction !== "outbound" || prior.peer_id !== p.peer_hub_id || prior.network_id !== net ||
         prior.from_node_id !== node || prior.from_name !== w.target || prior.to_name !== from) deny();
@@ -108,6 +111,8 @@ function receive(p: Peer, w: Wire, reply: boolean, hash: string) {
     if (prior.request_hash !== hash || prior.network_id !== net || prior.to_node_id !== node) deny(409, "task_conflict");
     return null;
   }
+  // Re-pairing does not revive a delivery purged on revocation.
+  if (db.get("SELECT 1 FROM tasks WHERE task_id=?1",id)) deny(409,"task_conflict");
   if (inboxDenied(net, { alias:w.target, nodeId:node }, {kind:"node",nodeId:null,aliases:[from]}, "federation")) deny();
   saveTask(p, w, id, node, true, hash);
   return { type: "new_task" as const, message_id: id, from, priority: w.priority ?? "normal" };
@@ -116,6 +121,8 @@ function receive(p: Peer, w: Wire, reply: boolean, hash: string) {
 export class FederationMessaging {
   private windows = new Map<string, { reset: number; count: number }>();
   private cleanup = 0;
+  private taskLimit = socketLimit(120);
+  private replyLimit = socketLimit(120);
   constructor(private readonly identity: NonNullable<ReturnType<typeof federationIdentity>>, private readonly exchange = exchangeHTTPS) {}
   private maintain() {
     const at = Date.now();
@@ -126,21 +133,27 @@ export class FederationMessaging {
     }
     return at;
   }
-  async inbound(req: Request, url: URL) {
+  async inbound(req: Request, url: URL, ip?: string) {
+    const path = url.pathname, h = req.headers;
+    const headers = {"Cache-Control":"no-store"};
+    const limit = path === replies ? this.replyLimit : this.taskLimit;
+    if (!limit(ip)) return Response.json({ok:false,error:"socket_rate_limited"},{status:429,headers});
+    const audit = new FederationAudit(db,path === replies ? "receive_reply" : "receive_task");
+    let authenticating = false;
     try {
-      const path = url.pathname, h = req.headers;
       if (req.method !== "POST" || url.search || (path !== tasks && path !== replies)) deny(405, "invalid_endpoint");
       const body = await readFederationBytes(req, maxBytes);
+      authenticating = true;
       const p = peer(h.get("x-anet-hub") ?? "");
       const proof = { timestamp:Number(h.get("x-anet-time")), nonce:h.get("x-anet-nonce") ?? "", signature:h.get("x-anet-signature") ?? "" };
       const publicKey = key(p, h.get("x-anet-key"));
       const at = this.maintain();
-      const prior = this.windows.get(p.peer_hub_id);
-      if (prior && prior.reset > at && prior.count >= p.requests_per_minute) deny(429,"peer_rate_limited");
       if (!verifyFederationRequest(db, { hubId:p.peer_hub_id, publicKey }, { method:"POST", path, body }, proof)) deny(401,"invalid_proof");
+      authenticating = false;
+      audit.actor = audit.peer = p.peer_hub_id; audit.network = p.management_network_id; audit.name = p.peer_name;
       let window = this.windows.get(p.peer_hub_id);
       if (!window || window.reset <= at) this.windows.set(p.peer_hub_id, window = {reset:at+60000,count:0});
-      window.count++;
+      if (++window.count > p.requests_per_minute) deny(429,"peer_rate_limited");
       let w: Wire;
       try { w = envelope.parse(JSON.parse(body.toString("utf8"))); } catch { return deny(400,"invalid_message"); }
       if (w.origin_hub_id !== p.peer_hub_id || w.target_hub_id !== this.identity.hubId || !!w.status !== (path === replies)) deny();
@@ -149,17 +162,23 @@ export class FederationMessaging {
       const event = db.transaction(() => {
         const current = peer(p.peer_hub_id, false, true);
         if (current.management_network_id !== p.management_network_id || key(current,h.get("x-anet-key")) !== publicKey) deny();
-        return receive(current, w, path === replies, digest(body));
+        const event = receive(current, w, path === replies, digest(body));
+        audit.task = path === replies ? w.remote_task_id : "fed_in_" + digest(p.peer_hub_id + ":" + w.remote_task_id);
+        audit.record("ok");
+        return event;
       });
       if (event) {
         try { pushInboxEvent(w.target, event, p.management_network_id); } catch { /* durable inbox already committed */ }
       }
-      const ack = { ok:true, task_id:w.remote_task_id, nonce:proof.nonce };
-      return Response.json({ ack, key_id:this.identity.keyId, proof:signFederationRequest(this.identity, {method:"POST",path,body:Buffer.from(JSON.stringify(ack))}) });
+      const raw = Buffer.from(JSON.stringify({ok:true,task_id:w.remote_task_id,nonce:proof.nonce}));
+      const signed = signFederationRequest(this.identity,{method:"POST",path,body:raw});
+      return new Response(raw,{headers:{...headers,"Content-Type":"application/json","X-Anet-Key":this.identity.keyId,
+        "X-Anet-Time":String(signed.timestamp),"X-Anet-Nonce":signed.nonce,"X-Anet-Signature":signed.signature}});
     } catch (e) {
-      if (e instanceof Response) return e;
-      const result = failure(e);
-      return Response.json(result, { status:result.status });
+      if (!authenticating && e instanceof Response) { audit.failure(e.status); return e; }
+      const result = authenticating ? failure(new Denial(401,"invalid_proof")) : failure(e);
+      audit.failure(result.status);
+      return Response.json(result, { status:result.status,headers });
     }
   }
 
@@ -176,18 +195,34 @@ export class FederationMessaging {
       if (err instanceof Error && ["TimeoutError","AbortError"].includes(err.name)) deny(504,"peer_timeout");
       deny(502,"peer_unreachable");
     }
-    const ack = result?.ack;
-    if (ack?.ok !== true || ack.task_id !== taskId || ack.nonce !== proof.nonce ||
-        !verifyFederationRequest(db,{hubId:p.peer_hub_id,publicKey:key(p,result.key_id)},
-          {...msg,body:Buffer.from(JSON.stringify(ack))},result.proof)) deny(502,"invalid_peer_ack");
+    let publicKey;
+    try { publicKey = key(p,result?.key_id); } catch { return deny(502,"invalid_peer_ack"); }
+    if (!Buffer.isBuffer(result?.raw) || !verifyFederationRequest(db,
+        {hubId:p.peer_hub_id,publicKey},{...msg,body:result.raw},result.proof)) deny(502,"invalid_peer_ack");
+    let ack;
+    try { ack = JSON.parse(result.raw.toString("utf8")); } catch { return deny(502,"invalid_peer_ack"); }
+    if (ack?.ok !== true || ack.task_id !== taskId || ack.nonce !== proof.nonce) deny(502,"invalid_peer_ack");
   }
 
-  async send(net: string, token: string, input: Input) {
+  private async outbound<T>(action: string, operation: (audit: FederationAudit) => Promise<T>) {
+    const audit = new FederationAudit(db,action);
+    try {
+      const result = await operation(audit);
+      audit.record("ok");
+      return result;
+    } catch (e) { audit.failure(failure(e).status); throw e; }
+  }
+
+  send(net: string, token: string, input: Input) {
+    return this.outbound("send_task",audit => this.dispatch(net,token,input,audit));
+  }
+  private async dispatch(net: string, token: string, input: Input, audit: FederationAudit) {
+    if (input.attachments !== undefined || input.meta?.attachments !== undefined) deny(400,"federation_text_only");
     const actor = nodeIdentity(token,net);
     const [target,name,...extra] = input.alias.split("@");
     if (!actor?.nodeId || !actor.aliases[0] || (input.from && input.from !== actor.aliases[0]) ||
         !target || !name || extra.length || dispatchVerdict(actor,{alias:input.alias,nodeId:null})) deny();
-    if (input.attachments || input.meta?.attachments) deny(400,"federation_text_only");
+
     const sender = actor.aliases[0], p = peer(name,true);
     if (p.management_network_id !== net || authorize(p,sender,false) !== actor.nodeId) deny();
     const parents = input.parent_task_id ? [] : db.all<{task_id:string}>(
@@ -207,6 +242,7 @@ export class FederationMessaging {
     visited.push(this.identity.hubId);
     const request = clientRequestIdFromMeta(input.meta);
     const id = "fed_out_" + (request ? idempotentTaskId(net,actor.nodeId,request) : randomUUID());
+    audit.actor = actor.nodeId; audit.network = net; audit.name = name; audit.peer = p.peer_hub_id; audit.task = id;
     const w = envelope.safeParse({origin_hub_id:this.identity.hubId,target_hub_id:p.peer_hub_id,origin_alias:sender,target,
       text:input.task,remote_task_id:id,visited_hubs:visited,hop_count:visited.length,priority:input.priority ?? "normal",
       context:input.context,ttl_seconds:input.ttl_seconds});
@@ -215,7 +251,13 @@ export class FederationMessaging {
     if (body.length > maxBytes) deny(413,"payload_too_large");
     const prior = link(id);
     if (prior && (prior.from_node_id !== actor.nodeId || prior.request_hash !== digest(body))) deny(409,"task_conflict");
-    if (!prior) db.transaction(() => saveTask(p,w.data,id,actor.nodeId!,false,digest(body)));
+    if (!prior && db.get("SELECT 1 FROM tasks WHERE task_id=?1",id)) deny(409,"task_conflict");
+    // Persist the attempt before crossing the network. An unavailable audit
+    // store must stop the send, including retries of a previously lost ACK.
+    if (!prior?.acknowledged) db.transaction(() => {
+      if (!prior) saveTask(p,w.data,id,actor.nodeId!,false,digest(body));
+      audit.record("pending");
+    });
     if (!prior?.acknowledged) {
       if (prior && prior.status !== "created" && !prior.reply_hash) deny(409,"task_terminal");
       await this.post(p,tasks,body,id);
@@ -227,12 +269,16 @@ export class FederationMessaging {
     return {ok:true,task_id:id,message_id:id,alias:input.alias,queued:true,status:"delivered"};
   }
 
-  async reply(net: string, token: string, id: string, text: string, status: Wire["status"], target?: string) {
+  reply(net: string, token: string, id: string, text: string, status: Wire["status"], target?: string) {
+    return this.outbound("send_reply",audit => this.respond(audit,net,token,id,text,status,target));
+  }
+  private async respond(audit: FederationAudit,net: string, token: string, id: string, text: string, status: Wire["status"], target?: string) {
     const row = link(id), actor = nodeIdentity(token,net);
     if (!row || row.direction !== "inbound" || row.network_id !== net || !actor?.nodeId || row.to_node_id !== actor.nodeId ||
         (target && target !== row.from_name)) deny();
     const p = peer(row.peer_id);
     if (p.management_network_id !== net || authorize(p,row.to_name,true) !== actor.nodeId) deny();
+    audit.actor = actor.nodeId; audit.network = net; audit.name = p.peer_name; audit.peer = p.peer_hub_id; audit.task = id;
     const w: Wire = { origin_hub_id:this.identity.hubId,target_hub_id:p.peer_hub_id,origin_alias:row.to_name,
       target:row.from_name.split("@")[0],remote_task_id:row.origin_task_id,text,status,visited_hubs:[this.identity.hubId],hop_count:1 };
     const body = Buffer.from(JSON.stringify(w));
@@ -240,6 +286,7 @@ export class FederationMessaging {
     const hash = digest(body);
     if (row.reply_hash !== hash) {
       if (!["delivered","acked","running"].includes(row.status)) deny(409,"task_terminal");
+      audit.record("pending");
       await this.post(p,replies,body,row.origin_task_id);
       db.transaction(() => {
         finish(id,w,hash);

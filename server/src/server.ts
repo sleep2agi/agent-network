@@ -1,3 +1,4 @@
+import { externalWork } from "./federation-security.js";
 import { federatedSend, startFederationMessaging } from "./federation-messaging.js";
 import { createFederationRouter } from "./federation-routes.js";
 import { createHash } from "node:crypto";
@@ -547,6 +548,7 @@ export type CreateServerOptions = {
   includeProtocolTools: boolean;
   /** 令牌自称的节点身份与绑定不符（已拒绝）。 */
   callerIdentityRejected: boolean;
+  enableJsonResponse: boolean;
 };
 
 /**
@@ -556,7 +558,7 @@ export type CreateServerOptions = {
  */
 export const CREATE_SERVER_FIELDS = [
   "enforceNetworkId", "enforceUserId", "callerAlias",
-  "callerTokenIsNetwork", "callerTokenId", "includeProtocolTools", "callerIdentityRejected",
+  "callerTokenIsNetwork", "callerTokenId", "includeProtocolTools", "callerIdentityRejected", "enableJsonResponse",
 ] as const;
 
 /** 池子上限：`COMMHUB_MCP_SERVER_POOL_MAX` 可调；每实例内存见 PR 描述。 */
@@ -2781,10 +2783,22 @@ const served = Bun.serve({
     }
 
     if (url.pathname === "/api/federation/v1/tasks" || url.pathname === "/api/federation/v1/replies") {
-      if (!federationMessages) return Response.json({ ok: false, error: "federation_messaging_disabled" }, { status: 503 });
-      return federationMessages.inbound(req, url);
+      if (!federationMessages) return Response.json({ ok: false, error: "federation_messaging_disabled" }, { status: 503, headers: {"Cache-Control":"no-store"} });
+      return federationMessages.inbound(req, url, server?.requestIP?.(req)?.address);
     }
-    if (url.pathname === "/.well-known/anet-hub.json" || url.pathname.startsWith("/api/federation/")) {
+    if (url.pathname === "/.well-known/anet-hub.json") {
+      return withCors(req, await federationRouter(req, url, server?.requestIP?.(req)?.address));
+    }
+    // Federation proofs have no authority on local interfaces, even in dev-open mode.
+    if (req.headers.has("x-anet-hub") || req.headers.has("x-anet-key") || req.headers.has("x-anet-signature") ||
+        req.headers.has("x-anet-time") || req.headers.has("x-anet-nonce")) {
+      return Response.json({ok:false,error:"federation_denied"},{status:403,headers:{"Cache-Control":"no-store"}});
+    }
+    if (process.env.COMMHUB_FEDERATION_MESSAGING === "1" && url.pathname !== "/mcp"
+        && requestToken(req) && externalWork(db, resolveRequestAuth(req)?.tokenId)) {
+      return Response.json({ok:false,error:"federation_restricted"},{status:403,headers:{"Cache-Control":"no-store"}});
+    }
+    if (url.pathname.startsWith("/api/federation/")) {
       return withCors(req, await federationRouter(req, url, server?.requestIP?.(req)?.address));
     }
 
@@ -2807,6 +2821,8 @@ const served = Bun.serve({
       // (which logs in as a user) cannot call send_task.
       const token = requestToken(req);
       const authCtx = resolveRequestAuth(req);
+      if (authCtx?.isNodeChild && externalWork(db,authCtx.tokenId))
+        return Response.json({ok:false,error:"federation_restricted"},{status:403});
       const enforceNetId = authCtx?.networkId || null;
       // A resolved node token speaks as that node. A token whose name is not
       // `node:` (the registration network token) keeps the username. Only a
@@ -2863,13 +2879,11 @@ const served = Bun.serve({
       // SSE returns before async tool completion. Wait for the remote ACK
       // before returning this server to the pool, including unlabelled POSTs.
       const call = (mcpParsedBody as any)?.params;
-      const transport = new WebStandardStreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-        enableJsonResponse: !!federationMessages && req.method === "POST" && (
+      const enableJsonResponse = !!federationMessages && req.method === "POST" && (
           !mcpParsedBody || Array.isArray(mcpParsedBody) ||
           (call?.name === "send_task" && String(call.arguments?.alias).includes("@")) ||
-          ["send_reply", "send_peer_reply", "report_completion"].includes(call?.name)),
-      });
+          ["send_reply", "send_peer_reply", "report_completion"].includes(call?.name));
+      const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse });
       // #478:tools/list 按调用者过滤;X-Anet-Tools: all / ?tools=all 时节点令牌也列出协议工具。
       // 复用池的键由这同一个对象生成（CREATE_SERVER_FIELDS = 全部字段，见 createServer 上方注释）。
       // 调用方 IP 不进池子的键（见 request-memo.ts setRequestClientIP），每个请求单独设置。
@@ -2880,7 +2894,7 @@ const served = Bun.serve({
         callerTokenIsNetwork: !!token?.startsWith("ntok_"),
         callerTokenId: authCtx?.tokenId || null,
         includeProtocolTools: wantsAllTools(req, url),
-        callerIdentityRejected,
+        callerIdentityRejected, enableJsonResponse,
       });
       let response: Response;
       let poolEligible = true;
