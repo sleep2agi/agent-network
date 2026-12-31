@@ -1,52 +1,52 @@
 {
-  "version": "0.2.835",
-  "pub_date": "2026-12-31T08:32:22Z",
+  "version": "0.2.836",
+  "pub_date": "2026-12-31T09:05:29Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlNhK00rSU56TXk1NktVMmxtTzN1b2cvYnJvZ0laL3owZXk0ZVNPSFI2ZUpmRkRnUmU3ZXBENzFod3RhaGx1T1BIMU5VRlI4ZnVmbFN0Nlpid0R3bVFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzA1NjEyCWZpbGU6QU5ldC5hcHAudGFyLmd6Ck1yVHR2c0Y1YXRZMUx0TDBHc3VhR0d1VituWGovZTVYczNTM0YzMlErM2JsTVNJaVRBbWd4SEo2dTV5eGhFTHhwc1hReDdxeUYxQ0s5RlloQ1psZkJBPT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.835/ANet_0.2.835_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlFWM1kwcnJmdEIzc2JDWXAwR1QvZExFUmxBK29rTTNSQ01mMDA4MW82TTJnY1RDYWRXVEgvZThnMmMwdlFOTnB4OVJjUzV6V0ptWXJWVzdnc1dsWWdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzA3Mjc0CWZpbGU6QU5ldC5hcHAudGFyLmd6CnczbmZ2eVpRYUxFYU05WTF3TnlKTEgycC9jR2FaRldrZ3ZrK3NJNFpVdThuZEl3ZlRPZWN4cDQwb1Q4RTZUOXd0eWNjN0gvUFJQVDg4dHVkSys0aENBPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.836/ANet_0.2.836_aarch64.app.tar.gz"
     },
     "darwin-aarch64-app": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlNhK00rSU56TXk1NktVMmxtTzN1b2cvYnJvZ0laL3owZXk0ZVNPSFI2ZUpmRkRnUmU3ZXBENzFod3RhaGx1T1BIMU5VRlI4ZnVmbFN0Nlpid0R3bVFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzA1NjEyCWZpbGU6QU5ldC5hcHAudGFyLmd6Ck1yVHR2c0Y1YXRZMUx0TDBHc3VhR0d1VituWGovZTVYczNTM0YzMlErM2JsTVNJaVRBbWd4SEo2dTV5eGhFTHhwc1hReDdxeUYxQ0s5RlloQ1psZkJBPT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.835/ANet_0.2.835_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlFWM1kwcnJmdEIzc2JDWXAwR1QvZExFUmxBK29rTTNSQ01mMDA4MW82TTJnY1RDYWRXVEgvZThnMmMwdlFOTnB4OVJjUzV6V0ptWXJWVzdnc1dsWWdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzA3Mjc0CWZpbGU6QU5ldC5hcHAudGFyLmd6CnczbmZ2eVpRYUxFYU05WTF3TnlKTEgycC9jR2FaRldrZ3ZrK3NJNFpVdThuZEl3ZlRPZWN4cDQwb1Q4RTZUOXd0eWNjN0gvUFJQVDg4dHVkSys0aENBPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.836/ANet_0.2.836_aarch64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlR6LzBTc1RmWm11MU5VNWlnS1BKZUZLZXhPQUJHdkNhTW9iT1dCOTBVdnA1YnBEMzBVcjZpTUFlc3NzbDFJQ1dpbGd6SXUyaEVEa0E2MGJxSCtMQXc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzA1NDk4CWZpbGU6QU5ldF8wLjIuODM1X3g2NC1zZXR1cC5leGUKQlBzdCt6eUcyS3hCQ0lRYmcxbFZJUW1udlpVbDh4d1NqTGVIMDZsdFNXNlRRdEROeWdPak96bmFNVnprRWZONnhoS2pFbzhoVUN1VkdxQVRsWG1YRGc9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.835/ANet_0.2.835_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmZqZTVrL2NsQy9HUlY3QzdjL2I1eHhJaG5sMW1neEJrLzRtWk1OTndyQXpUVFVyM3k1SUphbng5cWxGTzZjQ2hiQ1EzMlZVajNiMXNjbFZNMElKUkE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzA3MDg4CWZpbGU6QU5ldF8wLjIuODM2X3g2NC1zZXR1cC5leGUKS1hhbk5sSlRMbEhJTk1RMnhkV1Z2R1U4MXZwRXRHU1RwR2ZEZzk3Smt3UDJ5RktjcXpNZDVEOGFjd0tMNU0wTENRUlZSL1dSeGJhZFVQQ0hqblAyQmc9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.836/ANet_0.2.836_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlR6LzBTc1RmWm11MU5VNWlnS1BKZUZLZXhPQUJHdkNhTW9iT1dCOTBVdnA1YnBEMzBVcjZpTUFlc3NzbDFJQ1dpbGd6SXUyaEVEa0E2MGJxSCtMQXc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzA1NDk4CWZpbGU6QU5ldF8wLjIuODM1X3g2NC1zZXR1cC5leGUKQlBzdCt6eUcyS3hCQ0lRYmcxbFZJUW1udlpVbDh4d1NqTGVIMDZsdFNXNlRRdEROeWdPak96bmFNVnprRWZONnhoS2pFbzhoVUN1VkdxQVRsWG1YRGc9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.835/ANet_0.2.835_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmZqZTVrL2NsQy9HUlY3QzdjL2I1eHhJaG5sMW1neEJrLzRtWk1OTndyQXpUVFVyM3k1SUphbng5cWxGTzZjQ2hiQ1EzMlZVajNiMXNjbFZNMElKUkE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzA3MDg4CWZpbGU6QU5ldF8wLjIuODM2X3g2NC1zZXR1cC5leGUKS1hhbk5sSlRMbEhJTk1RMnhkV1Z2R1U4MXZwRXRHU1RwR2ZEZzk3Smt3UDJ5RktjcXpNZDVEOGFjd0tMNU0wTENRUlZSL1dSeGJhZFVQQ0hqblAyQmc9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.836/ANet_0.2.836_x64-setup.exe"
     },
     "windows-x86_64-msi": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlR6aW8xcnpDVVZiVzZMUkJFZTY2YUxQdUNGZVptNWEzVFBEdm5pY0x0NG1xckp1RGpiUGQybWwwU0NMWUVrbXRCWE93V0xQeFVka1lrTmtWME8yYmdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzA1NDk4CWZpbGU6QU5ldF8wLjIuODM1X3g2NF9lbi1VUy5tc2kKMmRWbjVJenh2aXFrTmtCVGk2Vzdxazc5d2p3TjBWcHVwRzkwb1BDaTFoanhlUGluRENuZTlpNkZoOUkwbkRBNURxWkR5NExJM1Z3QnNxRVJneFA0Q3c9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.835/ANet_0.2.835_x64_en-US.msi"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmNsTCtLZGlnZHJYdWY2QnhPUi9wSGg3Mld0Tk54bXNITVJSZlJhMFErNTBSNzFsRGFaZ0p6M2d3Slh0SmV2VDFHM1c3ZGJ0SG9jNzI0aXlSMWlrakFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzA3MDg4CWZpbGU6QU5ldF8wLjIuODM2X3g2NF9lbi1VUy5tc2kKL1Y2T1lab09ySnlDaXlYRTFYRk5ZcDgzVXUrOG9DSkd0U2JsanFkR2NBMmk0TmQyS1JYSFlna3FzUmY2a0I5MUtWb1dEbEQ3bE1mL05jR1hwT3NjRGc9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.836/ANet_0.2.836_x64_en-US.msi"
     }
   },
-  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.835:\n- **手机退出保留备注**　点「设置」底部的「退出登录」，下次登录时仍能用本机备注区分同名账号。确认前可核对备注、用户名和打码的服务器地址。\n- **移除账号需单独确认**　在「账号」中点「移除当前账号」后需再次确认。移除成功后，才会清除这个账号的本机备注和上次打开的聊天位置。\n- **重新编辑消息**　右键点击或长按自己发过的文字，选「重新编辑」，正文会填入输入框。原消息保留，修改后可再发送。\n- **Keep account notes when signing out** — Use Sign out at the bottom of Settings on your phone. Check the local note, username and masked server address before you confirm.\n- **Confirm removal separately** — Removing the current account requires a second confirmation. If removal fails, your local note and last chat selection stay in place.\n- **Re-edit a message** — Right-click or long-press a text message you sent, then choose Re-edit to put it back in the composer. The original stays in the chat.\n\nWhat's new in 0.2.834:\n- **退出账号（#2596）**：在「设置 → 账号 → 安全」的「切换账号」下方新增「退出账号」选项，可退出当前登录并返回登录页，同时完整保留账号记录与本地数据。\n- **Sign out (#2596)**: Added a \"Sign out\" option below \"Switch account\" under Settings → Account → Security to sign out and return to the login screen while preserving saved account records and local data.\n- **聊天信息（#2595）**：修复手机端修改人类负责人后重新打开选择器时，已确认负责人可能回退或未保持最新状态的问题。\n- **Chat info (#2595)**: Fixed an issue where reopening the mobile Human Owner picker could lose the recently confirmed owner selection.\n\nWhat's new in 0.2.833:\n- **聊天信息（#7052）**：打开「聊天信息」即可在首屏「所属部门」旁找到「人类负责人」快捷入口。\n- **Chat info (#7052)**: Open Chat Info to find the Human Owner shortcut next to Department on the first screen.\n- **Windows 发版测试（#2593）**：负责人入口的测试现在可识别 Windows 和 Unix 换行符，继续检查只读状态下不会打开选择器。\n- **Windows release tests (#2593)**: The owner shortcut test now handles both Windows and Unix line endings while checking that the picker stays closed in read-only mode.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
+  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.836:\n- **本地工作区初始密码（#2603）**：桌面端首次创建本地账号后，通过弹窗一次性展示初始密码与本机连接地址，支持一键复制并说明手机连接方式；关闭后不再重复显示。\n- **Local workspace initial password (#2603)**: After creating a local account on desktop for the first time, display the initial password and local loopback address once in a dialog with one-click copy and phone connection guidance; it is not shown again afterward.\n- **输入框表情选择器（#2602）**：在桌面端 Agent 与私信/群聊输入框下方工具栏新增表情按钮，点击弹出带「最近使用」与 4 组常用分类的表情选择器，并在当前光标处精准插入表情。\n- **Composer emoji picker (#2602)**: Added an emoji button to the desktop composer toolbar in Agent and DM/group chats with Recent and 4 emoji categories, inserting directly at the cursor.\n\nWhat's new in 0.2.835:\n- **手机退出保留备注**　点「设置」底部的「退出登录」，下次登录时仍能用本机备注区分同名账号。确认前可核对备注、用户名和打码的服务器地址。\n- **移除账号需单独确认**　在「账号」中点「移除当前账号」后需再次确认。移除成功后，才会清除这个账号的本机备注和上次打开的聊天位置。\n- **重新编辑消息**　右键点击或长按自己发过的文字，选「重新编辑」，正文会填入输入框。原消息保留，修改后可再发送。\n- **Keep account notes when signing out** — Use Sign out at the bottom of Settings on your phone. Check the local note, username and masked server address before you confirm.\n- **Confirm removal separately** — Removing the current account requires a second confirmation. If removal fails, your local note and last chat selection stay in place.\n- **Re-edit a message** — Right-click or long-press a text message you sent, then choose Re-edit to put it back in the composer. The original stays in the chat.\n\nWhat's new in 0.2.834:\n- **退出账号（#2596）**：在「设置 → 账号 → 安全」的「切换账号」下方新增「退出账号」选项，可退出当前登录并返回登录页，同时完整保留账号记录与本地数据。\n- **Sign out (#2596)**: Added a \"Sign out\" option below \"Switch account\" under Settings → Account → Security to sign out and return to the login screen while preserving saved account records and local data.\n- **聊天信息（#2595）**：修复手机端修改人类负责人后重新打开选择器时，已确认负责人可能回退或未保持最新状态的问题。\n- **Chat info (#2595)**: Fixed an issue where reopening the mobile Human Owner picker could lose the recently confirmed owner selection.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
   "downloads": [
     {
-      "name": "ANet_0.2.835_aarch64.dmg",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.835/ANet_0.2.835_aarch64.dmg",
-      "size": 37969448
+      "name": "ANet_0.2.836_aarch64.dmg",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.836/ANet_0.2.836_aarch64.dmg",
+      "size": 37975887
     },
     {
-      "name": "ANet_0.2.835_x64-setup.exe",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.835/ANet_0.2.835_x64-setup.exe",
-      "size": 38411960,
-      "digest": "sha256:0a09e1302fcfc1e46db6d785efd9baad326a01f86cca1f952ffcc2a65bb93389"
+      "name": "ANet_0.2.836_x64-setup.exe",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.836/ANet_0.2.836_x64-setup.exe",
+      "size": 38453318,
+      "digest": "sha256:e4514c2bf3cf654863d70cdf0dd53fa1ac65560b311b18404d68f9c60c1f8ca4"
     },
     {
-      "name": "ANet_0.2.835_x64_en-US.msi",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.835/ANet_0.2.835_x64_en-US.msi",
-      "size": 52727808,
-      "digest": "sha256:1cc05adb30e6d46551711eb84013f73ddc0d6dbff974c57b74058807d9be05d4"
+      "name": "ANet_0.2.836_x64_en-US.msi",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.836/ANet_0.2.836_x64_en-US.msi",
+      "size": 52731904,
+      "digest": "sha256:f03aaf7e31ee701b16c962d4156f0c8b08bdbf80c0ac295c363900546dbdbe60"
     },
     {
-      "name": "Agent.Network_0.2.835_android-universal.apk",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.835/Agent.Network_0.2.835_android-universal.apk",
-      "size": 118649207,
-      "digest": "sha256:403e5a9c0192a9b9d2d03fc330659648df8492069c9d980830dc710347aaca5a"
+      "name": "Agent.Network_0.2.836_android-universal.apk",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.836/Agent.Network_0.2.836_android-universal.apk",
+      "size": 118684191,
+      "digest": "sha256:b3c1ac0b7403a528977be2f71d0406e5cf1fd0efa6097dc93f5dce86346faa29"
     }
   ]
 }
