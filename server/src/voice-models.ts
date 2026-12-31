@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { isHubAdmin } from "./agent-access.js";
 import { getUserNetworkRole } from "./auth.js";
 import { db, logAudit } from "./db.js";
+import "./member-display-name.js";
 import { getHubProviderEndpointsMap, isValidHubProviderModelId } from "./hub-provider-ledger.js";
 import { validateHubProviderProbeBaseUrl } from "./probe-validate.js";
 import { vaultGet, vaultGetMeta } from "./vault.js";
@@ -35,7 +36,7 @@ function access({ networkId, userId }: Caller) {
 
 function members(network: string) {
   return db.all<{ user_id: string; username: string; display_name: string | null }>(
-    "SELECT u.user_id, u.username, u.display_name FROM network_members m JOIN users u ON m.user_id=u.user_id " +
+    "SELECT u.user_id, u.username, NULLIF(COALESCE(m.display_name_override, u.display_name), '') AS display_name FROM network_members m JOIN users u ON m.user_id=u.user_id " +
     "WHERE m.network_id=?1 AND m.role='member' AND u.role!='admin' ORDER BY u.username", network);
 }
 

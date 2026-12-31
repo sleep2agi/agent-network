@@ -8,6 +8,7 @@
 // 合并:同一 (收件人, 操作者, 卡) 在 COALESCE_WINDOW_MS 内的连续改动并进同一条还没读的私信(改写正文,不再弹)。
 
 import { db, uuidv4 } from "./db.js";
+import "./member-display-name.js";
 import { isParticipant } from "./task-access.js";
 import { rewriteUnreadNoticeDm, sendNoticeDm } from "./human-dm.js";
 
@@ -105,7 +106,7 @@ export function notifyParticipantChange(input: { before: NoticeCard; after: Noti
   if (!changes.length) return [];
   const now = input.now ?? Date.now();
   // 用户名从库里取:MCP 入口的 auth.username 是空串。
-  const user = db.get<{ username: string; display_name: string | null }>("SELECT username, display_name FROM users WHERE user_id = ?1", actorUserId);
+  const user = db.get<{ username: string; display_name: string | null }>("SELECT u.username, NULLIF(COALESCE(m.display_name_override, u.display_name), '') AS display_name FROM users u LEFT JOIN network_members m ON m.user_id=u.user_id AND m.network_id=?2 WHERE u.user_id = ?1", actorUserId, after.network_id);
   if (!user) return [];
   const actorName = user.display_name?.trim() || user.username;
   const sender = { userId: actorUserId, username: user.username };
@@ -148,7 +149,7 @@ export function notifyLeaderDeleted(input: { card: NoticeCard & { agent_owner_js
     }
   }
   if (!target || target === actorUserId) return null;
-  const user = db.get<{ username: string; display_name: string | null }>("SELECT username, display_name FROM users WHERE user_id = ?1", actorUserId);
+  const user = db.get<{ username: string; display_name: string | null }>("SELECT u.username, NULLIF(COALESCE(m.display_name_override, u.display_name), '') AS display_name FROM users u LEFT JOIN network_members m ON m.user_id=u.user_id AND m.network_id=?2 WHERE u.user_id = ?1", actorUserId, card.network_id);
   if (!user) return null;
   const actorName = user.display_name?.trim() || user.username;
   const number = card.seq ? ` #${card.seq}` : "";

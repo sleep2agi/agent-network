@@ -10,6 +10,7 @@
 // requirements.ts personRef():同样只在任务所在的那个网络里找,看不见的节点等同不存在。
 
 import { db } from "./db.js";
+import "./member-display-name.js";
 import "./departments.js"; // network_departments 表 + network_members.department_id 列(导入即建,只增)
 
 type HiddenNode = ((nodeId: string) => boolean) | null;
@@ -71,7 +72,7 @@ export function parsePeopleQuery(params: URLSearchParams): { q: string; limit: n
  */
 export function peopleDirectory(networkId: string, hidden: HiddenNode, query: { q: string; limit: number; offset: number }) {
   const members = db.all<{ user_id: string; username: string; display_name: string | null; role: string | null; department_id: string | null; department_name: string | null }>(
-    `SELECT u.user_id, u.username, u.display_name, m.role, d.department_id, d.name AS department_name
+    `SELECT u.user_id, u.username, NULLIF(COALESCE(m.display_name_override, u.display_name), '') AS display_name, m.role, d.department_id, d.name AS department_name
        FROM network_members m
        JOIN users u ON u.user_id = m.user_id
        LEFT JOIN network_departments d ON d.network_id = m.network_id AND d.department_id = m.department_id

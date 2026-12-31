@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { parsePeopleQuery, peopleDirectory, resolvePersonName } from "./requirements-people.js";
 import { encodeCursor, matchesTaskId, matchesTerms, parseListQuery, type ListQuery, type NameMaps } from "./requirements-search.js";
 import { db, logAudit } from "./db.js";
+import "./member-display-name.js";
 import { boardOrgGoals, getOrgGoal, ROOT_STORAGE_SCOPE_ID } from "./org-goals.js";
 import { resolveNodeCaller } from "./create-node.js";
 import { markGzipLevel, markGzipReusable } from "./http-gzip.js";
@@ -1777,7 +1778,7 @@ function listPage(ctx: RequirementsRequestContext, from: string, baseParams: unk
 function searchNameMaps(ctx: RequirementsRequestContext, networkId: string): NameMaps {
   const hidden = hiddenNodeFilter(ctx, networkId);
   const people = new Map<string, string>();
-  for (const u of db.all<{ id: string; name: string }>("SELECT u.user_id AS id, COALESCE(NULLIF(u.display_name,''), u.username) AS name FROM network_members m JOIN users u ON u.user_id=m.user_id WHERE m.network_id=?1", networkId)) people.set(`user:${u.id}`, u.name);
+  for (const u of db.all<{ id: string; name: string }>("SELECT u.user_id AS id, COALESCE(NULLIF(COALESCE(m.display_name_override, u.display_name), ''), u.username) AS name FROM network_members m JOIN users u ON u.user_id=m.user_id WHERE m.network_id=?1", networkId)) people.set(`user:${u.id}`, u.name);
   for (const n of db.all<{ id: string; name: string }>("SELECT node_id AS id, COALESCE(NULLIF(display_name,''), NULLIF(alias,''), node_name) AS name FROM nodes WHERE network_id=?1", networkId)) if (!hidden?.(n.id)) people.set(`node:${n.id}`, n.name);
   const projects = new Map(db.all<{ project_id: string; name: string }>("SELECT project_id, name FROM requirement_projects WHERE network_id=?1", networkId).map(p => [p.project_id, p.name] as const));
   return { people, projects };
@@ -1894,8 +1895,20 @@ function lastEventsFor(ctx: RequirementsRequestContext, rows: readonly Row[]): M
   // 名字规则同 GET /api/requirements/people 的 name(没设显示名 → 用户名 / alias / node_name)。
   const names = new Map<string, string>();
   if (userIds.size) {
-    const u = [...userIds];
-    for (const r of db.all<{ id: string; name: string }>(`SELECT user_id AS id, COALESCE(NULLIF(display_name,''), username) AS name FROM users WHERE user_id IN (${u.map((_, i) => `?${i + 1}`).join(",")})`, ...u)) names.set(`user:${r.id}`, r.name);
+    // A page may contain the same actor in several networks.
+    const users = [...userIds];
+    const networks = [...new Set(rows.map(row => row.network_id))];
+    const idsSql = users.map((_, i) => `?${i + 1}`).join(",");
+    const netsSql = networks.map((_, i) => `?${users.length + i + 1}`).join(",");
+    for (const r of db.all<{ id: string; name: string }>(
+      `SELECT user_id AS id, COALESCE(NULLIF(display_name,''), username) AS name FROM users WHERE user_id IN (${idsSql})`, ...users,
+    )) names.set(`user:${r.id}`, r.name);
+    for (const r of db.all<{ network_id: string; user_id: string; name: string }>(
+      `SELECT m.network_id, m.user_id, COALESCE(NULLIF(m.display_name_override,''), u.username) AS name
+       FROM network_members m JOIN users u ON u.user_id=m.user_id
+       WHERE m.user_id IN (${idsSql}) AND m.network_id IN (${netsSql}) AND m.display_name_override IS NOT NULL`,
+      ...users, ...networks,
+    )) names.set(`user:${r.user_id}:${r.network_id}`, r.name);
   }
   if (nodeIds.size) {
     const n = [...nodeIds];
@@ -1908,7 +1921,7 @@ function lastEventsFor(ctx: RequirementsRequestContext, rows: readonly Row[]): M
     if (!hiddenBy.has(networkId)) hiddenBy.set(networkId, hiddenNodeFilter(ctx, networkId));
     const hidden = hiddenBy.get(networkId)!;
     const actor = isRef(ev.actor) && !isHiddenRef(ev.actor, hidden)
-      ? { id: ev.actor.id, kind: ev.actor.kind as "user" | "node", display_name: names.get(`${ev.actor.kind}:${ev.actor.id}`) ?? null }
+      ? { id: ev.actor.id, kind: ev.actor.kind as "user" | "node", display_name: names.get(`${ev.actor.kind}:${ev.actor.id}:${networkId}`) ?? names.get(`${ev.actor.kind}:${ev.actor.id}`) ?? null }
       : null;
     let field = ev.field;
     let summary = lastEventSummary(ev);
@@ -2160,7 +2173,7 @@ async function handleRequirementsRequestInner(ctx: RequirementsRequestContext): 
     // 成员的 display_name 等于用户名也算「没设」:register() 在没给显示名时存的就是 username(auth.ts),
     // 否则没设过显示名的账号(比如 admin)照样把账号名当显示名送出去。
     const users = db.all<{ id: string; name: string; display_name: string }>(
-      "SELECT u.user_id AS id, COALESCE(NULLIF(u.display_name,''), u.username) AS name, CASE WHEN u.display_name IS NULL OR u.display_name = '' OR u.display_name = u.username THEN '' ELSE u.display_name END AS display_name FROM network_members m JOIN users u ON u.user_id=m.user_id WHERE m.network_id=?1 ORDER BY name, id", networkId,
+      "SELECT u.user_id AS id, COALESCE(NULLIF(COALESCE(m.display_name_override, u.display_name), ''), u.username) AS name, COALESCE(NULLIF(COALESCE(m.display_name_override, u.display_name), u.username), '') AS display_name FROM network_members m JOIN users u ON u.user_id=m.user_id WHERE m.network_id=?1 ORDER BY name, id", networkId,
     );
     const hidden = hiddenNodeFilter(ctx, networkId);
     const nodes = db.all<{ id: string; name: string; display_name: string }>(

@@ -11,6 +11,7 @@
 // 读的时候 JOIN nodes:节点删了,它的归属 / lead 自然消失;删节点的两条路径另外调 clearNodeFromAgentTeams 真删行。
 
 import { db } from "./db.js";
+import "./member-display-name.js";
 import { getNodeOrgGoals, listTeamGoalsForWhoami } from "./org-goals.js";
 import { getNodeOwnerGoals } from "./member-goals.js";
 
@@ -110,7 +111,7 @@ type NodeRef = { node_id: string; alias: string | null; display_name: string | n
 export function listAgentTeams(networkId: string, hidden: Hidden) {
   const nodes = new Map(db.all<NodeRef>("SELECT node_id, alias, display_name FROM nodes WHERE network_id = ?1", networkId).map((n) => [n.node_id, n]));
   const people = new Map(db.all<{ user_id: string; username: string; display_name: string | null }>(
-    "SELECT u.user_id, u.username, u.display_name FROM network_members m JOIN users u ON u.user_id = m.user_id WHERE m.network_id = ?1", networkId,
+    "SELECT u.user_id, u.username, NULLIF(COALESCE(m.display_name_override, u.display_name), '') AS display_name FROM network_members m JOIN users u ON u.user_id = m.user_id WHERE m.network_id = ?1", networkId,
   ).map((u) => [u.user_id, !u.display_name || u.display_name === u.username ? "" : u.display_name])); // 同 requirements-people 的显示名规则
   const seen = (id: string | null) => (id && nodes.has(id) && !hidden(nodes.get(id)!) ? nodes.get(id)! : null);
   const members = new Map<string, NodeRef[]>();

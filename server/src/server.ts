@@ -177,6 +177,7 @@ import { broadcastVerdict, dispatchVerdict, filterBroadcastByInbox, humanOnlyVer
 import { validateAvatarUrl } from "./avatar-validate.js";
 import { narrowTags, parseStoredTags, validateDescription, validateScalarAttr } from "./node-attrs-validate.js";
 import { daemonDefaultWorkdirRoot } from "./create-node-validate.js";
+import { scopedProfileName, setMemberDisplayName, validateHumanDisplayName } from "./member-display-name.js";
 import { register, login, resolveToken, tokenRejection, tokenRejectionWithId, isExpiredSessionToken, sessionIdleDays, listSessions, revokeSession, revokeOtherSessions, getUserNetworks, getUserAllNetworks, createNetwork, deleteNetwork, adminDeleteEmptyNetwork, renameNetwork, changePassword, issueUserToken, getUserTokenMeta, listTokens, createToken, revokeToken, getNetworkMembers, getNetworkHumans, getUserNetworkRole, getEffectiveNetworkRole, addNetworkMember, adminCreateUser, listUsersWithMemberships, updateMemberRole, removeNetworkMember, createInvite, joinByInvite, createNetworkTokenForNode, type AuthUser } from "./auth.js";
 import { abortRename, cleanupCommittedRenameSessions, commitRename, prepareRename, resolveCanonicalAlias } from "./rename.js";
 import { sharedSendDedup, buildDuplicateSendPayload } from "./send_dedup.js";
@@ -3334,7 +3335,13 @@ const served = Bun.serve({
       const cloud_quota = rawCloudQuota
         ? (isHubAdminCredential(resolved) ? rawCloudQuota : { ...rawCloudQuota, freeze_reason: null })
         : undefined;
-      return withCors(req, Response.json({ ok: true, user: resolved.user, networks, current_network, default_network_id, credential, show_model_info, ...(cloud_quota ? { cloud_quota } : {}) }));
+      // Unscoped requests retain the global profile contract. Only a membership
+      // of the authenticated account can supply a network nickname.
+      const scope = resolved.networkId ?? url.searchParams.get("network_id");
+      const user = scope && networks.some(n => n.network_id === scope)
+        ? { ...resolved.user, display_name: scopedProfileName(scope, resolved.user.user_id, resolved.user.display_name) }
+        : resolved.user;
+      return withCors(req, Response.json({ ok: true, user, networks, current_network, default_network_id, credential, show_model_info, ...(cloud_quota ? { cloud_quota } : {}) }));
     }
 
     // #6655 (parent #6653 PR2) — Human user preferences (default show_model_info: true).
@@ -3550,7 +3557,15 @@ const served = Bun.serve({
         const body = await req.json() as any;
         const updates: string[] = [];
         const params: any[] = [];
-        if (body.display_name) { updates.push(`display_name = ?${params.length + 1}`); params.push(body.display_name); }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 }));
+        }
+        if ("display_name" in body) {
+          const name = validateHumanDisplayName(body.display_name);
+          if (!name.ok) return withCors(req, Response.json({ ok: false, error: "invalid_display_name", reason: name.reason }, { status: 400 }));
+          updates.push("display_name = ?1");
+          params.push(name.value);
+        }
         if (body.email) { updates.push(`email = ?${params.length + 1}`); params.push(body.email); }
         if (updates.length > 0) {
           updates.push(`updated_at = datetime('now')`);
@@ -4597,12 +4612,26 @@ const served = Bun.serve({
         return withCors(req, Response.json(result, { status: result.ok ? 200 : 400 }));
       }
       if (req.method === "PUT" && targetUid) {
-        if (callerRole !== "owner") return withCors(req, Response.json({ ok: false, error: "owner required" }, { status: 403 }));
         let body: any;
         try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
         if (!body || typeof body !== "object" || Array.isArray(body)) {
           return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 }));
         }
+        if ("display_name" in body) {
+          if (resolved.user.user_id !== targetUid && !["owner", "admin"].includes(callerRole)) {
+            return withCors(req, Response.json({ ok: false, error: "owner/admin required" }, { status: 403 }));
+          }
+          // Never mix a nickname edit with an owner-only role change.
+          if (Object.keys(body).length !== 1) return withCors(req, Response.json({ ok: false, error: "invalid_member_patch" }, { status: 400 }));
+          const name = validateHumanDisplayName(body.display_name);
+          if (!name.ok) return withCors(req, Response.json({ ok: false, error: "invalid_display_name", reason: name.reason }, { status: 400 }));
+          if (!setMemberDisplayName(netId, resolved.user.user_id, targetUid, name.value)) {
+            return withCors(req, Response.json({ ok: false, error: "member_not_found" }, { status: 404 }));
+          }
+          logAudit(resolved.user.user_id, resolved.user.username, "member_display_name_changed", "network", netId, targetUid, undefined, netId);
+          return withCors(req, Response.json({ ok: true, user_id: targetUid, display_name: name.value }));
+        }
+        if (callerRole !== "owner") return withCors(req, Response.json({ ok: false, error: "owner required" }, { status: 403 }));
         const result = updateMemberRole(netId, targetUid, body.role);
         if (result.ok) {
           logAudit(resolved.user.user_id, resolved.user.username, "member_role_changed", "network", netId, `${targetUid} → ${body.role}`, undefined, netId);
