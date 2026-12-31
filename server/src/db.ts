@@ -1304,6 +1304,35 @@ db.exec(`
     PRIMARY KEY (grant_id, node_id)
   );
   CREATE INDEX IF NOT EXISTS idx_secret_grant_node_states_net_grant ON secret_grant_node_states(network_id, grant_id);
+  CREATE TABLE IF NOT EXISTS user_secrets (
+    user_id       TEXT NOT NULL,
+    network_id    TEXT NOT NULL,
+    key           TEXT NOT NULL,
+    ciphertext    BLOB NOT NULL,
+    iv            BLOB NOT NULL,
+    tag           BLOB NOT NULL,
+    version       INTEGER NOT NULL DEFAULT 1,
+    fingerprint   TEXT,
+    description   TEXT,
+    created_at    BIGINT NOT NULL,
+    updated_at    BIGINT NOT NULL,
+    PRIMARY KEY (user_id, network_id, key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_user_secrets_user_net ON user_secrets(user_id, network_id);
+  CREATE TABLE IF NOT EXISTS user_secret_grants (
+    grant_id        TEXT PRIMARY KEY,
+    user_id         TEXT NOT NULL,
+    network_id      TEXT NOT NULL,
+    secret_key      TEXT NOT NULL,
+    node_id         TEXT NOT NULL,
+    target_env_name TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'suspended')),
+    revoked_reason  TEXT,
+    created_at      BIGINT NOT NULL,
+    updated_at      BIGINT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_user_secret_grants_user_net ON user_secret_grants(user_id, network_id, status);
+  CREATE INDEX IF NOT EXISTS idx_user_secret_grants_node ON user_secret_grants(network_id, node_id, status);
 `);
 try { db.exec("ALTER TABLE secret_grants ADD COLUMN delivery_mode TEXT"); } catch {}
 if (db.dialect === "postgres") {
