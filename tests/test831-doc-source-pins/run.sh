@@ -327,7 +327,9 @@ broken=$(printf '%s' "$out" | sed -nE 's/^broken_pins=([0-9]+)$/\1/p')
 # 2026-12-26 PR #4597 拆出 tour/TourChat.vue、TourCreate.vue 和 useTour.ts。
 # Git 清单和容器遍历均为 152 个文件，仍有 3 个唯一锚点、12 次引用、0 个失效。
 # Cloud Hub 快速部署指南新增中英文各一页，没有新增源码行号锚点。
-[[ "$files" -eq 154 ]] || fail "预期扫 154 个文档文件(= git ls-files 的结果),实际 $files"
+# 2026-12-31 PR #4743（#32）新增中英文 2027 共建页及组件 3 个文件（contributor.md、en/contributor.md、Contributor2027.vue），
+# 均不含 #L 源码行号锚点：154 + 3 = 157，uniq 仍 3、occ 仍 12、broken_pins 仍 0。CI 先红（预期 154、实际 157）后抬分母。
+[[ "$files" -eq 157 ]] || fail "预期扫 157 个文档文件(= git ls-files 的结果),实际 $files"
 # #2097: dashboard.md 中英两处 logAudit 行号链接改为文件 + 函数定位。
 # 同一个 db.ts pin 减 1，两处引用减 2；没有减少扫描文件或放宽基线。
 # 登录会话 PR:api/rest.md 中英两处 `auth.ts:209-199`(#L209)行号链接改为 `auth.ts login()` 函数定位 ——
