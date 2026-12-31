@@ -412,6 +412,126 @@ describe("#6007 createTaskRemoteStageReporter throttling, dedup & old-Hub degrad
     }
   });
 
+  for (const first of [200, 503, 429, "network error"] as const) {
+    test(`first send: ${first} — only a transient failure admits the next equivalent event`, async () => {
+      let clock = 0;
+      const sent: string[] = [];
+      const reporter = createTaskRemoteStageReporter({
+        taskId: "stage-recovery",
+        now: () => clock,
+        send: (payload) => postTaskStageToHub({
+          commhubUrl: "https://hub.invalid",
+          payload,
+          fetchImpl: (async (_url: string | URL | Request, _init?: RequestInit) => {
+            sent.push(`${payload.stepCount}:${payload.stage}`);
+            const status = sent.length === 1 ? first : 200;
+            if (status === "network error") throw new TypeError("offline");
+            return Response.json({}, { status });
+          }) as typeof fetch,
+        }),
+      });
+      try {
+        for (clock of [0, 2000, 4000, 6000]) {
+          reporter.report({ stage: clock === 6000 ? "responding" : "thinking" });
+          await Bun.sleep(0);
+          if (clock === 0) expect(sent).toEqual(["1:thinking"]);
+        }
+        expect(sent).toEqual(first === 200
+          ? ["1:thinking", "2:responding"]
+          : ["1:thinking", "2:thinking", "3:responding"]);
+      } finally {
+        reporter.dispose();
+      }
+    });
+  }
+
+  test("429 releases the tool key without bypassing sustained throttling or dispose", async () => {
+    let clock = 0;
+    const sent: number[] = [];
+    const reporter = createTaskRemoteStageReporter({
+      taskId: "stage-backoff",
+      now: () => clock,
+      send: async ({ stepCount }) => {
+        sent.push(stepCount);
+        return { ok: false, status: 429 };
+      },
+    });
+    try {
+      const tool = { stage: "tool", detail: "调用工具: read", callId: "read-1" } as const;
+      reporter.report(tool);
+      await Bun.sleep(0);
+      clock = DEFAULT_REMOTE_STAGE_TOOL_INTERVAL_MS;
+      reporter.report(tool);
+      await Bun.sleep(0);
+      expect(sent).toEqual([1]);
+      clock = 1000;
+      await Bun.sleep(300);
+      expect(sent).toEqual([1, 2]);
+      reporter.dispose();
+      reporter.report(tool);
+      await Bun.sleep(0);
+      expect(sent).toEqual([1, 2]);
+    } finally {
+      reporter.dispose();
+    }
+  });
+
+  for (const sameKeyAgain of [false, true]) {
+    test(`late failure preserves a newer dispatch (same key again: ${sameKeyAgain})`, async () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const sent: string[] = [];
+      const reporter = createTaskRemoteStageReporter({
+        taskId: "stage-race",
+        minIntervalMs: 0,
+        send: async ({ stage, stepCount }) => {
+          sent.push(stage);
+          if (stepCount === 1) {
+            await gate;
+            return { ok: false, status: 503 };
+          }
+          return { ok: true, status: 200 };
+        },
+      });
+      try {
+        reporter.report({ stage: "thinking" });
+        reporter.report({ stage: "responding" });
+        if (sameKeyAgain) reporter.report({ stage: "thinking" });
+        expect(sent).toEqual(["thinking"]);
+        release();
+        await Bun.sleep(0);
+        reporter.report({ stage: sameKeyAgain ? "thinking" : "responding" });
+        await Bun.sleep(0);
+        expect(sent).toEqual(sameKeyAgain ? ["thinking", "responding", "thinking"] : ["thinking", "responding"]);
+      } finally {
+        reporter.dispose();
+      }
+    });
+  }
+
+  test("a queued synchronous send error does not poison subsequent sends", async () => {
+    const sent: number[] = [];
+    const reporter = createTaskRemoteStageReporter({
+      taskId: "stage-queue",
+      minIntervalMs: 0,
+      send: ({ stepCount }) => {
+        sent.push(stepCount);
+        if (stepCount === 2) throw new TypeError("offline");
+        return Promise.resolve({ ok: true, status: 200 });
+      },
+    });
+    try {
+      reporter.report({ stage: "starting" });
+      reporter.report({ stage: "thinking" });
+      await Bun.sleep(0);
+      reporter.report({ stage: "thinking" });
+      await Bun.sleep(0);
+      expect(sent).toEqual([1, 2, 3]);
+    } finally {
+      reporter.dispose();
+    }
+  });
+
   test("dispose() cancels any pending trailing flush so no stray stage fires after turn completion", async () => {
     let clock = 20_000;
     const sent: RemoteTaskStageWirePayload[] = [];
