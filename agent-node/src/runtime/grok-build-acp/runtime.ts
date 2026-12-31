@@ -427,6 +427,27 @@ function isNonRetryableWarmPromptError(error: unknown): boolean {
   return false;
 }
 
+// Positive evidence only: a matching error string from a callback, prompt,
+// drain or cleanup must never authorize the CLI to discard the session.
+class GrokSetupInternalError extends Error {}
+
+export function canRetryGrokSetup(error: unknown, cancelled: boolean): boolean {
+  return !cancelled && error instanceof GrokSetupInternalError;
+}
+
+// The shared classifier also covers ambiguous 5xx and transport failures.
+// After submission only an explicit provider refusal can justify resending.
+function isCapacityRefusal(error: unknown): boolean {
+  const { code, message, data } = rpcErrorParts(error);
+  if (code === undefined || /cancelled|canceled|aborted/i.test(message)) return false;
+  const details = data as { http_status?: unknown; type?: unknown; message?: unknown } | undefined;
+  if (details?.http_status != null) return String(details.http_status) === "429";
+  const reason = message.replace(/^grok ACP error -?\d+: /, "");
+  if (typeof details?.message === "string" && /^API error \(status 429\b/i.test(details.message)) return true;
+  return code === 429 || details?.type === "rate_limit_error" || details?.type === "overloaded_error"
+    || /^(?:selected model is at capacity|model is at capacity|at capacity|overloaded(?:_error)?|rate[_ -]?limit(?:ed| exceeded)?|too many requests|(?:HTTP |status )429|429 too many requests)\b/i.test(reason);
+}
+
 export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpTurnResult> {
   const warm = opts.warmSession;
   if (!warm) {
@@ -437,6 +458,7 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
       return await runGrokAcpTurnCore(opts, warm, true);
     } catch (error) {
       if (error instanceof WarmTurnFallbackError) {
+        if (opts.signal?.aborted || opts.shouldSuppressRetry?.()) throw error;
         if (warm.isClosed()) {
           throw new AcpWarmSessionClosedError();
         }
@@ -555,6 +577,12 @@ async function runGrokAcpTurnCore(
   }
 
   const state = newGrokTurnState(opts.sessionId);
+  // Antigravity shares this runner but has its own recovery contract.
+  const grok = (opts.runtimeLabel ?? "grok") === "grok";
+  // session/load may replay historical tool events without an isReplay flag.
+  let openingSession = false;
+  let submitted = false;
+  let executionSeen = false;
   let acceptingPromptUpdates = false;
   let retained = false;
   let hotSwitchedModel = false;
@@ -596,6 +624,16 @@ async function runGrokAcpTurnCore(
       if (msg?.method === "session/update" && u?.sessionUpdate === "agent_message_chunk" && u?.content?.type === "text" && typeof u.content.text === "string") {
         handshakeReplayText += u.content.text;
       }
+    }
+    // Keep watching during backoff. A delayed notification invalidates a
+    // refusal even when the normal turn reducer is no longer accepting updates.
+    if (grok) {
+      const p = msg.params as { _meta?: { isReplay?: boolean }; update?: { sessionUpdate?: string } } | undefined;
+      const tool = p?.update?.sessionUpdate;
+      if (p?._meta?.isReplay !== true && (
+        (submitted && (msg.method === "_x.ai/session/prompt_complete" || msg.method === "session/update"))
+        || (!(openingSession && opts.sessionId) && (tool === "tool_call" || tool === "tool_call_update"))
+      )) executionSeen = true;
     }
     reduceGrokAcpNotification(state, msg, { ignoreTurnUpdates: !acceptingPromptUpdates });
     if (acceptingPromptUpdates && msg?.method === "session/update") {
@@ -741,6 +779,7 @@ async function runGrokAcpTurnCore(
       // / session/new|load) now uses `handshakeTimeoutMs` (default 45s),
       // decoupled from the long-running `session/prompt` deadline.
       opts.onPhase?.("connecting");
+      openingSession = true;
       const init = await client.request<InitializeResponse>("initialize", initParams, handshakeTimeoutMs);
       initResponseForHook = init;
       noteCatalog(init);
@@ -758,6 +797,7 @@ async function runGrokAcpTurnCore(
       const session = opts.sessionId
         ? await client.request<SessionResponse>("session/load", { sessionId: opts.sessionId, cwd: opts.cwd, mcpServers, ...sessionExtra }, handshakeTimeoutMs)
         : await client.request<SessionResponse>("session/new", { cwd: opts.cwd, mcpServers, ...sessionExtra }, handshakeTimeoutMs);
+      openingSession = false;
       sessionResponseForHook = session;
       noteCatalog(session);
 
@@ -799,6 +839,7 @@ async function runGrokAcpTurnCore(
     let capacityRetries = 0;
     for (;;) {
       const toolsAtStart = state.toolCalls;
+      let awaitingResponse = false;
       try {
         // Do not acknowledge a stop during session setup, retry backoff, or
         // the drain after the runtime has already ended this prompt.
@@ -825,12 +866,24 @@ async function runGrokAcpTurnCore(
           activeTurn.abort = () => onSignalAbort();
           acceptingPromptUpdates = true;
           opts.onPhase?.("prompting");
+          if (grok && (opts.signal?.aborted || userCancelledTurn || opts.shouldSuppressRetry?.())) {
+            throw new Error("Grok ACP turn cancelled before submission");
+          }
+          if (grok && executionSeen) throw new Error(CAPACITY_RETRY_SIDE_EFFECT_TEXT);
+          // Mark before entering the transport: even a write failure can be ambiguous.
+          submitted = true;
           const promptRequest = client.requestWithIdleTimeout("session/prompt", {
             sessionId,
             prompt: [{ type: "text", text: opts.prompt }],
           }, timeoutMs);
-          opts.onSubmitted?.();
+          // An observer exception must not orphan a rejecting transport promise.
+          try { opts.onSubmitted?.(); } catch (error) {
+            void promptRequest.catch(() => undefined);
+            throw error;
+          }
+          awaitingResponse = true;
           promptResponse = await promptRequest;
+          awaitingResponse = false;
         } finally {
           clearActiveAcpTurn(activeTurn);
         }
@@ -848,8 +901,11 @@ async function runGrokAcpTurnCore(
           break;
         }
         if (userCancelledTurn || opts.shouldSuppressRetry?.() || opts.signal?.aborted) throw error;
+        // A callback failure is never a refusal by the provider.
+        if (grok && !awaitingResponse) throw error;
         const message = error instanceof Error ? error.message : String(error);
-        const decision = capacityRetryDecision(capacityRetries, message, state.toolCalls > toolsAtStart);
+        const decision = capacityRetryDecision(capacityRetries, message, state.toolCalls > toolsAtStart || (grok && executionSeen));
+        if (grok && (decision.action === "retry" || decision.action === "exhaust") && !isCapacityRefusal(error)) throw error;
         if (decision.action !== "retry") {
           if (decision.action === "exhaust") {
             throw new Error(CAPACITY_RETRY_EXHAUSTED_TEXT);
@@ -957,23 +1013,28 @@ async function runGrokAcpTurnCore(
         /* noop */
       }
     }
+    const cancelled = userCancelledTurn || opts.signal?.aborted || opts.shouldSuppressRetry?.()
+      || state.lastStopReason === "cancelled" || (error instanceof Error && error.name === "AbortError");
+    const safeSetup = !cancelled && !warm?.isClosed() && state.toolCalls === 0
+      && (!grok || (!submitted && !executionSeen)) && !isNonRetryableWarmPromptError(error);
+    if (grok && safeSetup && openingSession && error instanceof Error
+      && !/cancelled|canceled|aborted/i.test(error.message)
+      && /ACP error -32603\b|Internal error/i.test(error.message)) {
+      throw attachAcpUserReplyText(Object.assign(new GrokSetupInternalError(error.message, { cause: error }),
+        rpcErrorParts(error)), "grok");
+    }
     if (error instanceof WarmTurnFallbackError) {
+      if (!safeSetup) throw new Error("ACP session restart suppressed", { cause: error });
       throw error;
     }
-    if (error instanceof AcpWarmSessionClosedError) {
-      throw error;
-    }
-    if (
-      reusedWarm &&
-      warm &&
-      !warm.isClosed() &&
-      !userCancelledTurn &&
-      !opts.shouldSuppressRetry?.() &&
-      !opts.signal?.aborted &&
-      state.toolCalls === 0 &&
-      !isNonRetryableWarmPromptError(error)
-    ) {
+    if (safeSetup && reusedWarm && warm) {
       throw new WarmTurnFallbackError(sanitizeWarmFallbackCause(error));
+    }
+    if (grok && submitted && !cancelled && error instanceof Error && !isNonRetryableWarmPromptError(error)) {
+      const reason = /idle for/i.test(error.message) ? "长时间未收到事件，静默超时" : "执行结果未知";
+      throw Object.assign(error, {
+        userReplyText: `Grok 已提交请求，${reason}，未自动重试。请先核对会话和工具执行结果，确认未执行后再手动重试。`,
+      });
     }
     throw attachAcpUserReplyText(error, opts.runtimeLabel ?? "grok");
   } finally {

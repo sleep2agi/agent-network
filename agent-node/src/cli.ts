@@ -7837,7 +7837,7 @@ async function processWithGrok(
     throw new Error(grokPreflightMessage(e || {}, String(process.env.PATH || "")));
   }
 
-  const { runGrokAcpTurn } = await import("./runtime/grok-build-acp/runtime");
+  const { runGrokAcpTurn, canRetryGrokSetup } = await import("./runtime/grok-build-acp/runtime");
   const { getDefaultGrokWarmSession, invalidateGrokWarmSession } = await import("./runtime/grok-build-acp/warm-session");
   // #204 — build the commhub MCP entry from this node's *current* identity
   // (ALIAS / AUTH_TOKEN / COMMHUB_URL / RESUME_ID, already resolved at boot
@@ -8200,13 +8200,12 @@ async function processWithGrok(
       scheduleGrokStatusPush();
     }
     if (
-      firstSessionId
-      && !authErr
+      !authErr
       && !isGrokBalanceExhaustedError(e)
-      && /ACP error -32603|Internal error/i.test(message)
+      && canRetryGrokSetup(e, suppressActiveTurnRetries || !!turnMeta?.signal?.aborted)
     ) {
       warn(`[grok] ${message}; retrying once with a fresh session`);
-      clearGrokSession("-32603 internal error");
+      if (firstSessionId) clearGrokSession("-32603 internal error");
       return await runOnce(undefined, "fresh-retry");
     }
     if (!authErr) {
