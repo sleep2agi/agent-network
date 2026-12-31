@@ -11,8 +11,8 @@ import { commhubToolSpecs } from "../src/tools.mjs";
 
 const fast = { heartbeatMs: 60_000, pollMs: 60_000, backoff: { initialMs: 20, maxMs: 80 } };
 
-async function setup({ runTurn, failReplyTimes, ledgerPath } = {}) {
-  const hub = await startFakeHub({ failReplyTimes });
+async function setup({ runTurn, failReplyTimes, replyError, ledgerPath } = {}) {
+  const hub = await startFakeHub({ failReplyTimes, replyError });
   const dir = mkdtempSync(join(tmpdir(), "dsh-commhub-test-"));
   const client = createHubClient({ hub: hub.url, token: hub.token });
   const turns = [];
@@ -30,6 +30,7 @@ test("registers with report_status on start and goes offline on stop", async () 
     assert.equal(t.hub.statuses[0].alias, "dsh-a");
     assert.equal(t.hub.statuses[0].status, "idle");
     assert.equal(t.hub.statuses[0].agent, "dsh");
+    assert.equal(t.hub.statuses[0].config_snapshot?.peer_reply_inbox_capable, true);
     assert.match(t.hub.statuses[0].resume_id, /^dsh-/);
     await t.node.stop();
     assert.equal(t.hub.statuses.at(-1).status, "offline");
@@ -178,4 +179,36 @@ test("an offline target is reported as queued, not as a failure; an unknown alia
     assert.match(specs.commhub_send_message.render(out), /queued .*target offline/);
     await assert.rejects(specs.commhub_send_message.handler({ alias: "no-such-peer", message: "hi" }), /alias_not_found/);
   } finally { await hub.close(); }
+});
+
+test("type=reply arriving over SSE new_reply triggers runTurn without send_reply, and skips self-reply", async () => {
+  const t = await setup();
+  try {
+    await t.node.start();
+    assert.ok(await waitFor(() => t.hub.sseCount() === 1), "SSE subscribed");
+    const peerReplyId = t.hub.addReply("worker finished step 1", "peer-a", "orig-42");
+    t.hub.addReply("self echo", "dsh-a", "orig-43");
+    assert.ok(await waitFor(() => t.hub.inbox.every((m) => m.acked)), "reply rows acked");
+    assert.equal(t.turns.length, 1, "peer reply wakes model once; self-reply skipped");
+    assert.match(t.turns[0], /peer-a/);
+    assert.match(t.turns[0], /worker finished step 1/);
+    assert.equal(t.hub.replies.length, 0, "never send_reply in response to a type=reply");
+    // Re-delivering the same reply row must not re-run the turn.
+    t.hub.inbox.find((m) => m.id === peerReplyId).acked = false;
+    await t.node.drain();
+    assert.equal(t.turns.length, 1);
+    assert.ok(t.hub.inbox.every((m) => m.acked));
+  } finally { await t.cleanup(); }
+});
+
+test("send_reply returning task_not_found or task not found drops stale row instead of looping", async () => {
+  for (const replyError of ["task_not_found", "task not found"]) {
+    const t = await setup({ replyError });
+    try {
+      await t.node.start();
+      t.hub.addTask("stale task");
+      assert.ok(await waitFor(() => t.hub.inbox.every((m) => m.acked)), `acked on ${replyError}`);
+      assert.equal(t.turns.length, 1);
+    } finally { await t.cleanup(); }
+  }
 });

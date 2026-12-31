@@ -14,7 +14,7 @@ export function truncateReply(text) {
 }
 
 const isTerminalAlready = (err) => /reply_task_terminal|already terminal/i.test(String(err?.message ?? err));
-const isReplyTargetGone = (err) => /reply_target_unresolved|task not found|message not found/i.test(String(err?.message ?? err));
+const isReplyTargetGone = (err) => /reply_target_unresolved|task[ _]not[ _]found|message[ _]not[ _]found/i.test(String(err?.message ?? err));
 
 // Only report transport codes to the settings UI, never raw errors, URLs
 // or response bodies. A retryable error on one link does not clear the other.
@@ -103,6 +103,7 @@ export function createCommhubNode(opts) {
           restart_supervised: typeof opts.onConfigUpdate === "function",
           systemd_supervision: "unknown",
           dsh_hot_model_capable: typeof opts.onConfigUpdate === "function",
+          peer_reply_inbox_capable: true,
         },
         ...(typeof opts.onRulesFileRequest === "function" ? { files_capable: true } : {}),
       });
@@ -169,13 +170,46 @@ export function createCommhubNode(opts) {
     log(`task ${id.slice(0, 8)} → ${replyStatus} (${String(text).length} chars)`);
   }
 
+  async function handleReply(msg) {
+    const rowId = String(msg.id);
+    const from = String(msg.from_session ?? "unknown");
+    if (from === alias) {
+      log(`reply ${rowId.slice(0, 8)} from self (${alias}); ack only`);
+      return;
+    }
+    const ledgerKey = `reply:${rowId}`;
+    const seen = ledger.get(ledgerKey);
+    if (seen?.state === "done") {
+      log(`reply ${rowId.slice(0, 8)} already processed; ack only`);
+      return;
+    }
+    const content = String(msg.content ?? "");
+    const inReplyTo = msg.in_reply_to ? String(msg.in_reply_to) : (msg.task_id ? String(msg.task_id) : "");
+    const tag = inReplyTo ? ` (in_reply_to=${inReplyTo})` : "";
+    log(`reply ${rowId.slice(0, 8)} from ${from}${tag}: ${content.slice(0, 60)}`);
+    await heartbeat("working", content);
+    let replyOutcome = "replied";
+    try {
+      await withTimeout(
+        runTurn(`[来自 ${from} 的任务回执${tag}，仅供继续处理，无需自动回复] ${content}`, msg),
+        turnTimeoutMs,
+      );
+    } catch (e) {
+      replyOutcome = "failed";
+      log(`reply ${rowId.slice(0, 8)} turn failed: ${e?.message ?? e}`);
+    }
+    ledger.set(ledgerKey, { state: "done", status: replyOutcome });
+    log(`reply ${rowId.slice(0, 8)} → consumed (${replyOutcome}, no auto-reply)`);
+  }
+
   async function drainOnce() {
     stats.drains++;
     const { messages = [] } = await client.call("get_inbox", { alias, limit: 10 });
     for (const msg of messages) {
       if (stopped) return;
       try {
-        if (msg.type === "task") await handleTask(msg);
+        if (msg.type === "task" || msg.type === "broadcast") await handleTask(msg);
+        else if (msg.type === "reply") await handleReply(msg);
         else log(`skip ${msg.type ?? "message"} ${String(msg.id).slice(0, 8)} from ${msg.from_session ?? "?"}`);
         await client.call("ack_inbox", { alias, message_id: msg.id });
       } catch (e) {
@@ -271,7 +305,7 @@ export function createCommhubNode(opts) {
             void drain();
             void queueConfigUpdate();
             void queueRulesFileRequest();
-          } else if (ev.type === "new_task" || ev.type === "new_message") {
+          } else if (ev.type === "new_task" || ev.type === "new_message" || ev.type === "new_reply" || ev.type === "broadcast") {
             void drain();
           } else if (ev.type === "config_update") {
             void queueConfigUpdate();
