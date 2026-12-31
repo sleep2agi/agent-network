@@ -2,7 +2,7 @@
 // SSE doorbell at /events/<alias>. Enough to exercise the node loop.
 import { createServer } from "node:http";
 
-export async function startFakeHub({ token = "ntok_test", failReplyTimes = 0 } = {}) {
+export async function startFakeHub({ token = "ntok_test", failReplyTimes = 0, replyError = null } = {}) {
   const inbox = [];            // {id, type, task_id, from_session, content, acked}
   const replies = [];          // {in_reply_to, text, status}
   const statuses = [];         // report_status args
@@ -20,6 +20,7 @@ export async function startFakeHub({ token = "ntok_test", failReplyTimes = 0 } =
     ack_inbox: (a) => { const m = inbox.find((x) => x.id === a.message_id); if (m) m.acked = true; return { ok: true }; },
     send_reply: (a) => {
       if (replyFailuresLeft > 0) { replyFailuresLeft--; throw Object.assign(new Error("hub temporarily unavailable"), { http: 503 }); }
+      if (replyError) return { ok: false, error: replyError };
       if (replies.some((r) => r.in_reply_to === a.in_reply_to)) return { ok: false, error: "reply_task_terminal" };
       replies.push({ in_reply_to: a.in_reply_to, text: a.text, status: a.status }); return { ok: true, message_id: `r${++seq}` };
     },
@@ -76,6 +77,12 @@ export async function startFakeHub({ token = "ntok_test", failReplyTimes = 0 } =
       const id = `msg-${++seq}`;
       inbox.push({ id, type: "message", from_session: from, content, acked: false });
       push({ type: "new_message", id });
+      return id;
+    },
+    addReply(content, from = "peer-a", inReplyTo = "orig-task-1") {
+      const id = `reply-${++seq}`;
+      inbox.push({ id, type: "reply", task_id: inReplyTo, in_reply_to: inReplyTo, from_session: from, content, acked: false });
+      push({ type: "new_reply", id, task_id: inReplyTo });
       return id;
     },
     /** Drop every live SSE connection (simulates a hub restart / network blip). */
