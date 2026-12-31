@@ -135,7 +135,7 @@ describe("prepareGrokIsolatedCwd (#204 preview.7)", () => {
     expect(existsSync(join(r2.cwd, "NEW.md"))).toBe(true);
   });
 
-  it("falls back to userCwd (isolated=false) when mkdir fails", () => {
+  it("returns no cwd (isolated=false) when mkdir fails", () => {
     // Make fakeHome non-writable so mkdirSync(<home>/.anet/...) fails.
     chmodSync(fakeHome, 0o555);
     const warns: string[] = [];
@@ -147,20 +147,19 @@ describe("prepareGrokIsolatedCwd (#204 preview.7)", () => {
     });
     chmodSync(fakeHome, 0o755); // restore for cleanup
     expect(r.isolated).toBe(false);
-    expect(r.cwd).toBe(userCwd);
+    expect(r.cwd).toBeNull();
     expect(r.failure).toBe("mkdir");
     expect(r.error).toMatch(/mkdir failed/);
   });
 
-  it("falls back to userCwd when userCwd does not exist (readdir fails)", () => {
+  it("returns no cwd when userCwd does not exist (readdir fails)", () => {
     const r = prepareGrokIsolatedCwd({
       userCwd: join(tmpRoot, "does-not-exist"),
       nodeId: "n_noread",
       home: fakeHome,
     });
     expect(r.isolated).toBe(false);
-    // cwd echoes back input even on failure so caller has a non-empty value
-    expect(r.cwd).toContain("does-not-exist");
+    expect(r.cwd).toBeNull();
     expect(r.failure).toBe("readdir userCwd");
     expect(r.error).toMatch(/readdir userCwd failed/);
   });
@@ -306,9 +305,10 @@ describe("prepareGrokIsolatedCwd (#204 preview.7)", () => {
   for (const part of [".anet", ".anet/nodes/reconcile/grok-cwd"]) {
     it("rejects substituted directory " + part + " before writing through it", () => {
       const path = join(fakeHome, part);
-      mkdirSync(dirname(path), { recursive: true });
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       symlinkSync(userCwd, path, "dir");
-      expect(prepare()).toMatchObject({ isolated: false, failure: "untrusted root", warnings: 0 });
+      expect(prepare()).toMatchObject({ isolated: false, failure: "untrusted root", warnings: 0,
+        error: expect.stringContaining("unsafe directory: " + path) });
       expect(existsSync(join(userCwd, "nodes"))).toBe(false);
       expect(readFileSync(join(userCwd, "README.md"), "utf8")).toBe("user project README\n");
     });

@@ -41,20 +41,31 @@ export interface PrepareGrokIsolatedCwdInput {
   onWarn?: (msg: string) => void;
 }
 
-export interface PrepareGrokIsolatedCwdResult {
-  /** The cwd to pass into ACP `session/new`. Falls back to `userCwd` on failure. */
-  cwd: string;
-  /** True when isolated dir was successfully prepared. */
-  isolated: boolean;
-  /** Number of entries symlinked this call (excludes already-existing). */
+type IsolationFailure = "mkdir" | "readdir userCwd" | "readdir isolatedCwd" | "untrusted root";
+
+export type PrepareGrokIsolatedCwdResult = {
   symlinked: number;
-  /** Number of entries skipped (only `.mcp.json` today). */
   skipped: number;
-  /** Failure message if `isolated === false`. */
-  error?: string;
-  /** Root failures invalidate the entire mirror. Entry warnings do not. */
-  failure?: "mkdir" | "readdir userCwd" | "readdir isolatedCwd" | "untrusted root";
   warnings: number;
+} & (
+  | { isolated: true; cwd: string; failure?: never; error?: never }
+  | { isolated: false; cwd: null; failure: IsolationFailure; error: string }
+);
+
+/** User-facing diagnostics never include local paths or raw filesystem errors. */
+export function requireGrokIsolatedCwd(result: PrepareGrokIsolatedCwdResult): string {
+  if (result.isolated && !result.failure && result.cwd) return result.cwd;
+  const hints: Record<IsolationFailure, string> = {
+    mkdir: "请检查节点目录的写入权限和可用磁盘空间",
+    "readdir userCwd": "请确认项目目录存在且节点用户可读取和进入",
+    "readdir isolatedCwd": "请检查节点用户对 grok-cwd 目录的读取和进入权限",
+    "untrusted root": "请检查节点标识和隔离目录，确保目录归节点用户所有、未被软链替换且同组及其他用户不可写（如 chmod 700）。若 grok-cwd 内有 .mcp.json，请先备份并移出隔离目录",
+  };
+  const hint = hints[result.failure ?? "untrusted root"];
+  const userReplyText = "Grok 工作目录隔离失败，本回合未启动 ACP。" + hint + "，修复后请重试。";
+  throw Object.assign(new Error(userReplyText), {
+    code: "GROK_CWD_ISOLATION_FAILED", failure: result.failure, userReplyText,
+  });
 }
 
 /**
@@ -78,7 +89,7 @@ export function prepareGrokIsolatedCwd(
   const nodeKey = rawKey.replace(/[^A-Za-z0-9._-]/g, "_");
   const isolatedCwd = join(home, ".anet", "nodes", nodeKey, "grok-cwd");
 
-  let failure: NonNullable<PrepareGrokIsolatedCwdResult["failure"]> = "untrusted root";
+  let failure: IsolationFailure = "untrusted root";
   let entries: string[];
   let existing: string[];
   try {
@@ -106,7 +117,7 @@ export function prepareGrokIsolatedCwd(
       throw new Error("project overlaps mirror or mirror contains .mcp.json");
     }
   } catch (e: any) {
-    return { cwd: opts.userCwd, isolated: false, symlinked: 0, skipped: 0, warnings: 0,
+    return { cwd: null, isolated: false, symlinked: 0, skipped: 0, warnings: 0,
       failure, error: failure + " failed: " + (e?.message || e) };
   }
 

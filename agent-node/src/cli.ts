@@ -7927,19 +7927,19 @@ async function processWithGrok(
   // unit-tested without spinning up a real Grok agent (preview.7 Phase 2
   // smoke ran into the obvious "exercising algorithm end-to-end needs
   // real Grok + xAI auth" problem).
-  const { prepareGrokIsolatedCwd } = await import("./grok-isolated-cwd");
+  const { prepareGrokIsolatedCwd, requireGrokIsolatedCwd } = await import("./grok-isolated-cwd");
   const isolatedResult = prepareGrokIsolatedCwd({
     userCwd: process.cwd(),
     nodeId: NODE_ID,
     alias: ALIAS,
     onWarn: (m) => warn(`[grok] ${m}`),
   });
-  if (isolatedResult.isolated) {
-    log(`[grok] #204 isolated cwd: ${isolatedResult.cwd} (symlinked=${isolatedResult.symlinked}, skipped=${isolatedResult.skipped})`);
-  } else {
-    warn(`[grok] #204 isolated cwd failed: ${isolatedResult.error} — falling back to process.cwd(), may re-read project .mcp.json`);
+  // #53 Never let ACP discover the project's .mcp.json on isolation failure.
+  if (!isolatedResult.isolated) {
+    warn(`[grok] #53 isolated cwd failed (${isolatedResult.failure}): ${isolatedResult.error}`);
   }
-  const grokCwd = isolatedResult.cwd;
+  const grokCwd = requireGrokIsolatedCwd(isolatedResult);
+  log(`[grok] #204 isolated cwd: ${grokCwd} (symlinked=${isolatedResult.symlinked}, skipped=${isolatedResult.skipped})`);
 
   // #213 — On the very first processWithGrok call after a resume, prepend
   // a hint listing un-closed-loop outbound tasks so the LLM sees its
