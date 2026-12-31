@@ -18,6 +18,7 @@
 
 import { createHash } from "node:crypto";
 import { db, metaJsonHasFileIdSql, uuidv4 } from "./db.js";
+import "./member-display-name.js";
 import { isAgentRestricted } from "./agent-access.js";
 import { pushUserEvent, hasUserSubscribers } from "./push.js";
 import { DM_FILE_SCOPE, FILE_ID_REGEX, MAX_REMOTE_UPLOAD_BYTES, validateAttachments } from "./uploads.js";
@@ -214,11 +215,12 @@ export const LAST_MESSAGE_PREVIEW_CHARS = 80;
  */
 export function lastGroupMessagesFor(networkId: string, userId: string): Map<string, GroupLastMessage> {
   const rows = db.all<{ group_id: string; sender_user_id: string; from_session: string; content: string; meta_json: string | null; created_at: string; username: string | null; display_name: string | null }>(
-    `SELECT g.group_id, g.sender_user_id, g.from_session, g.content, g.meta_json, g.created_at, u.username, u.display_name
+    `SELECT g.group_id, g.sender_user_id, g.from_session, g.content, g.meta_json, g.created_at, u.username, NULLIF(COALESCE(nm.display_name_override, u.display_name), '') AS display_name
        FROM chat_group_members m
        JOIN chat_group_messages g ON g.group_id = m.group_id
         AND g.seq = (SELECT MAX(g2.seq) FROM chat_group_messages g2 WHERE g2.group_id = m.group_id)
        LEFT JOIN users u ON u.user_id = g.sender_user_id
+       LEFT JOIN network_members nm ON nm.network_id=m.network_id AND nm.user_id=g.sender_user_id
       WHERE m.network_id = ?1 AND m.user_id = ?2`,
     networkId, userId,
   );

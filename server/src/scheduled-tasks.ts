@@ -3,6 +3,7 @@ import { bindRequirementWake, parseRequirementWake, publicRequirementWake, requi
 import { scheduledOutcomeGuidance } from "./scheduled-outcome-guidance.js";
 import { parseBackoffPolicy, refreshScheduledBackoff } from "./scheduled-backoff.js";
 import { db, logTaskEvent } from "./db.js";
+import "./member-display-name.js";
 import { sessionTaskOnDispatch } from "./session-task-on-dispatch.js";
 import { TASK_CONTENT_MAX, sessionTaskPreview } from "./shared/task-content-limit.js";
 import { assertNodeActive } from "./lifecycle-guard.js";
@@ -916,8 +917,10 @@ type WatcherPublic = { user_id: string; username: string; display_name: string }
 
 function scheduleWatchers(scheduleId: string): WatcherPublic[] {
   return db.all<{ user_id: string; username: string; display_name: string | null }>(
-    `SELECT w.user_id, u.username, u.display_name
+    `SELECT w.user_id, u.username, NULLIF(COALESCE(nm.display_name_override, u.display_name), '') AS display_name
      FROM scheduled_task_watchers w JOIN users u ON u.user_id = w.user_id
+     JOIN scheduled_tasks st ON st.schedule_id=w.schedule_id
+     LEFT JOIN network_members nm ON nm.network_id=st.network_id AND nm.user_id=w.user_id
      WHERE w.schedule_id = ?1 ORDER BY u.username`,
     [scheduleId],
   ).map(row => ({ user_id: row.user_id, username: row.username, display_name: row.display_name ?? "" }));

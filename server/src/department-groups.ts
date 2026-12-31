@@ -23,6 +23,7 @@
 // groupTx 正常返回且已回到最外层 → flush;抛错(整个回滚,或内层 savepoint 回滚)→ 丢掉这一层记下的那些。
 
 import { db, metaJsonHasFileIdSql, uuidv4 } from "./db.js";
+import "./member-display-name.js";
 import { departmentSubtree, membersIn } from "./department-heads.js";
 import { pushUserEvent } from "./push.js";
 
@@ -250,8 +251,9 @@ export function publicDisplayName(username: string | null | undefined, displayNa
 }
 
 type MemberRow = { user_id: string; source: string; joined_at: string; username: string | null; display_name: string | null };
-const MEMBER_SELECT = `SELECT m.user_id, m.source, m.joined_at, u.username, u.display_name
-  FROM chat_group_members m LEFT JOIN users u ON u.user_id = m.user_id`;
+const MEMBER_SELECT = `SELECT m.user_id, m.source, m.joined_at, u.username, NULLIF(COALESCE(nm.display_name_override, u.display_name), '') AS display_name
+  FROM chat_group_members m LEFT JOIN users u ON u.user_id = m.user_id
+  LEFT JOIN network_members nm ON nm.network_id=m.network_id AND nm.user_id=m.user_id`;
 const toMember = (r: MemberRow): ChatGroupMember => ({
   user_id: r.user_id, source: r.source, joined_at: r.joined_at,
   username: r.username ?? "", display_name: publicDisplayName(r.username, r.display_name),
