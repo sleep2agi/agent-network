@@ -139,6 +139,7 @@ import {
 } from "./runtime/grok-build-acp/grok-billing-probe.js";
 import {
   buildGrokCatalogSnapshotFields,
+  GrokSwitchTracker,
   buildGrokHomeEnvOverride,
   classifyGrokModelAuthError,
   grokCatalogFieldsChanged,
@@ -2200,6 +2201,12 @@ let grokQuotaSnapshot: GrokQuotaSnapshot | null = null;
 let grokModelAuthState: ModelAuthState = "unknown";
 let grokSupportsImagePrompt: boolean | null = null;
 let grokLoginGeneration = 0;
+const grokSwitches = new GrokSwitchTracker();
+function resetGrokSwitches() {
+  grokSwitches.reset();
+  grokEffectiveModel = undefined;
+  grokModelSource = undefined;
+}
 let grokEffectiveModel: string | undefined;
 let grokModelSource: "readback" | "set_model" | "argv" | "default" | undefined;
 let grokInitialReportReady = false;
@@ -2429,6 +2436,7 @@ function grokLoginSnapshotFields(): Record<string, unknown> {
 function grokCatalogSnapshotFields(): Record<string, unknown> {
   return buildGrokCatalogSnapshotFields({
     executionMode: GROK_EXECUTION_MODE,
+    switches: grokSwitches.fields(MODEL?.trim(), resolveGrokReasoningEffort(fileConfig.flags)),
     catalog: grokCatalogCache?.current() ?? null,
     quota: grokQuotaSnapshot,
   });
@@ -3633,7 +3641,8 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // #1958 — informational; the hub's RFC-024 content-match reads
       // snapshot.model (still the configured value) field-by-field, so extra
       // keys are safe and older hubs drop them (non-strict object).
-      ...(RUNTIME === "grok" && grokEffectiveModel ? { model_effective: grokEffectiveModel, model_source: grokModelSource } : {}),
+      ...(RUNTIME === "grok" && grokModelSource ? { model_source: grokModelSource,
+        ...(grokEffectiveModel ? { model_effective: grokEffectiveModel } : {}) } : {}),
       ...(RUNTIME === "antigravity" && agyEffectiveModel ? { model_effective: agyEffectiveModel, model_source: agyModelSource } : {}),
       // #2293 —— 节点自报的 OpenCode V2 模型清单与 loopback 端点。
       // 🔴 必须在 **config_snapshot 里面**：report_status 的顶层 schema 不认这两个键，
@@ -5052,6 +5061,7 @@ function ensureHotSecretsController(): HotSecretController | null {
           // 3b. grok-build-acp keeps a warm ACP child across turns (#6174); invalidate it
           //     so the next turn spawns fresh with the updated process.env while keeping grokSessionId.
           if (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp") {
+            resetGrokSwitches();
             await import("./runtime/grok-build-acp/warm-session")
               .then((m) => m.invalidateGrokWarmSession("hot-secret-applied"))
               .catch(() => undefined);
@@ -7991,6 +8001,7 @@ async function processWithGrok(
   const runOnce = async (sessionId?: string, label = "primary") => {
     const t0 = Date.now();
     const turnLoginGen = grokLoginGeneration;
+    const switchTurn = grokSwitches.begin();
     let activeTurnSessionId = sessionId;
     const grokReasoningEffort = resolveGrokReasoningEffort(fileConfig.flags);
     const defaultGrokHome = process.env.GROK_HOME?.trim() || join(homedir(), ".grok");
@@ -8026,6 +8037,14 @@ async function processWithGrok(
       warmSession: getDefaultGrokWarmSession(),
       hotModelSwitch: true,
       reasoningEffort: grokReasoningEffort,
+      onSwitch: (axis, value) => {
+        if (grokLoginGeneration !== turnLoginGen || !switchTurn.record(axis, value)) return;
+        if (axis === "model") {
+          grokEffectiveModel = value.status === "confirmed" ? value.desired : undefined;
+          grokModelSource = grokEffectiveModel ? "readback" : undefined;
+        }
+        scheduleGrokStatusPush();
+      },
       probeBilling: true,
       shouldProbeBilling: () => {
         if (!grokBillingProber) return true;
@@ -8083,6 +8102,10 @@ async function processWithGrok(
         }
       },
       onPhase: (phase) => {
+        if (phase === "spawning" && switchTurn.cold()) {
+          grokEffectiveModel = undefined;
+          grokModelSource = undefined;
+        }
         localStreamBus.emitPhase(phase);
         const stageUpdate = summarizePhaseForRemoteStage(phase);
         if (stageUpdate) evidence?.reportStage?.(stageUpdate);
@@ -8143,16 +8166,17 @@ async function processWithGrok(
       if (summary) log(summary.line);
     }
     const dt = Date.now() - t0;
-    if (grokLoginGeneration === turnLoginGen) {
+    if (grokLoginGeneration === turnLoginGen && switchTurn.current()) {
       let shouldPush = false;
       if (grokModelAuthState !== "ok") {
         grokModelAuthState = "ok";
         grokLoginStateMonitor?.refresh();
         shouldPush = true;
       }
-      if (result.effectiveModel !== grokEffectiveModel || result.modelSource !== grokModelSource) {
-        grokEffectiveModel = result.effectiveModel;
-        grokModelSource = result.modelSource;
+      const effective = result.modelSource === "default" ? result.effectiveModel : grokEffectiveModel;
+      if (effective !== grokEffectiveModel || result.modelSource !== grokModelSource) {
+        grokEffectiveModel = effective;
+        grokModelSource = result.modelSource === "readback" && !effective ? undefined : result.modelSource;
         shouldPush = true;
         log(`[grok] #1958 model=${result.effectiveModel ?? "(unknown)"} source=${result.modelSource}${MODEL && result.effectiveModel !== MODEL ? ` configured=${MODEL}` : ""}`);
       }
@@ -12332,6 +12356,9 @@ async function processConfigUpdate(): Promise<void> {
           .then((m) => m.invalidateAgyWarmSession("hot-model-update"))
           .catch(() => undefined);
       }
+      if (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp" && (update.patch.model !== undefined || effort !== undefined)) {
+        grokSwitches.configure(update.patch.model !== undefined, effort !== undefined);
+      }
       if (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp" && update.patch.model !== undefined) {
         MODEL = update.patch.model;
         // Clear prior turn's readback so model_effective awaits verification on the
@@ -13451,15 +13478,15 @@ if (RUNTIME === "grok") {
     (startupCatalogTimer as any)?.unref?.();
     const periodicCatalogTimer = setInterval(() => { void refreshGrokCatalogAndPush(false); }, 10 * 60_000);
     (periodicCatalogTimer as any)?.unref?.();
+    let previousLogin = grokLoginStateMonitor.current();
     grokLoginManager = createGrokLoginManager({
       grokHome: resolvedGrokHome,
       getBinary: () => startupBinary,
       onLoginSuccess: async () => {
         grokLoginGeneration += 1;
+        resetGrokSwitches();
         grokModelAuthState = "ok";
         grokQuotaSnapshot = null;
-        grokEffectiveModel = undefined;
-        grokModelSource = undefined;
         grokUsageAccumulator.reset();
         runtimeContextUsageHeartbeatSnapshot = null;
         clearGrokSession("grok_login_switched");
@@ -13468,7 +13495,7 @@ if (RUNTIME === "grok") {
             .then((m) => m.invalidateGrokWarmSession("grok_login_switched"))
             .catch(() => undefined);
         }
-        grokLoginStateMonitor?.refresh();
+        previousLogin = grokLoginStateMonitor?.refresh() ?? previousLogin;
         await Promise.all([
           grokCatalogCache?.forceRefresh().catch(() => undefined),
           grokBillingProber?.probeIfDue({ force: true }).catch(() => undefined),
@@ -13476,12 +13503,19 @@ if (RUNTIME === "grok") {
         await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
       },
     });
+    // current() may itself refresh the monitor before tick(). Keep an independent baseline.
     setInterval(() => {
       try {
-        const prevState = grokLoginStateMonitor?.current().state;
-        const stateChanged = grokLoginStateMonitor?.tick() ?? false;
-        const nextState = grokLoginStateMonitor?.current().state;
-        if (stateChanged && prevState !== "logged_in" && nextState === "logged_in") {
+        grokLoginStateMonitor?.tick();
+        const next = grokLoginStateMonitor?.current();
+        if (!next) return;
+        const stateChanged = previousLogin.state !== next.state || previousLogin.account !== next.account;
+        previousLogin = next;
+        if (stateChanged) {
+          grokLoginGeneration++;
+          resetGrokSwitches();
+        }
+        if (stateChanged && next.state === "logged_in") {
           grokModelAuthState = "ok";
           grokQuotaSnapshot = null;
           if (GROK_EXECUTION_MODE === "acp") {
