@@ -7,6 +7,8 @@
 //   - `item/started` (tool items)                                    → `tool_start`
 //   - `item/completed` (tool items; fallback reasoning/agentMessage) → `tool_end` / `thinking` / `text_delta`
 //
+// Opt-in summary mode replaces the legacy reasoning mapping for this task.
+// Only official summaryTextDelta notifications can become public_summary.
 // Invariants:
 //   1. Strictly filters to the bound `threadId` and active `turnId` so human TUI
 //      turns or other threads never leak into this task's IPC stream.
@@ -196,6 +198,7 @@ interface TrackedCodexTool {
 export interface CodexAppServerLiveStreamTrackerOptions {
   threadId: () => string;
   onEvent: (event: CodexAppServerLiveEvent) => void;
+  publicSummary?: { taskId: string; ownsTurn: (id: string) => boolean };
   now?: () => number;
 }
 
@@ -275,6 +278,16 @@ export function createCodexAppServerLiveStreamTracker(
     const p = rawParams as Record<string, any>;
     if (!matchesScope(p)) return;
 
+    const summary = opts.publicSummary;
+    if (summary && method.startsWith("item/reasoning/")) {
+      if (method !== "item/reasoning/summaryTextDelta" || !summary.taskId.trim()
+        || !boundTurnId || p.turnId !== boundTurnId || p.threadId !== opts.threadId()
+        || !summary.ownsTurn(boundTurnId) || (p.taskId !== undefined && p.taskId !== summary.taskId)
+        || typeof p.delta !== "string" || !p.delta) return;
+      opts.onEvent({ kind: "public_summary", source: method, taskId: summary.taskId, text: p.delta });
+      return;
+    }
+
     if (
       method === "item/reasoning/summaryTextDelta"
       || method === "item/reasoning/textDelta"
@@ -336,6 +349,7 @@ export function createCodexAppServerLiveStreamTracker(
       const itemId = typeof item.id === "string" ? item.id : "";
 
       if (isReasoningType(norm)) {
+        if (summary) return;
         if ((itemId && streamedReasoningItems.has(itemId)) || unnamedReasoningDeltaSeen) {
           unnamedReasoningDeltaSeen = false;
           return;

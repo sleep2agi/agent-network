@@ -671,6 +671,7 @@ export function summarizeLiveStreamEventForRemoteStage(
   event: LocalStreamLiveEvent,
   opts: SanitizeRemoteStageOptions = {},
 ): RemoteTaskStageUpdate | null {
+  if (event.kind === "public_summary") return null; // Local IPC only.
   if (event.kind === "thinking") return { stage: "thinking", detail: "正在思考…" };
   if (event.kind === "text_delta") return { stage: "responding", detail: "正在生成回复…" };
   const baseName = typeof event.name === "string" && event.name.trim()

@@ -7379,6 +7379,7 @@ async function processWithCodexAppServer(
           if (status >= 400 && ![404, 405, 501].includes(status)) debug(`[queue] receipt HTTP ${status}`);
         } : undefined,
     log,
+    publicSummaryEnabled: process.env.ANET_CODEX_PUBLIC_SUMMARY === "1",
     onLiveEvent: (ev) => {
       emitLiveStreamEventToBus(localStreamBus, ev, taskId);
       const stageUpdate = summarizeLiveStreamEventForRemoteStage(ev);
