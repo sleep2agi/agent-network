@@ -30,6 +30,8 @@ describe("🔴 grok 预检:三种失败必须说成三句不同的话", () => {
     expect(s.replace(/\*/g, "")).toContain("不等于没装");
     expect(s).not.toContain("Install Grok Build CLI");
     expect(s).toContain("~/.grok/bin");
+    expect(s).toContain("~/.local/bin");
+    expect(s).toContain("daemonExtraPath");
   });
 
   /* 🔴 真机上就是这一条把人坑了:在自己 shell 里 export 完全无效。 */
@@ -44,9 +46,7 @@ describe("🔴 grok 预检:三种失败必须说成三句不同的话", () => {
     expect(grokPreflightMessage({ code: "ENOENT" }, PATH_SAMPLE)).toContain(PATH_SAMPLE);
   });
 
-  /* 🔴 GROK_BINARY 只有 grok-build-cli 那条路读,ACP 从没读过它。
-   * 建议一个本运行时无效的开关 = 把这条报错的毛病换个方向再犯一次。 */
-  test("🔴 任何一种都不许建议 GROK_BINARY(ACP 不读它)", () => {
+  test("daemon 子进程不保证继承环境覆盖，不能将它建议为通用修法", () => {
     for (const c of CASES) {
       expect(grokPreflightMessage(c, PATH_SAMPLE)).not.toContain("GROK_BINARY");
     }

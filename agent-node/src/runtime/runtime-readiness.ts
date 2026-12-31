@@ -18,6 +18,7 @@
 // 🔴 输出里不出现机器路径:reason 只引用 `~/.codex/auth.json` 这类通用写法。
 //    版本号只取正则匹配出的 `x.y.z…`,`--version` 的其余输出一律丢弃。
 
+import { inspectGrokBinary, resolveGrokBinary, type GrokBinaryPin, type GrokResolutionInput } from "./grok-binary-pin.js";
 import { execFile } from "node:child_process";
 import { accessSync, constants, readdirSync, readFileSync, statSync } from "node:fs";
 import { connect as netConnect } from "node:net";
@@ -175,7 +176,7 @@ const SPECS: Record<string, RuntimeSpec> = {
   },
   "grok-build-acp": {
     cli: "grok",
-    installHint: `安装 grok CLI,${ON_CHILD_PATH}`,
+    installHint: `检查 ~/.local/bin/grok、~/.grok/bin/grok 的可执行权限及目录信任，${ON_CHILD_PATH}`,
     authFiles: [".grok/auth.json"],
     authEnvKeys: [],
     loginHint: GROK_LOGIN_HINT,
@@ -183,7 +184,7 @@ const SPECS: Record<string, RuntimeSpec> = {
   },
   "grok-build-cli": {
     cli: "grok",
-    installHint: `安装 grok CLI,${ON_CHILD_PATH}`,
+    installHint: `检查 ~/.local/bin/grok、~/.grok/bin/grok 的可执行权限及目录信任，${ON_CHILD_PATH}`,
     authFiles: [".grok/auth.json"],
     authEnvKeys: [],
     loginHint: GROK_LOGIN_HINT,
@@ -289,6 +290,8 @@ export async function requiredCliStatus(
   childEnv: Record<string, string | undefined>,
   io: Pick<ReadinessDeps, "resolveOnPath" | "execVersion"> & {
     platform?: NodeJS.Platform;
+    grokPin?: GrokBinaryPin;
+    inspectGrok?: GrokResolutionInput["inspect"];
     candidatesOnPath?: (command: string, pathValue: string) => string[];
   },
   stepTimeoutMs: number,
@@ -298,7 +301,12 @@ export async function requiredCliStatus(
   if (!spec?.cli) return { cli: "not_required" };
   const command = spec.cli;
   if (!acceptVersion) {
-    const abs = io.resolveOnPath(command, pathValue);
+    const abs = command === "grok"
+      ? resolveGrokBinary({
+          env: { ...childEnv, PATH: pathValue }, config: io.grokPin, platform: io.platform ?? process.platform,
+          resolveOnPath: (bin, path) => io.resolveOnPath(bin, path), inspect: io.inspectGrok ?? inspectGrokBinary,
+        }).binary
+      : io.resolveOnPath(command, pathValue);
     if (!abs) return { cli: "missing", command };
     const r = await io.execVersion(abs, childEnv, stepTimeoutMs);
     if (r.kind === "ok") return { cli: "found", command, version: extractVersion(r.stdout) };
