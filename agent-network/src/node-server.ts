@@ -13,7 +13,7 @@ import { collectOsUser } from "./os-user";
  *   COMMHUB_URL, COMMHUB_TOKEN
  */
 
-import { inboundChannelMeta } from "./channel-meta.js";
+import { inboundChannelMeta, shouldSkipChannelSelfReply } from "./channel-meta.js";
 import { drainInbox } from "./inbox-drain";
 import { createSingleFlight, inboxPollIntervalMs, isInboxWakeEvent, startInboxSafetyNet } from "./channel-inbox-wake";
 import { readFileSync, existsSync } from "fs";
@@ -310,6 +310,7 @@ const mcp = new Server(
           `  • If the sender is another agent node: commhub_send_peer_reply(task_id="<the task_id you were sent>", text="<your reply>") — ONE call that wakes the peer AND closes the task you were sent (RFC-030). Do not also send_task the same reply.`,
           `    Only if commhub_send_peer_reply is missing from your tool list: commhub_send_task(alias, task) to wake them, THEN commhub_reply(task_id, status="completed") to close. Skip the close and the task stays open forever (#519).`,
           `  • Only use commhub_reply when the sender is the Dashboard/UI (task_id came from a browser chat). Use status="completed" (terminal) so send_reply routes it, updates the task row (Dashboard displays it), and emits new_reply SSE for the live Dashboard viewer. Non-terminal status (in_progress/blocked/error) just updates your session status and does NOT reach the Dashboard.`,
+          `  • When a message arrives with msg_type="reply" (reply_expected="false"), it is a terminal peer reply to work you dispatched — process it and continue your task, NEVER call commhub_reply or commhub_send_peer_reply on it (replying to a reply creates a loop).`,
           `You can also use commhub_report_status to update your session status.`,
           `Session alias: ${ALIAS}`,
         ].join("\n"),
@@ -708,6 +709,10 @@ async function reregister(): Promise<void> {
       files_capable: true,
       // app#225 follow-up —— 独立节点密钥:能力 + 已加载的 key 名(值永不出节点)。
       ...nodeSecretsReportFields(NODE_SECRET_SCOPE),
+      config_snapshot: {
+        ...(NODE_SECRET_SCOPE ? { node_secrets_capable: true as const } : {}),
+        peer_reply_inbox_capable: true as const,
+      },
     });
     log(`re-registered as "${ALIAS}" after SSE reconnect`);
   } catch (e) {
@@ -796,6 +801,8 @@ async function handleSSEEvent(event: any) {
     void drainRulesFileRequests({ callCommHub, workDir: process.cwd(), log }, "connect catch-up");
     // app#225 follow-up —— 独立节点密钥同理:断线期间的 nsk_* 请求仍 pending,连上后补拉。
     void drainNodeSecrets(nodeSecretDoorbellDeps(), "connect catch-up");
+    // 断线/重启期间积压在 inbox 里的任务或对端回执，连上 SSE 后立即补拉一次（单飞去重）。
+    void drainChannelInbox();
     return;
   }
 
@@ -849,6 +856,11 @@ const drainChannelInbox = createSingleFlight(async () => {
     pageSize: 5,
     fetchPage: (limit) => callCommHub("get_inbox", { alias: ALIAS, limit }),
     handle: async (msg) => {
+    if (shouldSkipChannelSelfReply(msg, ALIAS)) {
+      log(`→ skip self-reply ${String(msg.id).slice(0, 8)} from ${ALIAS}; ack only`);
+      await callCommHub("ack_inbox", { alias: ALIAS, message_id: msg.id });
+      return;
+    }
     let channelContent = String(msg.content || "");
     try {
       const attachments = await downloadChannelAttachments(msg, {
@@ -953,6 +965,10 @@ async function main() {
     files_capable: true,
     // app#225 follow-up —— 独立节点密钥:能力 + 已加载的 key 名(值永不出节点)。
     ...nodeSecretsReportFields(NODE_SECRET_SCOPE),
+    config_snapshot: {
+      ...(NODE_SECRET_SCOPE ? { node_secrets_capable: true as const } : {}),
+      peer_reply_inbox_capable: true as const,
+    },
   })
     .then(() => log(`registered as "${ALIAS}" (${RESUME_ID.slice(0, 8)})`))
     .catch((e) => log(`warning: could not register: ${e}`));
@@ -988,6 +1004,10 @@ async function main() {
       files_capable: true,
       // app#225 follow-up —— 独立节点密钥:能力 + 已加载的 key 名(值永不出节点)。
       ...nodeSecretsReportFields(NODE_SECRET_SCOPE),
+      config_snapshot: {
+        ...(NODE_SECRET_SCOPE ? { node_secrets_capable: true as const } : {}),
+        peer_reply_inbox_capable: true as const,
+      },
     }).catch((e) => log(`heartbeat failed: ${e}`));
   }, 3 * 60 * 1000);
 

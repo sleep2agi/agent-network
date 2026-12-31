@@ -8,10 +8,13 @@
  * handler, where nothing could see it. */
 export function inboundChannelMeta(msg: {
   id: string;
+  type?: string | null;
   from_session?: string | null;
   priority?: string | null;
   created_at?: string | null;
+  in_reply_to?: string | null;
 }): Record<string, string> {
+  const msgType = typeof msg.type === "string" && msg.type.trim() ? msg.type.trim() : "task";
   return {
     sender: msg.from_session || "hub",
     sender_id: "commhub",
@@ -24,6 +27,9 @@ export function inboundChannelMeta(msg: {
     // one still-unacked row. Renaming would break send_reply routing
     // (taskOriginators and ack_inbox are both keyed on msg.id) — document it.
     task_id: msg.id,
+    msg_type: msgType,
+    reply_expected: msgType === "reply" ? "false" : "true",
+    ...(msg.in_reply_to ? { in_reply_to: String(msg.in_reply_to) } : {}),
     priority: msg.priority || "normal",
     // Hub already returns created_at from get_inbox; it was fetched and then
     // dropped here. Without it a 30-hour-old unacked row and a message sent one
@@ -32,4 +38,12 @@ export function inboundChannelMeta(msg: {
     // carried `ts` all along.
     ts: String(msg.created_at ?? ""),
   };
+}
+
+/** Terminal self-replies (`from === alias && type === "reply"`) should only be acked, never re-injected. */
+export function shouldSkipChannelSelfReply(
+  msg: { type?: string | null; from_session?: string | null },
+  alias: string,
+): boolean {
+  return msg.type === "reply" && typeof msg.from_session === "string" && msg.from_session === alias;
 }
