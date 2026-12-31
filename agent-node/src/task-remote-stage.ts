@@ -814,12 +814,13 @@ export function createTaskRemoteStageReporter(
     return toolBurstTokens >= 1 ? toolIntervalMs : sustainedToolIntervalMs;
   };
 
-  const handleSendResult = (res: RemoteTaskStageSendResult) => {
-    if (!res.ok && res.status === 429) {
+  const handleSendResult = (res: RemoteTaskStageSendResult, releaseMarker: () => void) => {
+    if (res.ok) return;
+    if (res.status === 429) {
       toolBurstTokens = 0;
       lastBurstRefillAt = now();
     }
-    if (!res.ok && isOldHubStageUnsupported(res)) {
+    if (isOldHubStageUnsupported(res)) {
       localUnsupported = true;
       clearTimer();
       toolQueue.length = 0;
@@ -828,6 +829,11 @@ export function createTaskRemoteStageReporter(
       opts.debug?.(
         `[remote-stage] hub returned HTTP ${res.status}${res.error ? ` (${res.error})` : ""}; silently disabling remote stage updates for this process`,
       );
+      return;
+    }
+    const { status } = res;
+    if (status == null || status === 0 || status === 429 || (status >= 500 && status < 600)) {
+      releaseMarker();
     }
   };
 
@@ -857,31 +863,29 @@ export function createTaskRemoteStageReporter(
       stepCount,
     };
 
-    if (!inFlight) {
-      let settled = false;
-      let p: Promise<void>;
+    // A newer dispatch may already be queued, even with the same key (A → B → A).
+    // Release only our own marker. Keep lastSentAt and wait for another event.
+    const generation = stepCount;
+    const releaseMarker = () => {
+      if (generation === stepCount && key === lastSentKey) lastSentKey = "";
+    };
+    const send = async () => {
+      if (isDisabled()) return;
+      let result: RemoteTaskStageSendResult;
       try {
-        p = Promise.resolve(opts.send(payload)).then(handleSendResult);
-      } catch (err: unknown) {
-        p = Promise.reject(err);
+        result = await opts.send(payload);
+      } catch (err) {
+        releaseMarker();
+        throw err;
       }
-      const tracked = p.catch(handleSendError).finally(() => {
-        settled = true;
-        if (inFlight === tracked) inFlight = null;
-      });
-      if (!settled) inFlight = tracked;
-      return;
-    }
+      handleSendResult(result, releaseMarker);
+    };
 
-    const next = inFlight
-      .then(() => {
-        if (isDisabled()) return;
-        return Promise.resolve(opts.send(payload)).then(handleSendResult).catch(handleSendError);
-      })
-      .finally(() => {
-        if (inFlight === next) inFlight = null;
-      });
-    inFlight = next;
+    const pending = inFlight ? inFlight.then(send) : send();
+    const tracked = pending.catch(handleSendError).finally(() => {
+      if (inFlight === tracked) inFlight = null;
+    });
+    inFlight = tracked;
   };
 
   const armTimer = (at: number, waitMs: number) => {
