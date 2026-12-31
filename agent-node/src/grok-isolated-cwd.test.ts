@@ -9,14 +9,20 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
   mkdirSync,
   mkdtempSync,
   readlinkSync,
   rmSync,
   writeFileSync,
 } from "fs";
-import { join } from "path";
+import { dirname, join, relative } from "path";
 import { tmpdir } from "os";
 import { prepareGrokIsolatedCwd } from "./grok-isolated-cwd";
 
@@ -124,7 +130,7 @@ describe("prepareGrokIsolatedCwd (#204 preview.7)", () => {
     // User adds a new file after first prepare (mid-session)
     writeFileSync(join(userCwd, "NEW.md"), "newly added\n");
     const r2 = prepareGrokIsolatedCwd({ userCwd, nodeId: "n_fresh", home: fakeHome });
-    // Old 3 are existsSync-hit → not re-symlinked; only NEW.md is added.
+    // Old 3 match their source paths → not re-symlinked; only NEW.md is added.
     expect(r2.symlinked).toBe(1);
     expect(existsSync(join(r2.cwd, "NEW.md"))).toBe(true);
   });
@@ -142,6 +148,7 @@ describe("prepareGrokIsolatedCwd (#204 preview.7)", () => {
     chmodSync(fakeHome, 0o755); // restore for cleanup
     expect(r.isolated).toBe(false);
     expect(r.cwd).toBe(userCwd);
+    expect(r.failure).toBe("mkdir");
     expect(r.error).toMatch(/mkdir failed/);
   });
 
@@ -154,6 +161,7 @@ describe("prepareGrokIsolatedCwd (#204 preview.7)", () => {
     expect(r.isolated).toBe(false);
     // cwd echoes back input even on failure so caller has a non-empty value
     expect(r.cwd).toContain("does-not-exist");
+    expect(r.failure).toBe("readdir userCwd");
     expect(r.error).toMatch(/readdir userCwd failed/);
   });
 
@@ -193,5 +201,134 @@ describe("prepareGrokIsolatedCwd (#204 preview.7)", () => {
     // Both have own copies of the symlinked README
     expect(existsSync(join(a.cwd, "README.md"))).toBe(true);
     expect(existsSync(join(b.cwd, "README.md"))).toBe(true);
+  });
+
+  function prepare(onWarn?: (msg: string) => void) {
+    return prepareGrokIsolatedCwd({ userCwd, home: fakeHome, nodeId: "reconcile", onWarn });
+  }
+
+  it("removes deleted and renamed links, then mirrors a same-name replacement", () => {
+    const { cwd } = prepare();
+    const dst = join(cwd, "README.md");
+    unlinkSync(join(userCwd, "README.md"));
+    renameSync(join(userCwd, "docs"), join(userCwd, "guide"));
+    expect(prepare().symlinked).toBe(1);
+    for (const path of [dst, join(cwd, "docs")]) {
+      expect(lstatSync(path, { throwIfNoEntry: false })).toBeUndefined();
+    }
+    expect(readFileSync(join(cwd, "guide/intro.md"), "utf8")).toBe("doc body\n");
+    mkdirSync(join(userCwd, "README.md"));
+    expect(prepare().symlinked).toBe(1);
+    expect(statSync(dst).isDirectory()).toBe(true);
+    expect(prepare().symlinked).toBe(0);
+  });
+
+  it("repairs a dangling target and a relative link to a different hard-link path", () => {
+    const { cwd } = prepare();
+    const src = join(userCwd, "README.md");
+    const dst = join(cwd, "README.md");
+    const other = join(tmpRoot, "other");
+    linkSync(src, other);
+    unlinkSync(dst);
+    symlinkSync(relative(cwd, other), dst);
+    expect(statSync(dst).ino).toBe(statSync(src).ino);
+    expect(prepare().symlinked).toBe(1);
+    expect(readlinkSync(dst)).toBe(src);
+    unlinkSync(src);
+    writeFileSync(src, "replacement");
+    expect(readFileSync(dst, "utf8")).toBe("replacement");
+    expect(readFileSync(other, "utf8")).toBe("user project README\n");
+    unlinkSync(dst);
+    symlinkSync("missing-target", dst);
+    expect(prepare().symlinked).toBe(1);
+    expect(readlinkSync(dst)).toBe(src);
+    expect(prepare().warnings).toBe(0);
+  });
+
+  it("repairs a lexically matching path with a nonexistent intermediate directory", () => {
+    const { cwd } = prepare();
+    const src = join(userCwd, "README.md");
+    const dst = join(cwd, "README.md");
+    unlinkSync(dst);
+    symlinkSync("nonexistent/../" + relative(cwd, src), dst);
+    expect(existsSync(dst)).toBe(false);
+    expect(prepare().symlinked).toBe(1);
+    expect(readlinkSync(dst)).toBe(src);
+  });
+
+  it("removes a managed link when its source becomes dangling and restores it later", () => {
+    const { cwd } = prepare();
+    const src = join(userCwd, "README.md");
+    const dst = join(cwd, "README.md");
+    unlinkSync(src);
+    symlinkSync("later", src);
+    expect(prepare().warnings).toBe(1);
+    expect(lstatSync(dst, { throwIfNoEntry: false })).toBeUndefined();
+    writeFileSync(join(userCwd, "later"), "restored");
+    expect(prepare().warnings).toBe(0);
+    expect(readFileSync(dst, "utf8")).toBe("restored");
+  });
+
+  it("keeps a correct relative link until its source disappears, leaves unrelated links alone", () => {
+    const { cwd } = prepare();
+    const src = join(userCwd, "README.md");
+    const dst = join(cwd, "README.md");
+    unlinkSync(dst);
+    symlinkSync(relative(cwd, src), dst);
+    symlinkSync("private-target", join(cwd, "private-link"));
+    expect(prepare().symlinked).toBe(0);
+    expect(readlinkSync(dst)).toBe(relative(cwd, src));
+    unlinkSync(src);
+    expect(prepare().warnings).toBe(0);
+    expect(lstatSync(dst, { throwIfNoEntry: false })).toBeUndefined();
+    expect(readlinkSync(join(cwd, "private-link"))).toBe("private-target");
+  });
+
+  it("preserves real files and nonempty directories both on collision and after source removal", () => {
+    const { cwd } = prepare();
+    const file = join(cwd, "README.md");
+    const dir = join(cwd, "docs");
+    unlinkSync(file);
+    unlinkSync(dir);
+    writeFileSync(file, "local");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "sentinel"), "local child");
+    const warnings: string[] = [];
+    expect(prepare(m => warnings.push(m))).toMatchObject({ isolated: true, warnings: 2, symlinked: 0 });
+    expect(warnings).toHaveLength(2);
+    unlinkSync(join(userCwd, "README.md"));
+    renameSync(join(userCwd, "docs"), join(userCwd, "renamed"));
+    expect(prepare().warnings).toBe(0);
+    expect(readFileSync(file, "utf8")).toBe("local");
+    expect(readFileSync(join(dir, "sentinel"), "utf8")).toBe("local child");
+  });
+
+  for (const part of [".anet", ".anet/nodes/reconcile/grok-cwd"]) {
+    it("rejects substituted directory " + part + " before writing through it", () => {
+      const path = join(fakeHome, part);
+      mkdirSync(dirname(path), { recursive: true });
+      symlinkSync(userCwd, path, "dir");
+      expect(prepare()).toMatchObject({ isolated: false, failure: "untrusted root", warnings: 0 });
+      expect(existsSync(join(userCwd, "nodes"))).toBe(false);
+      expect(readFileSync(join(userCwd, "README.md"), "utf8")).toBe("user project README\n");
+    });
+  }
+
+  it("rejects a contaminated root without deleting its .mcp.json", () => {
+    const { cwd } = prepare();
+    const mcp = join(cwd, ".mcp.json");
+    writeFileSync(mcp, "preserve");
+    expect(prepare()).toMatchObject({ isolated: false, failure: "untrusted root" });
+    expect(readFileSync(mcp, "utf8")).toBe("preserve");
+  });
+
+  it("reports a root read failure separately from individual warnings", () => {
+    const { cwd } = prepare();
+    chmodSync(cwd, 0o300);
+    try {
+      expect(prepare()).toMatchObject({ isolated: false, failure: "readdir isolatedCwd", warnings: 0 });
+    } finally {
+      chmodSync(cwd, 0o700);
+    }
   });
 });
