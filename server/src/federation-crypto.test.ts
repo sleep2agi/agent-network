@@ -105,7 +105,12 @@ test("code is pinned independently, signed, valid for 15 minutes and only the is
     expect(peer.hubId).toBe(id.hubId);
     expect("invite_token" in peer).toBe(false);
     expect(() => decodeConnectionCode(code, other.keyId, now)).toThrow("invalid federation data");
-    expect(() => decodeConnectionCode(code, id.keyId, now + 900)).toThrow("invalid federation data");
+    // Only the remote decoder tolerates clock skew. Redemption uses issuer time.
+    for (const delta of [-60, -10, 10, 959]) {
+      expect(decodeConnectionCode(code, id.keyId, now + delta).hubId).toBe(id.hubId);
+    }
+    expect(() => decodeConnectionCode(code, id.keyId, now - 61)).toThrow("invalid federation data");
+    expect(() => decodeConnectionCode(code, id.keyId, now + 960)).toThrow("invalid federation data");
     const [tag, payload, sig] = code.split(".");
     const data = JSON.parse(Buffer.from(payload, "base64url").toString());
     for (const change of [{ hub_url: "https://wrong.example" }, { pub_key: other.publicKey }, { expires_at: now + 800 }]) {
@@ -147,4 +152,13 @@ test("two SQLite connections share replay state and a failed enrollment rolls ba
     b.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("replay-store failure rejects an otherwise valid request", () => {
+  const db = store();
+  try {
+    const id = generateHubIdentity();
+    db.exec("DROP TABLE federation_nonces");
+    expect(verifyFederationRequest(db, id, message, signFederationRequest(id, message, now), now)).toBe(false);
+  } finally { db.close(); }
 });

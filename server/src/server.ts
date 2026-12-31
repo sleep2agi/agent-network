@@ -1,3 +1,4 @@
+import { createFederationRouter } from "./federation-routes.js";
 import { createHash } from "node:crypto";
 import { existsSync, statfsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -2641,6 +2642,7 @@ export function bootServer(opts?: { port?: number; hostname?: string; voiceRealt
 ensureSessionRequestsTable(db);   // #4821 只读 session 请求通道（daemon 拉、Hub 存结果）
 ensureTenantQuotaSchema(db);      // #6952 幂等建空表（默认关零行为变化）
 ensureAuthIdentitiesSchema(db);   // #6949 幂等建双栈 user_identities 表（默认关零行为变化）
+const federationRouter = createFederationRouter(db, resolveToken);
 const externalAuthRouter = createExternalAuthRouter({ db, registrationClosed, logAudit, ...opts?.externalAuthDeps });
 const runCompleteStorageUpload = opts?.storageCompleteFn ?? completeStorageUpload;
 const guardNetworkSse = (req: Request, networkId: string | null | undefined): { ok: true; release?: () => void } | { ok: false; response: Response } => {
@@ -2773,6 +2775,10 @@ const served = Bun.serve({
     // ── CORS preflight ──
     if (req.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: corsHeaders(req) });
+    }
+
+    if (url.pathname === "/.well-known/anet-hub.json" || url.pathname.startsWith("/api/federation/")) {
+      return withCors(req, await federationRouter(req, url));
     }
 
     // ── WebSocket: tmux terminal ──
