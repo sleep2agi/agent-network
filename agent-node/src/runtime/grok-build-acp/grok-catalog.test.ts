@@ -294,3 +294,50 @@ describe("grok-catalog: CLI parsing, login classification & cache", () => {
     expect(mergeGrokCatalogSnapshots(null, null)).toBeNull();
   });
 });
+
+describe("#49 catalog login boundaries", () => {
+  const live = parseGrokAcpCatalog({ availableModels: [{ modelId: "old", totalContextTokens: 1024 }] });
+  const ok = { status: 0, stdout: "grok-new\n", stderr: "" };
+
+  for (const reason of ["You are not authenticated.", "Access token has expired", "session_expired", "JWT expired", "refresh token revoked", "HTTP 401"]) {
+    test(reason + " clears live and CLI data despite a successful exit and fallback list", async () => {
+      let stderr = "";
+      const cache = createGrokCatalogCache({ run: () => ({ ...ok, stderr }) }, 10);
+      await cache.refresh(1);
+      expect(cache.mergeLiveCatalog(live).contextLimits).toEqual({ old: 1024 });
+      stderr = reason;
+      const loggedOut = await cache.refresh(20);
+      expect(loggedOut.loginState).toBe("needs_login");
+      expect(loggedOut.models).toBeNull();
+      expect(loggedOut.contextLimits).toEqual({});
+      expect(cache.mergeLiveCatalog(live)).toEqual(loggedOut);
+      stderr = "";
+      expect((await cache.refresh(40)).models).toEqual(["grok-new"]);
+      expect(cache.current().contextLimits).toEqual({});
+    });
+  }
+
+  test("account switch fences an in-flight probe and clears old metadata immediately", async () => {
+    let finish!: (out: typeof ok) => void;
+    const pending = new Promise<typeof ok>(resolve => { finish = resolve; });
+    let calls = 0;
+    const cache = createGrokCatalogCache({ runAsync: async () => ++calls === 1 ? pending : ok });
+    cache.mergeLiveCatalog(live);
+    const old = cache.refresh();
+    const switched = cache.forceRefresh();
+    expect(cache.current().models).toBeNull();
+    expect(cache.mergeLiveCatalog(live).contextLimits).toEqual({});
+    finish({ ...ok, stdout: "grok-old\n" });
+    expect((await old).models).toBeNull();
+    expect((await switched).models).toEqual(["grok-new"]);
+    expect(cache.current().contextLimits).toEqual({});
+    expect(calls).toBe(2);
+  });
+
+  test("failed login refresh cannot revive cached limits", async () => {
+    const cache = createGrokCatalogCache({ runAsync: async () => { throw new Error("offline"); } });
+    cache.mergeLiveCatalog(live);
+    expect((await cache.forceRefresh()).loginState).toBe("unknown");
+    expect(cache.mergeLiveCatalog(live).models).toBeNull();
+  });
+});
