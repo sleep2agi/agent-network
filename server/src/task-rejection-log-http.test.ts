@@ -83,6 +83,12 @@ beforeAll(async () => {
   });
   expect(login.status).toBe(200);
   aliceToken = (await login.json() as any).token;
+  const personal = await fetch(`${BASE}/api/networks`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${aliceToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "rejlog_personal" }),
+  });
+  expect(personal.status).toBe(200);
 }, 30_000);
 
 afterAll(() => {

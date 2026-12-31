@@ -5,7 +5,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { DbAdapter } from "./db-adapter.js";
 import { generateId, hashPassword, hashToken } from "./db.js";
 import { normalizePeerIp } from "./auth_login_guard.js";
-import { isAnetClientLabel, issueUserToken, type UserTokenKind } from "./auth.js";
+import { createPersonalNetwork, preferredNetworkId, isAnetClientLabel, issueUserToken, type UserTokenKind } from "./auth.js";
 import { isCloudMode, verifyCloudTurnstile } from "./cloud-onboarding.js";
 import {
   bindUserIdentity, createAuthCodeStore, findUserIdentity, getAuthProvidersCapability,
@@ -163,11 +163,8 @@ export interface ExternalAuthUserView { user_id: string; username: string; displ
 function loadUserAndDefaultNetwork(db: DbAdapter, userId: string): { user: ExternalAuthUserView; networkId: string } | null {
   const user = db.get<ExternalAuthUserView>("SELECT user_id, username, display_name, email, role FROM users WHERE user_id = ?1 LIMIT 1", userId);
   if (!user) return null;
-  const net = db.get<{ network_id: string }>(
-    "SELECT network_id FROM network_members WHERE user_id = ?1 ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, joined_at ASC LIMIT 1",
-    userId,
-  );
-  return net ? { user, networkId: net.network_id } : null;
+  const networkId = preferredNetworkId(db, userId);
+  return networkId ? { user, networkId } : null;
 }
 
 function issueSessionToken(userId: string, tokenName: string, client: { label?: unknown; userAgent?: string | null; kind?: unknown }): string {
@@ -230,9 +227,7 @@ function findOrProvisionExternalUser(input: {
         const netQuota = checkNetworkCreationQuota(db, { userId, env });
         if (!netQuota.ok) throw new TenantQuotaError(publicQuotaErrorBody(netQuota), netQuota);
       }
-      const networkId = generateId("net");
-      db.run("INSERT INTO networks (network_id, network_name, owner_id, description) VALUES (?1, ?2, ?3, ?4)", [networkId, username, userId, `Auto-created network for ${username}`]);
-      db.run("INSERT INTO network_members (network_id, user_id, role) VALUES (?1, ?2, 'owner')", [networkId, userId]);
+      const networkId = createPersonalNetwork(db, userId, username);
       const bound = bindUserIdentity(db, { userId, provider, providerSub, contact });
       if (!bound.ok) throw new Error("identity_already_bound");
       return {

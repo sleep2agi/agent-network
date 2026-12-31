@@ -186,8 +186,7 @@ export function resolveDefaultNetworkId(
   boundNetworkId: string | null,
 ): string | null {
   if (boundNetworkId) return boundNetworkId;
-  const owned = networks.find((n) => (n.member_role ?? n.role) === "owner" && typeof n.network_id === "string" && n.network_id);
-  if (owned?.network_id) return owned.network_id;
+  // getUserAllNetworks already ranks owned, shared and starter networks.
   const first = networks.find((n) => typeof n.network_id === "string" && n.network_id);
   return first?.network_id ?? null;
 }

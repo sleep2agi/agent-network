@@ -3322,13 +3322,19 @@ const served = Bun.serve({
         : { kind: "user" };
       const show_model_info = getUserShowModelInfo(resolved.user.user_id);
       const default_network_id = resolveDefaultNetworkId(networks, resolved.networkId);
+      // A user token remains unbound. Only advertise a current team for an
+      // unambiguous landing, never guess between multiple shared memberships.
+      const current_network = resolved.networkId ?? (
+        networks[0]?.member_role !== "owner" && networks.filter(n => n.member_role !== "owner").length === 1
+          ? default_network_id : null
+      );
       const rawCloudQuota = isTenantQuotasEnabled() && default_network_id
         ? getNetworkCloudQuotaSummary(db, default_network_id)
         : null;
       const cloud_quota = rawCloudQuota
         ? (isHubAdminCredential(resolved) ? rawCloudQuota : { ...rawCloudQuota, freeze_reason: null })
         : undefined;
-      return withCors(req, Response.json({ ok: true, user: resolved.user, networks, current_network: resolved.networkId, default_network_id, credential, show_model_info, ...(cloud_quota ? { cloud_quota } : {}) }));
+      return withCors(req, Response.json({ ok: true, user: resolved.user, networks, current_network, default_network_id, credential, show_model_info, ...(cloud_quota ? { cloud_quota } : {}) }));
     }
 
     // #6655 (parent #6653 PR2) — Human user preferences (default show_model_info: true).
@@ -4689,7 +4695,7 @@ const served = Bun.serve({
       }
       logAudit(resolved.user.user_id, resolved.user.username, "admin_user_created", "user", result.user.user_id,
         JSON.stringify({ username: result.user.username, membership: result.membership }), clientIP, result.membership?.network_id);
-      return withCors(req, Response.json({ ok: true, user: result.user, personal_network_id: result.network_id, membership: result.membership }));
+      return withCors(req, Response.json({ ok: true, user: result.user, personal_network_id: result.membership ? null : result.network_id, membership: result.membership }));
     }
 
     if (url.pathname.startsWith("/api/plan/v1/")) {
