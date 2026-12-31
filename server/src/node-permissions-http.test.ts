@@ -237,8 +237,11 @@ describe("GET /api/nodes viewer_can.permission_mode (#489)", () => {
     expect(await canFor(user.sco.token, "nN")).toBe(false);   // 成员,不是主人
     expect(await canFor(user.mem.token, "nN")).toBe(false);
     expect(await canFor(node.nN.token, "nN")).toBe(false);    // 节点令牌永远不能改
+    // #7046: human callers receive `owner_user_id` on GET /api/nodes; node tokens still do not.
     const list = await call(user.boss.token, "GET", `/api/nodes?network_id=${net}`);
-    expect(list.body.nodes.every((n: any) => !("owner_user_id" in n))).toBe(true);
+    expect(list.body.nodes.every((n: any) => "owner_user_id" in n)).toBe(true);
+    const nodeList = await call(node.nN.token, "GET", `/api/nodes?network_id=${net}`);
+    expect(nodeList.body.nodes.every((n: any) => !("owner_user_id" in n))).toBe(true);
     const health = await fetch(`${base}/health`).then((r) => r.json()) as any;
     expect(health.capabilities).toContain("node_permission_mode");
     // 与写接口一致:viewer_can=false 的人 PUT 得到 403

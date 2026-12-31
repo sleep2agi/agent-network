@@ -24,7 +24,7 @@ import { extractSanitizedContextUsage, type ContextUsageSnapshot } from "./openc
 import { parallelSupervisorReady, projectParallelSessions } from "./parallel-sessions.js";
 import { sanitizeWorktreeMetadata, type WorktreeMetadataProjection } from "./git-worktree-validate.js";
 import { markGzipReusable, maybeGzipResponse, trimLightTask } from "./http-gzip";
-import { ifNoneMatchHits, memoStatusBody } from "./status-read-cache";
+import { ifNoneMatchHits, invalidateStatusReadCache, memoStatusBody } from "./status-read-cache";
 import { dispatchQueueInfo, queueDepthByNode, queueDepthKey } from "./task-queue-ahead.js";
 import { sessionTaskOnDispatch } from "./session-task-on-dispatch.js";
 import { AGENT_TEAM_SCOPE_DENIED, clearNodeFromAgentTeams, createAgentTeam, deleteAgentTeam, listAgentTeams, ownedScope, setNodeAgentTeam, updateAgentTeam } from "./agent-teams.js";
@@ -446,7 +446,8 @@ const SERVER_VERSION_SOURCE = RESOLVED_VERSION.source;
 // node_lifecycle_grants(#5975):节点独立授权创建、启停与删除节点（node_lifecycle / node_delete 独立开关 + 血缘展示 + 审计接口 GET /api/nodes/:id/lifecycle-audit）。
 // skillhub_control(#5990):SkillHub HTTP 全读写/审核 + 按节点安装/卸载门铃 + GET /api/network/team-skills 全网同步。
 // task_sender_is_node_owner(#6012):Hub 剥离客户端伪造的 meta.sender_is_node_owner 并权威落布尔值(含无主节点显式 false),节点据此判定可信本机直读。
-export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "node_lifecycle_grants", "create_node_department", "storage_relay", "skillhub_control", "task_sender_is_node_owner"] as const;
+// node_owner_assign(#7046):支持网络 owner/admin 通过 PUT /api/nodes/:id/owner 将节点人类负责人指派给同网非只读成员（含普通成员 member）或清空为 null。
+export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "node_lifecycle_grants", "create_node_department", "storage_relay", "skillhub_control", "task_sender_is_node_owner", "node_owner_assign"] as const;
 
 // In-memory log ring buffer — last N lines streamed via /api/server-logs.
 // Wraps console.log/info/warn/error so EVERY existing log call lands here
@@ -5986,6 +5987,89 @@ const served = Bun.serve({
       db.run("UPDATE nodes SET inbox_allowlist = ?1 WHERE node_id = ?2", [nextSenders, node5.node_id]);
       logAudit(restAuth.userId, restAuth.username, "node_inbox_allowlist_changed", "node", node5.node_id, JSON.stringify({ from: node5.inbox_allowlist, to: nextSenders, ...permissionManagementAudit(permissionCaller) }), getClientIP(req), node5.network_id);
       return withCors(req, Response.json({ ok: true, node_id: node5.node_id, senders: senders.length ? senders : null }));
+    }
+    // #7046 —— 指派/清空节点人类负责人：PUT /api/nodes/:id/owner { owner_user_id: string | null }
+    // 仅人类令牌且为该节点所属网络 owner / admin（或 Hub isAdmin）可调；若 admin 被 user_grants 收窄到部门，
+    // 需满足 canUserManageNode(scope, node.department_id)。允许指派给同网 owner / admin / member，拒绝 readonly/viewer。
+    const nodeOwnerMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/owner$/);
+    if (nodeOwnerMatch && req.method === "PUT") {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      let nodeRefOwner: string;
+      try { nodeRefOwner = decodeURIComponent(nodeOwnerMatch[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400 })); }
+      let body: any;
+      try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 })); }
+      if (!body || typeof body !== "object" || Array.isArray(body) || !Object.prototype.hasOwnProperty.call(body, "owner_user_id")) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_owner_user_id", message: "owner_user_id must be a non-empty string or null" }, { status: 400 }));
+      }
+      const rawOwner = body.owner_user_id;
+      let nextOwner: string | null;
+      if (rawOwner === null) {
+        nextOwner = null;
+      } else if (typeof rawOwner === "string" && rawOwner.trim().length > 0) {
+        nextOwner = rawOwner.trim();
+      } else {
+        return withCors(req, Response.json({ ok: false, error: "invalid_owner_user_id", message: "owner_user_id must be a non-empty string or null" }, { status: 400 }));
+      }
+      const requestedNetId = url.searchParams.get("network_id")?.trim() || null;
+      const targetNode = db.get<{
+        node_id: string;
+        network_id: string | null;
+        owner_user_id: string | null;
+        department_id: string | null;
+        lifecycle_state: string | null;
+      }>(
+        "SELECT node_id, network_id, owner_user_id, department_id, lifecycle_state FROM nodes WHERE node_id = ?1",
+        nodeRefOwner,
+      );
+      if (!targetNode || !targetNode.network_id || targetNode.lifecycle_state === "deleted" || (requestedNetId && requestedNetId !== targetNode.network_id)) {
+        return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
+      }
+      const callerRole = restCallerNetworkRole(restAuth, targetNode.network_id);
+      if (!callerRole && !isAdmin) {
+        return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
+      }
+      if (!isAdmin && callerRole !== "owner" && callerRole !== "admin") {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "only a network owner or admin can assign a node owner" }, { status: 403 }));
+      }
+      if (!isAdmin && callerRole === "admin") {
+        const scope = userManageScope(targetNode.network_id, restAuth.userId);
+        if (!canUserManageNode(scope, targetNode.department_id ?? null)) {
+          return withCors(req, Response.json({ ok: false, error: "out_of_scope", message: "this node is outside the departments you manage" }, { status: 403 }));
+        }
+      }
+      if (nextOwner !== null) {
+        const targetRole = getUserNetworkRole(nextOwner, targetNode.network_id);
+        if (!targetRole) {
+          return withCors(req, Response.json({ ok: false, error: "user_not_found", message: "target user is not a member of this network" }, { status: 404 }));
+        }
+        if (targetRole === "viewer" || targetRole === "readonly" || !["owner", "admin", "member"].includes(targetRole)) {
+          return withCors(req, Response.json({ ok: false, error: "owner_cannot_be_readonly", message: "read-only members cannot be assigned as node owner" }, { status: 400 }));
+        }
+      }
+      const previousOwner = targetNode.owner_user_id ?? null;
+      db.run(
+        "UPDATE nodes SET owner_user_id = ?1, updated_at = datetime('now') WHERE node_id = ?2 AND network_id = ?3",
+        [nextOwner, targetNode.node_id, targetNode.network_id],
+      );
+      invalidateStatusReadCache();
+      logAudit(
+        restAuth.userId,
+        restAuth.username,
+        "node_owner_changed",
+        "node",
+        targetNode.node_id,
+        JSON.stringify({ from: previousOwner, to: nextOwner }),
+        getClientIP(req),
+        targetNode.network_id,
+      );
+      return withCors(req, Response.json({
+        ok: true,
+        node_id: targetNode.node_id,
+        network_id: targetNode.network_id,
+        owner_user_id: nextOwner,
+        previous_owner_user_id: previousOwner,
+      }));
     }
     const permReportMatch = url.pathname.match(/^\/api\/networks\/([^/]+)\/node-permission-report$/);
     if (permReportMatch && req.method === "GET") {
@@ -11538,6 +11622,7 @@ const served = Bun.serve({
         const hideNodeModel = nodesVisResolver.shouldHideNodeModel(r.node_id, r.network_id ?? null, owner_user_id ?? null);
         return {
           ...rest,
+          ...(!restAuth?.networkId ? { owner_user_id: owner_user_id ?? null } : {}),
           ...(hideNodeModel ? { model: null } : {}),
           // #5125 —— fork 向导要显示「与源节点共用目录」。权限按 fork 那套逐行判定（不是整表一刀切）：
           // owner/admin 任意节点；部门负责人仅本管辖部门（含子部门）；其余（含节点令牌）一律 forbidden。
