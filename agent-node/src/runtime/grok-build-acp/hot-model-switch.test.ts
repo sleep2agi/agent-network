@@ -83,7 +83,7 @@ rl.on("line", (line) => {
       },
     });
   } else if (req.method === "session/set_model") {
-    if (mode === "nomethod_warm") {
+    if (mode === "nomethod_warm" || (mode === "legacy_switch" && req.params.modelId === "grok-4.6")) {
       send({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "Method not found" } });
       return;
     }
@@ -92,6 +92,14 @@ rl.on("line", (line) => {
       return;
     }
     activeModel = req.params.modelId;
+    if (mode === "empty_model") {
+      send({ jsonrpc: "2.0", id: req.id, result: {} });
+      for (const [sessionId, isReplay] of [["old", false], ["grok-warm-ses", true]]) {
+        send({ jsonrpc: "2.0", method: "_x.ai/session_notification",
+          params: { sessionId, _meta: { isReplay }, update: { sessionUpdate: "model_changed", model_id: "wrong" } } });
+      }
+      return;
+    }
     send({ jsonrpc: "2.0", id: req.id, result: { _meta: { model: { Ok: activeModel } } } });
     send({
       jsonrpc: "2.0",
@@ -99,6 +107,16 @@ rl.on("line", (line) => {
       params: { sessionId: "grok-warm-ses", update: { sessionUpdate: "model_changed", model_id: activeModel } },
     });
   } else if (req.method === "session/set_config_option") {
+    if (mode === "invalid_effort") {
+      send({ jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "Invalid params" } });
+      return;
+    }
+    if (mode === "readback" || mode === "drift") {
+      send({ jsonrpc: "2.0", id: req.id, result: { configOptions: [
+        { id: "reasoning_effort", currentValue: mode === "drift" ? "low" : req.params.value }
+      ] } });
+      return;
+    }
     if (mode === "no_config_option") {
       send({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "Method not found" } });
       return;
@@ -167,7 +185,7 @@ rl.on("line", (line) => {
       result: {
         stopReason: "end_turn",
         _meta: {
-          modelId: activeModel,
+          modelId: mode === "empty_model" ? undefined : mode === "prompt_drift" ? "other" : activeModel,
           totalTokens: 12000,
           inputTokens: 11500,
           outputTokens: 500,
@@ -532,5 +550,103 @@ describe("Grok ACP replay boundary (#47)", () => {
     });
     expect(r.error).toBeInstanceOf(Error);
     expect([r.prompts, r.tools, r.spawns, r.clears]).toEqual([1, 0, 0, 0]);
+  });
+});
+
+import { GrokSwitchTracker } from "./grok-node-bridge";
+
+async function withSwitchFixture(mode: string, check: (turn: (model: string, effort: string) =>
+  ReturnType<typeof runGrokAcpTurn>, tracker: GrokSwitchTracker, events: () => ReturnType<typeof readLog>) => Promise<void>) {
+  const cwd = mkdtempSync(join(tmpdir(), "grok-receipt-"));
+  const log = join(cwd, "events.jsonl");
+  const warm = createGrokWarmSessionManager({ idleTtlMs: 60_000 });
+  const tracker = new GrokSwitchTracker();
+  try {
+    const binary = writeFakeWarmGrok(cwd);
+    let sessionId: string | undefined;
+    await check(async (model, reasoningEffort) => {
+      const current = tracker.begin();
+      const result = await runGrokAcpTurn({
+        cwd, binary, model, reasoningEffort, warmSession: warm, hotModelSwitch: true,
+        env: { LOG_FILE: log, MODE: mode }, sessionId, prompt: "one business prompt", drainMs: 0,
+        onSwitch: current.record,
+      });
+      sessionId = result.sessionId;
+      return result;
+    }, tracker, () => readLog(log));
+  } finally {
+    await warm.close("test");
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+test("effort-only hot switch, confirmed by RPC currentValue on the same session", async () => {
+  await withSwitchFixture("readback", async (turn, tracker, events) => {
+    const first = await turn("grok-4.7", "high");
+    const next = await turn("grok-4.7", "low");
+    expect(next.sessionId).toBe(first.sessionId);
+    expect(next.reusedWarmSession).toBe(true);
+    expect(events().filter(e => e.method === "session/set_model")).toHaveLength(1);
+    expect(events().filter(e => e.method === "session/set_config_option")).toHaveLength(2);
+    expect(tracker.fields("grok-4.7", "low")).toMatchObject({
+      grok_model_switch: { status: "confirmed", accepted: true },
+      grok_reasoning_effort_switch: { desired: "low", status: "confirmed", accepted: true },
+    });
+    await expect(turn("grok-unknown", "low")).rejects.toBeInstanceOf(GrokModelMismatchError);
+    expect(tracker.fields("grok-unknown").grok_model_switch).toMatchObject({
+      status: "unconfirmed", accepted: false, rpc_code: -32602,
+    });
+    expect(events().filter(e => e.method === "session/prompt")).toHaveLength(2);
+  });
+});
+
+for (const [mode, status, accepted, code] of [
+  ["no_config_option", "unsupported", false, -32601], ["invalid_effort", "unconfirmed", false, -32602],
+  ["drift", "unconfirmed", true], ["ok", "accepted", true],
+] as const) {
+  test("independent effort receipt and exactly one prompt per turn: " + mode, async () => {
+    await withSwitchFixture(mode, async (turn, tracker, events) => {
+      await turn("grok-4.7", "low");
+      const next = await turn("grok-4.6", "high");
+      expect(next.hotSwitchedModel).toBe(true);
+      expect(tracker.fields("grok-4.6", "high")).toMatchObject({
+        grok_hot_config_capable: code !== -32601, grok_hot_model_capable: true,
+        grok_model_switch: { desired: "grok-4.6", status: "confirmed" },
+        grok_reasoning_effort_switch: { desired: "high", status, accepted, ...(code ? { rpc_code: code } : {}) },
+      });
+      expect(events().filter(e => e.method === "session/prompt")).toHaveLength(2);
+      expect(events().filter(e => e.event === "spawn")).toHaveLength(1);
+    });
+  });
+}
+
+test("warm method missing retries setup cold once, argv is never confirmation", async () => {
+  await withSwitchFixture("legacy_switch", async (turn, tracker, events) => {
+    await turn("grok-4.7", "low");
+    const result = await turn("grok-4.6", "medium");
+    expect(result.warmMissReason).toBe("fallback");
+    expect(result.modelSource).toBe("argv");
+    expect(tracker.fields("grok-4.6", "medium")).toMatchObject({
+      grok_hot_model_capable: false, grok_hot_config_capable: true,
+      grok_model_switch: { status: "unsupported", accepted: false, rpc_code: -32601 },
+      grok_reasoning_effort_switch: { status: "accepted", accepted: true },
+    });
+    expect(events().filter(e => e.method === "session/prompt")).toHaveLength(2);
+  });
+});
+
+test("empty model ACK and stale/replayed notifications cannot confirm the requested model", async () => {
+  await withSwitchFixture("empty_model", async (turn, tracker) => {
+    await turn("grok-4.7", "low");
+    expect(tracker.fields("grok-4.7").grok_model_switch).toMatchObject({ status: "accepted", accepted: true });
+  });
+});
+
+test("contradictory prompt metadata revokes confirmation without replaying or retaining the child", async () => {
+  await withSwitchFixture("prompt_drift", async (turn, tracker, events) => {
+    await turn("grok-4.7", "high");
+    expect(tracker.fields("grok-4.7").grok_model_switch).toMatchObject({ status: "unconfirmed", accepted: true });
+    expect((await turn("grok-4.7", "low")).reusedWarmSession).toBeUndefined();
+    expect(events().filter(e => e.method === "session/prompt")).toHaveLength(2);
   });
 });

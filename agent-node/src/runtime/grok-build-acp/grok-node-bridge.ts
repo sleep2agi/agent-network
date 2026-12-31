@@ -143,19 +143,71 @@ export function classifyGrokModelAuthError(error: unknown): "revoked" | "expired
   return null;
 }
 
+import type { GrokSwitchAxis, GrokSwitchReceipt } from "./runtime";
+
+export class GrokSwitchTracker {
+  private epoch = 0;
+  private receipts: Partial<Record<GrokSwitchAxis, GrokSwitchReceipt>> = {};
+  private unsupported = new Set<GrokSwitchAxis>();
+
+  reset() {
+    this.epoch++;
+    this.receipts = {};
+    this.unsupported.clear();
+  }
+
+  configure(modelChanged: boolean, effortChanged: boolean) {
+    this.epoch++;
+    if (modelChanged) delete this.receipts.model;
+    if (effortChanged) delete this.receipts.reasoning_effort;
+  }
+
+  begin() {
+    const epoch = ++this.epoch;
+    return {
+      current: () => epoch === this.epoch,
+      cold: () => {
+        if (epoch !== this.epoch) return false;
+        this.receipts = {};
+        return true;
+      },
+      record: (axis: GrokSwitchAxis, value: GrokSwitchReceipt) => {
+        if (epoch !== this.epoch) return false;
+        if (value.status === "unsupported") this.unsupported.add(axis);
+        // A cold setup ACK cannot undo an observed warm method failure.
+        this.receipts[axis] = { ...value };
+        return true;
+      },
+    };
+  }
+
+  fields(model?: string, effort?: string) {
+    const read = (axis: GrokSwitchAxis, desired: string) => {
+      const value = this.receipts[axis];
+      return value?.desired === desired ? { ...value } : { desired, status: "desired", accepted: false };
+    };
+    return {
+      grok_hot_model_capable: !this.unsupported.has("model"),
+      grok_hot_config_capable: !this.unsupported.has("reasoning_effort"),
+      ...(model ? { grok_model_switch: read("model", model) } : {}),
+      ...(effort ? { grok_reasoning_effort_switch: read("reasoning_effort", effort) } : {}),
+    };
+  }
+}
+
 /**
  * Build the `config_snapshot` Grok capability, dynamic model catalog, effort tiers,
  * and honest quota fields. Strictly omits unavailable arrays and null quotas.
  */
 export function buildGrokCatalogSnapshotFields(opts: {
   executionMode: "acp" | "cli";
+  switches?: ReturnType<GrokSwitchTracker["fields"]>;
   catalog: GrokCatalogProbeResult | null;
   quota: GrokQuotaSnapshot | null;
 }): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (opts.executionMode === "acp") {
-    out.grok_hot_config_capable = true;
-    out.grok_hot_model_capable = true;
+    Object.assign(out, opts.switches ?? { grok_hot_config_capable: true, grok_hot_model_capable: true });
   }
   if (opts.catalog?.loginState === "logged_in" && opts.catalog.models?.length) {
     out.grok_models = opts.catalog.models;

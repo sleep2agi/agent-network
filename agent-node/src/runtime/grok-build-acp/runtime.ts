@@ -85,7 +85,24 @@ export type AcpMcpServerEntry =
       headers: AcpHttpHeader[];
     };
 
+export type GrokSwitchAxis = "model" | "reasoning_effort";
+export interface GrokSwitchReceipt {
+  desired: string;
+  status: "desired" | "accepted" | "confirmed" | "unconfirmed" | "unsupported";
+  accepted: boolean;
+  rpc_code?: number;
+}
+
+// A warm hit may reuse evidence only from this exact ACP child.
+const evidence = new WeakMap<GrokAcpClient, Partial<Record<GrokSwitchAxis, GrokSwitchReceipt>>>();
+function receipt(client: GrokAcpClient, opts: GrokAcpTurnOptions, axis: GrokSwitchAxis, value: GrokSwitchReceipt) {
+  if ((opts.runtimeLabel ?? "grok") !== "grok") return;
+  evidence.set(client, { ...evidence.get(client), [axis]: value });
+  try { opts.onSwitch?.(axis, { ...value }); } catch { /* diagnostics cannot trigger a retry */ }
+}
+
 export interface GrokAcpTurnOptions {
+  onSwitch?: (axis: GrokSwitchAxis, value: GrokSwitchReceipt) => void;
   permissions?: AcpPermissionPolicy;
   prompt: string;
   cwd?: string;
@@ -615,6 +632,10 @@ async function runGrokAcpTurnCore(
     opts.onConsumed?.();
   };
   const onNotification = (msg: GrokAcpNotification) => {
+    if (grok && msg.method === "_x.ai/session_notification") {
+      const p = msg.params as { sessionId?: string; _meta?: { isReplay?: boolean } } | undefined;
+      if (p?._meta?.isReplay || (state.sessionId && p?.sessionId !== state.sessionId)) return;
+    }
     if (msg?.method === "_x.ai/models/update") {
       noteCatalog(msg.params);
     }
@@ -715,6 +736,10 @@ async function runGrokAcpTurnCore(
       await opts.onSession?.(sessionId);
 
       const requestedModel = opts.model?.trim();
+      const prior = evidence.get(client)?.model;
+      if (prior && prior.desired === requestedModel && requestedModel === warmEntry.effectiveModel) {
+        receipt(client, opts, "model", prior);
+      }
       if (hotModelSwitch && requestedModel && requestedModel !== warmEntry.effectiveModel) {
         opts.onPhase?.("setting_model");
         const syntheticSession: SessionResponse = {
@@ -735,6 +760,8 @@ async function runGrokAcpTurnCore(
         );
         modelCheck = switched;
         hotSwitchedModel = true;
+        // A previous model's readback cannot establish the new model's effort.
+        if (evidence.get(client)?.reasoning_effort?.status === "confirmed") delete appliedConfig.reasoning_effort;
         warm?.updateEntryState(warmEntry, {
           effectiveModel: switched.effectiveModel,
           modelSource: switched.modelSource,
@@ -925,7 +952,16 @@ async function runGrokAcpTurnCore(
     await waitForPromptDrain(state, drainMs);
 
     const stopReason = acpPromptStopReason(promptResponse, state.lastStopReason);
-    const activeModelForUsage = modelCheck.effectiveModel ?? state.modelId ?? liveCatalog?.currentModelId ?? null;
+    // A correlated prompt response can supersede setup evidence, never retry a submitted turn.
+    const actual = (promptResponse as { _meta?: { modelId?: unknown } })?._meta?.modelId;
+    const priorModel = evidence.get(client)?.model;
+    const drift = grok && typeof actual === "string" && !!actual && !!priorModel && actual !== priorModel.desired;
+    if (priorModel?.accepted && (drift || (actual === priorModel.desired && priorModel.status === "accepted"))) {
+      receipt(client, opts, "model", { ...priorModel, status: drift ? "unconfirmed" : "confirmed" });
+    }
+    const activeModelForUsage = grok && typeof actual === "string" && actual ? actual
+      : modelCheck.modelSource === "argv" && grok ? undefined
+      : modelCheck.effectiveModel ?? state.modelId ?? liveCatalog?.currentModelId ?? null;
     const contextLimitForUsage = activeModelForUsage
       ? (liveCatalog?.contextLimits[activeModelForUsage] ?? null)
       : null;
@@ -957,7 +993,7 @@ async function runGrokAcpTurnCore(
     }
 
     const canRetain =
-      Boolean(warm) &&
+      !drift && Boolean(warm) &&
       !warm!.isClosed() &&
       warm!.idleTtlMs > 0 &&
       stopReason !== "cancelled" &&
@@ -1136,6 +1172,7 @@ async function applyConfiguredModel(
     const { code, message, data } = rpcErrorParts(err);
     const label = opts.runtimeLabel ?? "grok";
     if (code === -32601 || /method not found/i.test(message)) {
+      receipt(client, opts, "model", { desired: requested, status: "unsupported", accepted: false, rpc_code: code });
       if (extra?.warmHotSwitch) {
         // Warm child was spawned with the previous model; fall back to cold respawn with `-m <requested>`.
         throw new WarmTurnFallbackError("session/set_model unsupported (-32601) during warm hot-switch");
@@ -1146,6 +1183,7 @@ async function applyConfiguredModel(
       );
       return { effectiveModel: requested, modelSource: "argv" };
     }
+    receipt(client, opts, "model", { desired: requested, status: "unconfirmed", accepted: false, rpc_code: code });
     // -32602 "unknown model id" and anything else: fail closed, verbatim.
     throw new GrokModelMismatchError(
       requested,
@@ -1160,7 +1198,13 @@ async function applyConfiguredModel(
   while (state.modelChanges === changesBefore && Date.now() - started < 1_500) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  const reported = state.modelChanges > changesBefore ? state.modelId : (confirmed ?? state.modelId ?? current);
+  const reported = confirmed && confirmed !== requested ? confirmed
+    : state.modelChanges > changesBefore ? state.modelId : (confirmed ?? state.modelId ?? current);
+  const fresh = state.modelChanges > changesBefore || confirmed !== undefined;
+  receipt(client, opts, "model", {
+    desired: requested, accepted: true,
+    status: reported !== requested ? "unconfirmed" : fresh ? "confirmed" : "accepted",
+  });
   if (reported !== requested) {
     throw new GrokModelMismatchError(requested, reported, available, "after session/set_model", opts.runtimeLabel ?? "grok");
   }
@@ -1185,13 +1229,37 @@ async function applyConfiguredOptions(
     const configId = rawId.trim();
     const value = typeof rawVal === "string" ? rawVal.trim() : "";
     if (!configId || !value) continue;
-    if (appliedConfig[configId] === value) continue;
+    const effort = configId === "reasoning_effort";
+    if (appliedConfig[configId] === value) {
+      const previous = evidence.get(client)?.reasoning_effort;
+      if (effort && previous?.desired === value) receipt(client, opts, "reasoning_effort", previous);
+      continue;
+    }
     try {
-      await client.request("session/set_config_option", { sessionId, configId, value }, timeoutMs);
+      const res = await client.request<{ configOptions?: Array<{ id: string; currentValue?: string }> }>(
+        "session/set_config_option", { sessionId, configId, value }, timeoutMs);
+      if (effort) {
+        // An empty success acknowledges the RPC. Only a correlated currentValue is readback.
+        const current = Array.isArray(res?.configOptions)
+          ? res.configOptions.find(o => o?.id === configId)?.currentValue : undefined;
+        const mismatch = current !== undefined && current !== value;
+        receipt(client, opts, "reasoning_effort", {
+          desired: value, accepted: true,
+          status: mismatch ? "unconfirmed" : current === value ? "confirmed" : "accepted",
+        });
+        if (mismatch) { delete appliedConfig[configId]; continue; }
+      }
       appliedConfig[configId] = value;
     } catch (err) {
       const { code, message } = rpcErrorParts(err);
-      if (code === -32601 || /method not found/i.test(message)) {
+      const unsupported = code === -32601 || /method not found/i.test(message);
+      if (effort) {
+        delete appliedConfig[configId];
+        receipt(client, opts, "reasoning_effort", {
+          desired: value, accepted: false, status: unsupported ? "unsupported" : "unconfirmed", rpc_code: code,
+        });
+      }
+      if (unsupported) {
         opts.onStderr?.(`[${label}] session/set_config_option not supported by this build; skipping ${configId}`);
         return;
       }
