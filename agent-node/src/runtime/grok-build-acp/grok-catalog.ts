@@ -98,9 +98,22 @@ function sanitizeConfigSlug(raw: unknown): string | null {
 
 function sanitizeContextTokens(raw: unknown): number | null {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
-  const rounded = Math.round(raw);
-  if (!Number.isSafeInteger(rounded) || rounded <= 0 || rounded > GROK_MAX_CONTEXT_TOKENS) return null;
-  return rounded;
+  if (!Number.isSafeInteger(raw) || raw <= 0 || raw > GROK_MAX_CONTEXT_TOKENS) return null;
+  return raw;
+}
+
+/** Only advertise limits belonging to the models actually sent to the Hub. */
+export function grokCatalogContexts(models: string[], limits: unknown): Record<string, number> {
+  const source = asRecord(limits);
+  const out: Record<string, number> = {};
+  if (!source) return out;
+  for (const model of models.slice(0, GROK_CATALOG_MAX_MODELS)) {
+    const id = sanitizeModelId(model);
+    if (!id || !Object.prototype.hasOwnProperty.call(source, id)) continue;
+    const value = sanitizeContextTokens(source[id]);
+    if (value !== null) out[id] = value;
+  }
+  return out;
 }
 
 function parseConfigOptions(raw: unknown): GrokAcpConfigOption[] {
@@ -502,7 +515,8 @@ export function classifyGrokModelsOutput(out: {
   stderr: string;
 }): GrokCatalogProbeResult {
   const combined = `${out.stdout}\n${out.stderr}`;
-  if (NEEDS_LOGIN_RE.test(combined)) {
+  const expired = /(?:jwt|token|session|credentials?|login|authentication|auth)[_ -]+(?:has[_ -]+)?(?:expired|revoked)|expired[_ -]+(?:access[_ -]+|refresh[_ -]+)?(?:token|session|credentials?)|(?:HTTP|status)[: ]+401\b/i;
+  if (NEEDS_LOGIN_RE.test(combined) || expired.test(combined)) {
     return EMPTY_PROBE_RESULT("needs_login");
   }
   if (out.status === 0) {
@@ -570,6 +584,11 @@ export function createGrokCatalogCache(
   let lastAt = 0;
   let inflight: Promise<GrokCatalogProbeResult> | null = null;
 
+  // Before the first CLI probe ACP can supply the initial catalog. After logout
+  // only a successful probe can re-enable it (late ACP frames may be stale).
+  let acceptLive = true;
+  let generation = 0;
+
   const combine = (): GrokCatalogProbeResult => {
     const cliAsSnap: GrokCatalogSnapshot | null = cliProbe.models && cliProbe.models.length > 0
       ? {
@@ -598,16 +617,24 @@ export function createGrokCatalogCache(
     };
   };
 
-  const runProbe = (now: number): Promise<GrokCatalogProbeResult> => {
+  const runProbe = (now: number, previous?: Promise<GrokCatalogProbeResult> | null): Promise<GrokCatalogProbeResult> => {
+    const epoch = generation;
     const job = (async () => {
       try {
-        cliProbe = deps.runAsync
+        if (previous) await previous;
+        if (epoch !== generation) return combine();
+        const result = deps.runAsync
           ? classifyGrokModelsOutput(await deps.runAsync(deps.binary ?? "grok", ["models"]))
           : probeGrokModels(deps);
-        lastAt = now;
+        if (epoch !== generation) return combine();
+        cliProbe = result;
       } catch {
-        // Keep previous state; never fail heartbeat.
+        if (epoch !== generation) return combine();
+        cliProbe = EMPTY_PROBE_RESULT("unknown");
       }
+      acceptLive = cliProbe.loginState === "logged_in";
+      if (!acceptLive) liveSnapshot = null;
+      lastAt = now;
       return combine();
     })();
     inflight = job;
@@ -627,13 +654,15 @@ export function createGrokCatalogCache(
       return runProbe(now);
     },
     async forceRefresh(now = Date.now()) {
-      if (inflight) {
-        try { await inflight; } catch { /* ignore */ }
-      }
-      return runProbe(now);
+      // Login/account switch: invalidate synchronously, including a pending old probe.
+      generation++;
+      liveSnapshot = null;
+      cliProbe = EMPTY_PROBE_RESULT("unknown");
+      acceptLive = false;
+      return runProbe(now, inflight);
     },
     mergeLiveCatalog(live) {
-      if (live) {
+      if (live && acceptLive) {
         liveSnapshot = mergeGrokCatalogSnapshots(liveSnapshot, live);
       }
       return combine();

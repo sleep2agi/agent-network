@@ -7,7 +7,7 @@
 import { basename, dirname, join } from "node:path";
 import { projectAcpInheritedEnv } from "../acp-runner/child-env.js";
 import { isModelReasoningEffort, type ModelReasoningEffort } from "../codex-config-flags.js";
-import type { GrokCatalogProbeResult } from "./grok-catalog.js";
+import { grokCatalogContexts, type GrokCatalogProbeResult } from "./grok-catalog.js";
 import { isGrokBalanceExhaustedError, type GrokQuotaSnapshot } from "./grok-usage-quota.js";
 
 /**
@@ -157,8 +157,10 @@ export function buildGrokCatalogSnapshotFields(opts: {
     out.grok_hot_config_capable = true;
     out.grok_hot_model_capable = true;
   }
-  if (opts.catalog?.models && opts.catalog.models.length > 0) {
+  if (opts.catalog?.loginState === "logged_in" && opts.catalog.models?.length) {
     out.grok_models = opts.catalog.models;
+    const contexts = grokCatalogContexts(opts.catalog.models, opts.catalog.contextLimits);
+    if (Object.keys(contexts).length) out.grok_model_contexts = contexts;
     if (opts.catalog.efforts && opts.catalog.efforts.length > 0) {
       out.grok_model_efforts = opts.catalog.efforts;
     }
@@ -176,6 +178,10 @@ export function grokCatalogFieldsChanged(
 ): boolean {
   const normalize = (fields: Record<string, unknown>) => {
     const copy: Record<string, unknown> = { ...fields };
+    if (copy.grok_model_contexts && typeof copy.grok_model_contexts === "object") {
+      const limits = copy.grok_model_contexts as Record<string, number>;
+      copy.grok_model_contexts = Object.keys(limits).sort().map(id => [id, limits[id]]);
+    }
     if (copy.grok_quota && typeof copy.grok_quota === "object") {
       const q = { ...(copy.grok_quota as Record<string, unknown>) };
       delete q.observed_at;

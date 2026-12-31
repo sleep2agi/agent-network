@@ -134,10 +134,11 @@ describe("#6174 / #6175 grok-node-bridge snapshot, quota honesty, env isolation 
   });
 
   test("buildGrokCatalogSnapshotFields emits ACP capabilities + efforts and omits unavailable catalog/quota (never fakes 0)", async () => {
+    let loggedIn = false;
     const cache = createGrokCatalogCache({
       runAsync: async () => ({
         status: 0,
-        stdout: "You are not authenticated.\nAvailable models:\n- grok-4.6\n",
+        stdout: loggedIn ? "grok-4.6\n" : "You are not authenticated.\nAvailable models:\n- grok-4.6\n",
         stderr: "",
       }),
     });
@@ -181,6 +182,9 @@ describe("#6174 / #6175 grok-node-bridge snapshot, quota honesty, env isolation 
         },
       },
     });
+    expect(cache.mergeLiveCatalog(live112).models).toBeNull();
+    loggedIn = true;
+    await cache.forceRefresh();
     cache.mergeLiveCatalog(live112);
 
     const acpFields = buildGrokCatalogSnapshotFields({
@@ -192,6 +196,7 @@ describe("#6174 / #6175 grok-node-bridge snapshot, quota honesty, env isolation 
       grok_hot_config_capable: true,
       grok_hot_model_capable: true,
       grok_models: ["grok-4.6", "grok-4.5"],
+      grok_model_contexts: { "grok-4.6": 500000, "grok-4.5": 500000 },
       grok_model_efforts: ["grok-4.6=xhigh,high,medium,low", "grok-4.5=high,medium,low"],
     });
     expect(grokCatalogFieldsChanged(unauthFields, acpFields)).toBe(true);
