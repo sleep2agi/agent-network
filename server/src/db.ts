@@ -3213,3 +3213,33 @@ export function ensureHubSubscriptionAccountSchema(
 ensureHubSubscriptionAccountSchema(db);
 import { PLAN_SCHEMA_DDL } from "./plan-schema";
 db.exec(PLAN_SCHEMA_DDL);
+
+// RFC-044. No identity or peer is provisioned merely by starting the Hub.
+export const FEDERATION_SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS hub_identity (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    hub_id TEXT NOT NULL UNIQUE, key_id TEXT NOT NULL,
+    public_key TEXT NOT NULL, encrypted_private_key TEXT NOT NULL,
+    previous_public_key TEXT, previous_key_expires_at INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS hub_peers (
+    peer_hub_id TEXT PRIMARY KEY NOT NULL, peer_name TEXT NOT NULL UNIQUE,
+    base_url TEXT NOT NULL UNIQUE, public_key TEXT NOT NULL, key_id TEXT NOT NULL,
+    previous_public_key TEXT, previous_key_expires_at INTEGER,
+    status TEXT NOT NULL DEFAULT 'suspended' CHECK (status IN ('active','suspended','revoked')),
+    requests_per_minute INTEGER NOT NULL DEFAULT 60 CHECK (requests_per_minute > 0)
+  );
+  CREATE TABLE IF NOT EXISTS federation_routes (
+    peer_hub_id TEXT NOT NULL REFERENCES hub_peers(peer_hub_id) ON DELETE CASCADE,
+    direction TEXT NOT NULL CHECK (direction IN ('inbound','outbound')),
+    local_network_id TEXT NOT NULL REFERENCES networks(network_id) ON DELETE CASCADE,
+    exposed_aliases TEXT NOT NULL DEFAULT '[]', allowed_senders TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (peer_hub_id, direction, local_network_id)
+  );
+  CREATE TABLE IF NOT EXISTS federation_nonces (
+    scope TEXT NOT NULL, nonce_hash TEXT NOT NULL, expires_at INTEGER NOT NULL,
+    PRIMARY KEY (scope, nonce_hash)
+  );
+  CREATE INDEX IF NOT EXISTS idx_federation_nonces_expiry ON federation_nonces(expires_at);
+`;
+db.exec(FEDERATION_SCHEMA_SQL);
