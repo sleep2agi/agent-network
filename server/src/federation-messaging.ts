@@ -5,7 +5,9 @@ import { z } from "zod/v4";
 import { db } from "./db";
 import { isMetaRecalled } from "./task-recall";
 import { federationFingerprint, pruneFederationNonces, signFederationRequest, verifyFederationRequest } from "./federation-crypto";
-import { activeFederationRoutes, exchangeHTTPS, federationIdentity, FederationHttpError, readFederationBytes } from "./federation-routes";
+import { isAgentRestricted } from "./agent-access";
+import { resolveToken } from "./auth";
+import { directoryPath, activeFederationRoutes, exchangeHTTPS, federationIdentity, FederationHttpError, readFederationBytes } from "./federation-routes";
 import { pushInboxEvent } from "./inbox-count";
 import { dispatchVerdict, inboxDenied, nodeIdentity } from "./node-permissions";
 import { checkNetworkNotFrozen, consumeDailyTaskQuotaInTx } from "./tenant-quotas";
@@ -120,9 +122,51 @@ function receive(p: Peer, w: Wire, reply: boolean, hash: string) {
   return { type: "new_task" as const, message_id: id, from, priority: w.priority ?? "normal" };
 }
 
+// Shared wire/client allowlist. Internal node profiles never cross the Hub boundary.
+const entry = z.object({ alias,
+  status:z.enum(["idle","working","offline","error"]).catch("offline") });
+type Snapshot = { fetched_at: string; nodes: z.infer<typeof entry>[] };
+
+function exposedNodes(p: Peer) {
+  const net = p.management_network_id;
+  const names = activeFederationRoutes(db,p.peer_hub_id,net).find(r => r.direction === "inbound")?.exposed_aliases;
+  if (!Array.isArray(names)) return [];
+  const nodes = [];
+  for (const name of names) {
+    if (!alias.safeParse(name).success) continue;
+    const rows = db.all(`SELECT n.alias,
+      (SELECT s.status FROM sessions s WHERE s.network_id=n.network_id AND s.node_id=n.node_id
+       ORDER BY s.last_seen_at DESC NULLS LAST, s.updated_at DESC LIMIT 1) AS status
+      FROM nodes n WHERE n.network_id=?1 AND n.alias=?2 AND COALESCE(n.lifecycle_state,'active')='active' LIMIT 2`,net,name);
+    if (rows.length === 1 && !delegatedTarget(db,net,name)) nodes.push(entry.parse(rows[0]));
+  }
+  return nodes;
+}
+
+export async function clientDirectory(req: Request, url: URL, service?: FederationMessaging) {
+  const json = (value: object, status = 200) => Response.json(value,{status,headers:{"Cache-Control":"private, no-store"}});
+  if (req.method !== "GET") return json({ok:false,error:"method_not_allowed"},405);
+  const token = req.headers.get("authorization")?.match(/^Bearer (\S+)$/i)?.[1] ?? "";
+  if (token.startsWith("ntok_")) return json({ok:false,error:"user_token_required"},403);
+  const auth = token.startsWith("utok_") ? resolveToken(token) : null;
+  if (!auth || auth.networkId || auth.isNodeChild) return json({ok:false,error:"unauthorized"},401);
+  const uid = auth.user.user_id;
+  const net = url.searchParams.get("network_id") ?? db.get<{id:string}>(
+    "SELECT MIN(network_id) AS id FROM network_members WHERE user_id=?1 HAVING COUNT(*)=1",uid)?.id;
+  const allowed = () => net && db.get(`SELECT 1 FROM networks n JOIN users u ON u.user_id=?1
+    LEFT JOIN network_members m ON m.user_id=u.user_id AND m.network_id=n.network_id
+    WHERE n.network_id=?2 AND (u.role='admin' OR m.user_id IS NOT NULL)`,uid,net) && checkNetworkNotFrozen(db,net).ok;
+  if (!net || !allowed()) return json({ok:false,error:"network_access_denied"},403);
+  if (!service || isAgentRestricted(uid,net)) return json({ok:true,enabled:!!service,peers:[]});
+  const peers = await service.directory(net,url.searchParams.get("refresh")==="1");
+  if (!allowed() || !resolveToken(token)) return json({ok:false,error:"network_access_denied"},403);
+  return json({ok:true,enabled:true,peers:isAgentRestricted(uid,net) ? [] : peers});
+}
+
 export class FederationMessaging {
   private windows = new Map<string, { reset: number; count: number }>();
   private cleanup = 0;
+  private directoryLimit = socketLimit(120);
   private taskLimit = socketLimit(120);
   private replyLimit = socketLimit(120);
   constructor(private readonly identity: NonNullable<ReturnType<typeof federationIdentity>>, private readonly exchange = exchangeHTTPS) {}
@@ -138,24 +182,37 @@ export class FederationMessaging {
   async inbound(req: Request, url: URL, ip?: string) {
     const path = url.pathname, h = req.headers;
     const headers = {"Cache-Control":"no-store"};
-    const limit = path === replies ? this.replyLimit : this.taskLimit;
+    const directory = path === directoryPath;
+    const limit = directory ? this.directoryLimit : path === replies ? this.replyLimit : this.taskLimit;
     if (!limit(ip)) return Response.json({ok:false,error:"socket_rate_limited"},{status:429,headers});
-    const audit = new FederationAudit(db,path === replies ? "receive_reply" : "receive_task");
+    const audit = new FederationAudit(db,directory ? "directory" : path === replies ? "receive_reply" : "receive_task");
     let authenticating = false;
     try {
-      if (req.method !== "POST" || url.search || (path !== tasks && path !== replies)) deny(405, "invalid_endpoint");
-      const body = await readFederationBytes(req, maxBytes);
+      if (url.search || (directory ? req.method !== "GET" : req.method !== "POST" || (path !== tasks && path !== replies))) deny(405, "invalid_endpoint");
+      const body = await readFederationBytes(req, directory ? 0 : maxBytes);
       authenticating = true;
       const p = peer(h.get("x-anet-hub") ?? "");
       const proof = { timestamp:Number(h.get("x-anet-time")), nonce:h.get("x-anet-nonce") ?? "", signature:h.get("x-anet-signature") ?? "" };
       const publicKey = key(p, h.get("x-anet-key"));
       const at = this.maintain();
-      if (!verifyFederationRequest(db, { hubId:p.peer_hub_id, publicKey }, { method:"POST", path, body }, proof)) deny(401,"invalid_proof");
+      if (!verifyFederationRequest(db, { hubId:p.peer_hub_id, publicKey }, { method:req.method, path, body }, proof)) deny(401,"invalid_proof");
       authenticating = false;
       audit.actor = audit.peer = p.peer_hub_id; audit.network = p.management_network_id; audit.name = p.peer_name;
       let window = this.windows.get(p.peer_hub_id);
       if (!window || window.reset <= at) this.windows.set(p.peer_hub_id, window = {reset:at+60000,count:0});
       if (++window.count > p.requests_per_minute) deny(429,"peer_rate_limited");
+      const respond = (data: object) => {
+        const raw = Buffer.from(JSON.stringify({ok:true,...data,nonce:proof.nonce}));
+        if (raw.length > maxBytes) deny(413,"directory_too_large");
+        const signed = signFederationRequest(this.identity,{method:req.method,path,body:raw});
+        return new Response(raw,{headers:{...headers,"Content-Type":"application/json","X-Anet-Key":this.identity.keyId,
+          "X-Anet-Time":String(signed.timestamp),"X-Anet-Nonce":signed.nonce,"X-Anet-Signature":signed.signature}});
+      };
+      if (directory) {
+        const response = respond({nodes:exposedNodes(p)});
+        audit.record("ok");
+        return response;
+      }
       let w: Wire;
       try { w = envelope.parse(JSON.parse(body.toString("utf8"))); } catch { return deny(400,"invalid_message"); }
       if (w.origin_hub_id !== p.peer_hub_id || w.target_hub_id !== this.identity.hubId || !!w.status !== (path === replies)) deny();
@@ -172,10 +229,7 @@ export class FederationMessaging {
       if (event) {
         try { pushInboxEvent(w.target, event, p.management_network_id); } catch { /* durable inbox already committed */ }
       }
-      const raw = Buffer.from(JSON.stringify({ok:true,task_id:w.remote_task_id,nonce:proof.nonce}));
-      const signed = signFederationRequest(this.identity,{method:"POST",path,body:raw});
-      return new Response(raw,{headers:{...headers,"Content-Type":"application/json","X-Anet-Key":this.identity.keyId,
-        "X-Anet-Time":String(signed.timestamp),"X-Anet-Nonce":signed.nonce,"X-Anet-Signature":signed.signature}});
+      return respond({task_id:w.remote_task_id});
     } catch (e) {
       if (!authenticating && e instanceof Response) { audit.failure(e.status); return e; }
       const result = authenticating ? failure(new Denial(401,"invalid_proof")) : failure(e);
@@ -184,9 +238,9 @@ export class FederationMessaging {
     }
   }
 
-  private async post(p: Peer, path: string, body: Buffer, taskId: string) {
+  private async signedExchange(p: Peer, path: string, body?: Buffer, taskId?: string) {
     this.maintain();
-    const msg = {method:"POST",path,body};
+    const msg = {method:body ? "POST" : "GET",path,body:body ?? Buffer.alloc(0)};
     const proof = signFederationRequest(this.identity, msg);
     let result;
     try {
@@ -199,11 +253,46 @@ export class FederationMessaging {
     }
     let publicKey;
     try { publicKey = key(p,result?.key_id); } catch { return deny(502,"invalid_peer_ack"); }
-    if (!Buffer.isBuffer(result?.raw) || !verifyFederationRequest(db,
+    if (!Buffer.isBuffer(result?.raw) || result.raw.length > (path === directoryPath ? maxBytes : 16384) ||
+        !verifyFederationRequest(db,
         {hubId:p.peer_hub_id,publicKey},{...msg,body:result.raw},result.proof)) deny(502,"invalid_peer_ack");
     let ack;
     try { ack = JSON.parse(result.raw.toString("utf8")); } catch { return deny(502,"invalid_peer_ack"); }
     if (ack?.ok !== true || ack.task_id !== taskId || ack.nonce !== proof.nonce) deny(502,"invalid_peer_ack");
+    return ack.nodes;
+  }
+
+  private cache = new Map<string,{expires:number; request:Promise<Snapshot>}>();
+  async directory(net: string, refresh: boolean) {
+    const now = Date.now();
+    for (const [id,v] of this.cache) if (v.expires <= now) this.cache.delete(id);
+    const rows = db.all<Peer>("SELECT * FROM hub_peers WHERE management_network_id=?1 AND status='active' ORDER BY peer_name",net);
+    const results = await Promise.all(rows.map(async p => {
+      const {peer_hub_id,peer_name} = p;
+      const base = {peer_hub_id,peer_name,status:"enabled"};
+      const id = JSON.stringify([net,peer_hub_id,p.key_id,p.base_url]);
+      try {
+        peer(peer_hub_id);
+        let hit = this.cache.get(id);
+        if (!hit || (refresh && hit.expires !== Infinity)) {
+          const request = this.signedExchange(p,directoryPath).then(value => ({
+            nodes:z.array(entry).max(256).parse(value), fetched_at:new Date().toISOString()
+          }));
+          hit = {request,expires:Infinity};
+          this.cache.set(id,hit);
+          try { await request; hit.expires = Date.now()+15000; }
+          catch (err) { this.cache.delete(id); throw err; }
+        }
+        const snapshot = await hit.request;
+        return {...base,fetched_at:snapshot.fetched_at,error:null,
+          nodes:snapshot.nodes.map(({alias,status}) => ({alias,status,qualified_alias:alias+"@"+peer_name}))};
+      } catch {
+        return {...base,fetched_at:null,error:"directory_unavailable",nodes:[]};
+      }
+    }));
+    // A peer may have been suspended, removed or re-keyed during another peer's request.
+    return results.filter((_,i) => db.get(`SELECT 1 FROM hub_peers WHERE peer_hub_id=?1 AND management_network_id=?2
+      AND status='active' AND key_id=?3 AND peer_name=?4`,rows[i].peer_hub_id,net,rows[i].key_id,rows[i].peer_name));
   }
 
   private async outbound<T>(action: string, operation: (audit: FederationAudit) => Promise<T>) {
@@ -262,7 +351,7 @@ export class FederationMessaging {
     });
     if (!prior?.acknowledged) {
       if (prior && prior.status !== "created" && !prior.reply_hash) deny(409,"task_terminal");
-      await this.post(p,tasks,body,id);
+      await this.signedExchange(p,tasks,body,id);
       db.transaction(() => {
         write("UPDATE federation_deliveries SET acknowledged=1 WHERE task_id=?1", [id]);
         db.run("UPDATE tasks SET status='delivered',delivered_at=datetime('now') WHERE task_id=?1 AND status='created'", [id]);
@@ -290,7 +379,7 @@ export class FederationMessaging {
     if (row.reply_hash !== hash) {
       if (!["delivered","acked","running"].includes(row.status)) deny(409,"task_terminal");
       audit.record("pending");
-      await this.post(p,replies,body,row.origin_task_id);
+      await this.signedExchange(p,replies,body,row.origin_task_id);
       db.transaction(() => {
         finish(id,w,hash);
         db.run("UPDATE inbox SET acked=1 WHERE task_id=?1 AND network_id=?2", [id,net]);

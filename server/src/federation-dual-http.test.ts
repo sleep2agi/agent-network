@@ -22,7 +22,7 @@ test.skipIf(!ip)("two real HTTPS hubs pair, deliver MCP and REST tasks and retur
   const dir = mkdtempSync(join(tmpdir(),"federation-e2e-"));
   const cert = join(dir,"cert.pem"), key = join(dir,"key.pem");
   const children: ReturnType<typeof Bun.spawn>[] = [], proxies: ReturnType<typeof Bun.serve>[] = [];
-  let fault = 0, followed = 0;
+  let directories = 0, fault = 0, followed = 0;
   async function start(alias: string) {
     const home = join(dir,alias);
     mkdirSync(home);
@@ -31,6 +31,7 @@ test.skipIf(!ip)("two real HTTPS hubs pair, deliver MCP and REST tasks and retur
       hostname:ip, port:0, tls:{cert:Bun.file(cert),key:Bun.file(key)},
       async fetch(req, server) {
         const path = new URL(req.url).pathname;
+        if (path === "/api/federation/v1/directory") directories++;
         if (path === "/trap") followed++;
         if (alias === "target" && path === "/api/federation/v1/tasks" && fault) {
           if (fault === 302) return Response.redirect(new URL("/trap",req.url).href,302);
@@ -38,7 +39,7 @@ test.skipIf(!ip)("two real HTTPS hubs pair, deliver MCP and REST tasks and retur
           return Response.json({ok:true},{status:fault});
         }
         if (!base || server.requestIP(req)?.address !== ip || !["/.well-known/anet-hub.json","/api/federation/handshake",
-          "/api/federation/v1/tasks","/api/federation/v1/replies"].includes(path)) return new Response(null,{status:403});
+          "/api/federation/v1/tasks","/api/federation/v1/replies","/api/federation/v1/directory"].includes(path)) return new Response(null,{status:403});
         const headers = new Headers(req.headers);
         for (const h of ["host","connection","transfer-encoding","content-length"]) headers.delete(h);
         return fetch(base + path,{method:req.method,headers,body:req.method === "POST" ? await req.arrayBuffer() : undefined,redirect:"error"});
@@ -84,7 +85,7 @@ test.skipIf(!ip)("two real HTTPS hubs pair, deliver MCP and REST tasks and retur
       if (!result.ok) throw Error(name+" "+result.error);
       return result;
     }
-    return { api, tool,
+    return { api, tool, net:owner.network_id, nodeGet:(path:string)=>api(path,undefined,"GET",node),
       asNode:(path:string)=>api(path,{},"POST",node), info:await api("/.well-known/anet-hub.json"),
       rest:(task:string)=>api("/api/task",{alias:"target@hub_b",task},"POST",node) };
   }
@@ -97,6 +98,25 @@ test.skipIf(!ip)("two real HTTPS hubs pair, deliver MCP and REST tasks and retur
     await a.api(peers+"accept",{code:invite.code,peer_name:"hub_b",fingerprint:b.info.fingerprint});
     await a.api(peers+b.info.hub_id+"/routes",{direction:"outbound",allowed_senders:["sender"]},"PUT");
     await expect(a.rest("blocked")).rejects.toThrow("403");
+    await b.api(peers+a.info.hub_id+"/routes",{direction:"inbound",exposed_aliases:["target"]},"PUT");
+    const directory = "/api/federation/directory?network_id="+a.net;
+    await expect(a.api(directory,undefined,"GET","")).rejects.toThrow("401");
+    await expect(a.nodeGet(directory)).rejects.toThrow("403 user_token_required");
+    await b.api("/api/auth/node-token",{network_id:b.net,node_name:"hidden",node_id:"id_hidden"});
+    const view = await a.api(directory);
+    expect(view).toEqual({ok:true,enabled:true,peers:[{peer_hub_id:b.info.hub_id,peer_name:"hub_b",status:"enabled",
+      fetched_at:expect.any(String),error:null,nodes:[{alias:"target",qualified_alias:"target@hub_b",
+        status:"offline"}]}]});
+    expect(await a.api(directory)).toEqual(view);
+    const reader = await a.api("/api/auth/register",{username:"reader",password:randomBytes(24).toString("hex")});
+    const restricted = () => a.api(directory,undefined,"GET",reader.token);
+    await expect(restricted()).rejects.toThrow("403");
+    await a.api("/api/networks/"+a.net+"/members",{user_id:reader.user.user_id,agent_access:"granted"});
+    expect(await restricted()).toEqual({ok:true,enabled:true,peers:[]});
+    expect(directories).toBe(1);
+    await b.api(peers+a.info.hub_id+"/routes",{direction:"inbound",exposed_aliases:[]},"PUT");
+    expect((await a.api(directory+"&refresh=1")).peers[0].nodes).toEqual([]);
+    expect(directories).toBe(2);
     await b.api(peers+a.info.hub_id+"/routes",{direction:"inbound",exposed_aliases:["target"]},"PUT");
     await expect(a.tool("send_task",{alias:"target@hub_b",task:"blocked",attachments:[{}]})).rejects.toThrow("federation_text_only");
     const marker = randomBytes(16).toString("hex");
@@ -124,6 +144,10 @@ test.skipIf(!ip)("two real HTTPS hubs pair, deliver MCP and REST tasks and retur
       await expect(a.rest("fault "+code)).rejects.toThrow(expected);
     }
     expect(followed).toBe(0);
+    for (const status of ["suspended","revoked"]) {
+      await a.api(peers+b.info.hub_id,{status},"PATCH");
+      expect((await a.api(directory)).peers).toEqual([]);
+    }
     for (const [alias,ops] of [["sender",["send_task","receive_reply"]],["target",["receive_task","send_reply"]]] as const) {
       const store = new Database(join(dir,alias,"hub.db"),{readonly:true});
       try {
