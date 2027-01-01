@@ -2976,8 +2976,8 @@ function loadAdminUtok(): Record<string, any> {
   if (existsSync(p)) try { return JSON.parse(readFileSync(p, "utf-8")); } catch {}
   return {};
 }
-
 interface Profile {
+  enterprisePlan?: boolean;
   anet_version?: string;
   node_id?: string;
   node_name?: string;
@@ -7390,15 +7390,17 @@ async function createCommand(idOverride?: string) {
   // vendor endpoint/credential from the current shell. Persist only the known
   // Anthropic-compatible keys into the existing envRef path so a fresh shell
   // can restart the node. Explicit --env values remain authoritative.
-  try {
-    opts._envs = collectClaudeVendorEnvForCreate({
-      runtime: normalizeRuntime(opts.runtime || "claude-agent-sdk"),
-      explicitEnv: opts._envs || [],
-      shellEnv: enterprise ? {} : process.env,
-    });
-  } catch (error) {
-    console.error(`[anet] ❌ ${error instanceof Error ? error.message : String(error)}`);
-    process.exit(1);
+  if (!enterprise) {
+    try {
+      opts._envs = collectClaudeVendorEnvForCreate({
+        runtime: normalizeRuntime(opts.runtime || "claude-agent-sdk"),
+        explicitEnv: opts._envs || [],
+        shellEnv: process.env,
+      });
+    } catch (error) {
+      console.error(`[anet] ❌ ${error instanceof Error ? error.message : String(error)}`);
+      process.exit(1);
+    }
   }
 
   if (enterprise) {
@@ -7409,7 +7411,7 @@ async function createCommand(idOverride?: string) {
     opts.model ||= allowed[0];
     opts.hub = enterpriseHub(gc);
   }
-  const profile: Profile & { enterprisePlan?: boolean } = createProfileFromOpts(id, opts);
+  const profile = createProfileFromOpts(id, opts);
   if (enterprise) {
     profile.enterprisePlan = true;
     profile.network_id = targetNetworkId;
@@ -21033,8 +21035,8 @@ switch (command) {
   anet setup                                # 装 runtime deps + 选 runtime (wizard)
   anet register                             # 创建账号
   anet login                                # 登录
-  anet enterprise status  # 查看企业模型与月额度
-  anet node create <name> # 创建 agent
+  anet enterprise status                    # 查看企业模型与月额度
+  anet node create <name>                   # 创建 agent
 
 或一键 demo: cd demos/hello-world && docker compose up`);
     process.exit(1);
@@ -21063,7 +21065,7 @@ switch (command) {
         "activate", "passwd", "token", "demo", "batch", "logs", "info", "config",
         "login", "register", "logout", "whoami", "network", "run", "version", "help",
         // 这四个是后加的顶层命令,曾长期漏在本名单外 —— 见 top-commands-coverage.test.ts。
-        "daemon", "grok", "opencode", "quickstart", "pair",
+        "daemon", "grok", "opencode", "quickstart", "pair", "enterprise",
       ];
       const suggestion = suggestSimilar(command, TOP_COMMANDS);
       if (suggestion) console.error(`Unknown command "${command}". Did you mean: anet ${suggestion}?`);
