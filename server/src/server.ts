@@ -2644,7 +2644,7 @@ function patrolDeliveredStaleTasks(): void {
 //
 // Note: `opts.port ?? PORT` uses nullish-coalescing on purpose — `||`
 // would swallow a legitimate `0`. Same for hostname.
-export function bootServer(opts?: { port?: number; hostname?: string; voiceRealtimeStreamPost?: RealtimeStreamPost; storageCompleteFn?: typeof completeStorageUpload; externalAuthDeps?: Partial<Pick<ExternalAuthRouterDeps, "googleFetcher" | "verifyGoogleIdToken" | "smsSender">> }): ReturnType<typeof Bun.serve> {
+export function bootServer(opts?: { port?: number; hostname?: string; voiceRealtimeStreamPost?: RealtimeStreamPost; storageCompleteFn?: typeof completeStorageUpload; externalAuthDeps?: Partial<Pick<ExternalAuthRouterDeps, "socialFetcher" | "googleFetcher" | "verifyGoogleIdToken" | "smsSender">> }): ReturnType<typeof Bun.serve> {
 ensureSessionRequestsTable(db);   // #4821 只读 session 请求通道（daemon 拉、Hub 存结果）
 ensureTenantQuotaSchema(db);      // #6952 幂等建空表（默认关零行为变化）
 ensureAuthIdentitiesSchema(db);   // #6949 幂等建双栈 user_identities 表（默认关零行为变化）
@@ -3264,6 +3264,7 @@ const served = Bun.serve({
     if (
       url.pathname === "/api/auth/providers"
       || url.pathname === "/api/auth/exchange"
+      || /^\/api\/auth\/(github|feishu)\/(start|callback)$/.test(url.pathname)
       || url.pathname.startsWith("/api/auth/google/")
       || url.pathname.startsWith("/api/auth/phone/")
     ) {
