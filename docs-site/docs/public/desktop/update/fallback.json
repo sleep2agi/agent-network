@@ -1,52 +1,52 @@
 {
-  "version": "0.2.843",
-  "pub_date": "2027-01-01T01:14:31Z",
+  "version": "0.2.844",
+  "pub_date": "2027-01-01T02:20:25Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmJTVkFyemVlLzRuQkNJSnpVT2tpNVc1Z0RWR1o3UURYQ1ZaaDNiNytmOVp3blJjTE9pSDQzMTZ5MUpuaTVSa2hTNGZ0SE9mTEhKbXZSSGtXcUYyUWdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzY1ODQzCWZpbGU6QU5ldC5hcHAudGFyLmd6ClZXR2phdzlsQlNGYVNvMWIxa1kwWjZwRElyWHIzYk9wZGo3Y1d4MnprMEJPcXRibHJjZVo1NEJhZVkrMXU4NmpRdXlXNnVNZkdkU3hVRUhkWnpyQ0RRPT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.843/ANet_0.2.843_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlFKcTZSamRISFdmZkxFMjRNdE04MFBsajZmRlo1dGp1TGF1WUNxL3llMnluaXE3c1cwRC9EakdEdEJBNlRyT250Y1RBNGEzR28zb2lEamxkK3VOY0FnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzY5NjAyCWZpbGU6QU5ldC5hcHAudGFyLmd6CmorNU5NbmF0WEpSaStnZ1M1aUFocGoreThYSW1QakROQXVQYkVBeXhYT0dsVlFjd1VVS1Myd08zTitVZm1BaE91eGFJQnA1dVRoVThwaXBmZjNvYkFRPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.844/ANet_0.2.844_aarch64.app.tar.gz"
     },
     "darwin-aarch64-app": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmJTVkFyemVlLzRuQkNJSnpVT2tpNVc1Z0RWR1o3UURYQ1ZaaDNiNytmOVp3blJjTE9pSDQzMTZ5MUpuaTVSa2hTNGZ0SE9mTEhKbXZSSGtXcUYyUWdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzY1ODQzCWZpbGU6QU5ldC5hcHAudGFyLmd6ClZXR2phdzlsQlNGYVNvMWIxa1kwWjZwRElyWHIzYk9wZGo3Y1d4MnprMEJPcXRibHJjZVo1NEJhZVkrMXU4NmpRdXlXNnVNZkdkU3hVRUhkWnpyQ0RRPT0K",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.843/ANet_0.2.843_aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlFKcTZSamRISFdmZkxFMjRNdE04MFBsajZmRlo1dGp1TGF1WUNxL3llMnluaXE3c1cwRC9EakdEdEJBNlRyT250Y1RBNGEzR28zb2lEamxkK3VOY0FnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzY5NjAyCWZpbGU6QU5ldC5hcHAudGFyLmd6CmorNU5NbmF0WEpSaStnZ1M1aUFocGoreThYSW1QakROQXVQYkVBeXhYT0dsVlFjd1VVS1Myd08zTitVZm1BaE91eGFJQnA1dVRoVThwaXBmZjNvYkFRPT0K",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.844/ANet_0.2.844_aarch64.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlVLNnVHNHlGZy9uRStwNXlYbklkcFYvMUpnQjZpa0p2SnhzaFNha1k3VnpCcUMyS0kyUVBsYTdXWFVtcVRWZVRiRWZsY242VFY1U1JkM2x5TUlUK0EwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzY1NDAyCWZpbGU6QU5ldF8wLjIuODQzX3g2NC1zZXR1cC5leGUKc21Fb2VTdFRnL1N1OWxxQ0JrYUVjeGRqdjRJNFN5a3dCY21EaUUydlh0R0ErV2JIZWdHRHNpaUhNbTF4WTNibVErZWZ4Zkp5YUJPb0REbGY2YUZWQ3c9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.843/ANet_0.2.843_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmZKWWFTMWNJTFZjSjlhQWxmMDJYTURzeVhYNCtBVy9xSFE0OFRzQStXZzIwS1Fqd1VIcnp1RXBOYnJXbkpwSUl6clhlNTZVdS9Obmk2OHlzSXNJc0FjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzY5NzczCWZpbGU6QU5ldF8wLjIuODQ0X3g2NC1zZXR1cC5leGUKOWUwU0pIVkliTFJxTmZuQnU3MmdiTDZGWGdhMCs2OFh0eC9KWXUzVjFjZWhzT2JzYXE0U1hCd1NSU3JwaloxZ2ZMSlNRNXZwYk5QNGdHK0lrWDFkRGc9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.844/ANet_0.2.844_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlVLNnVHNHlGZy9uRStwNXlYbklkcFYvMUpnQjZpa0p2SnhzaFNha1k3VnpCcUMyS0kyUVBsYTdXWFVtcVRWZVRiRWZsY242VFY1U1JkM2x5TUlUK0EwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzY1NDAyCWZpbGU6QU5ldF8wLjIuODQzX3g2NC1zZXR1cC5leGUKc21Fb2VTdFRnL1N1OWxxQ0JrYUVjeGRqdjRJNFN5a3dCY21EaUUydlh0R0ErV2JIZWdHRHNpaUhNbTF4WTNibVErZWZ4Zkp5YUJPb0REbGY2YUZWQ3c9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.843/ANet_0.2.843_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmZKWWFTMWNJTFZjSjlhQWxmMDJYTURzeVhYNCtBVy9xSFE0OFRzQStXZzIwS1Fqd1VIcnp1RXBOYnJXbkpwSUl6clhlNTZVdS9Obmk2OHlzSXNJc0FjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzY5NzczCWZpbGU6QU5ldF8wLjIuODQ0X3g2NC1zZXR1cC5leGUKOWUwU0pIVkliTFJxTmZuQnU3MmdiTDZGWGdhMCs2OFh0eC9KWXUzVjFjZWhzT2JzYXE0U1hCd1NSU3JwaloxZ2ZMSlNRNXZwYk5QNGdHK0lrWDFkRGc9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.844/ANet_0.2.844_x64-setup.exe"
     },
     "windows-x86_64-msi": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TlhBYmVEa0xXY3JVZFdPdXp6bkJyaEZYMnFhMlFHSTBSczZyVEIzQm5DZ1Bta25zOVJOUk1yelNML1dteHVxMEk2WndoQ3RjbDdudXJjZUhjdVlXbndVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzY1NDAyCWZpbGU6QU5ldF8wLjIuODQzX3g2NF9lbi1VUy5tc2kKMnVCUUo2ZS94OWxBZkxEUE5TNnl3K1BRcG5XbGRxZUNCZ0NZNFpYMEhNZ0wrZUs4Ri8yTnd1N1BVa1B3RHlEd0lEYWg5QzdRRTUrTXZxOE1WWGY2QlE9PQo=",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.843/ANet_0.2.843_x64_en-US.msi"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTNUtqcThBUWk4TmFDaVcxOEk4ZEdydjJXYXVKRWhoWGU2c2tuL3dsTVZDMWNwYlU3U0JkWEhRL3RWUWc5MkVpY01rb1VpdXhwR1J4YmhHdlk2bG4rejRSL3N3VitGdlE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzY5NzczCWZpbGU6QU5ldF8wLjIuODQ0X3g2NF9lbi1VUy5tc2kKSEtPbzRmd3JNRWNwd2RRb09KbG9SYUxvOVNicVhDNEc1MllHQjQ4ZFRqMjBuTlRJYk1BcGpEL3JWTkVuWGdXTmFkclJTMkNjSVVVNXhOejVtZTU1Q2c9PQo=",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.844/ANet_0.2.844_x64_en-US.msi"
     }
   },
-  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.843:\n- **移除顶栏冗余喇叭「下达指令」入口（#2630）**：在 Agent 列表（手机/桌面）、聊天顶栏与作战室移除冗余的喇叭「下达指令（CommandBar）」按钮，释放顶栏空间并消除内部作用域噪音。\n- **Remove redundant megaphone CommandBar header entry (#2630)**: Unmounted the redundant top-bar megaphone CommandBar button across the Agents list (mobile and desktop), Chat header, and Studio controls to reclaim header space.\n- **Grok 模型与思考档位热切双轴确认与不支持状态提示（#2631）**：复用现有 Grok 模型与思考深度选择器，分开展示模型与思考档位的真实执行状态（已保存 / 已受理待下回合确认 / 已生效 / 未确认 / 不支持），明确区分引擎不支持与热切未确认，并在旧版 Hub 省略新字段时平滑降级、防乱序回读倒退且按节点严格隔离。\n- **Per-axis Grok hot-switch confirmation and unsupported state UI (#2631)**: Reuses the existing Grok model and reasoning-effort picker to independently display real execution status (saved, accepted for next turn, active, unconfirmed, unsupported), clearly separating runtime-unsupported from unconfirmed switches while degrading cleanly on older Hubs and isolating state per node.\n- **跨 Hub 联邦一键复制配对包、15 分钟本地倒计时持久化与移动端紧凑顶栏（#2632）**：跨 Hub 联邦配对支持一键复制/粘贴组合配对包、在本地保留 15 分钟有效连接码状态，并优化移动端弹窗顶栏紧凑排版。\n- **Cross-Hub Federation 1-copy pairing bundle, 15-min local TTL state, and compact mobile header (#2632)**: Added a one-click copy/paste pairing bundle, local 15-minute TTL persistence for generated connection codes, and a compact mobile header layout in the Cross-Hub Federation modal.\n\nWhat's new in 0.2.842:\n- **手机端组织页补齐人类成员入口并支持成员昵称编辑（#2627）**：在手机端「设置 → 组织与成员」补齐人类成员入口（与桌面端权限口径一致，现网立即可用），并在桌面端与手机端支持编辑成员显示昵称（对尚未支持该接口的旧版 Hub 优雅提示「请升级 Hub」）。\n- **Phone org human members entry and member display-name editing (#2627)**: Added the human members entry on mobile under Settings → Organization & Members (available immediately with desktop-aligned permissions) and enabled editing member display names on desktop and mobile (gracefully prompting to upgrade Hub on older servers).\n- **新增「跨 Hub 联邦」配对/白名单管理界面与跨 Hub 来源徽章（#2628）**：面向 Hub 管理员与网络 Owner/Admin 在服务器管理页新增「跨 Hub 联邦」弹窗，提供本 Hub 身份与指纹一键复制、30 秒双模式配对向导、已建联 Hub 暂停/恢复/吊销/删除管理，以及「默认零暴露、显式勾选才互通」的入站/出站节点白名单配置；聊天消息与节点收件箱新增克制的「外部 Hub · alias@peer」来源徽章；对未启用联邦或旧版 Hub 优雅降级，不影响现有单 Hub 用户。\n- **Cross-Hub Federation pairing/whitelist UI and origin badge (#2628)**: Added a Cross-Hub Federation management modal in Server settings (visible only to Hub admins and network owners/admins) with one-click Hub identity/fingerprint copy, a 30-second pairing wizard, paired Hub pause/resume/revoke/delete controls, and explicit inbound/outbound node whitelists (zero exposure by default), plus restrained \"External Hub · alias@peer\" origin badges in Chat and Node Inbox; degrades cleanly on older or non-federated Hubs with zero impact on single-Hub users.\n\nWhat's new in 0.2.841:\n- **节点运行日志中英文国际化（#2607）**：补齐节点详情「日志」页的筛选、加载状态、错误提示与操作文案的中英双语支持，切换英文界面不再残留中文硬编码。\n- **Node runtime logs bilingual i18n (#2607)**: Completed full Chinese/English localization for the Node Detail Logs panel, including filters, status banners, error messages, and actions.\n- **定时任务全量中英文国际化（#2609）**：补齐定时任务列表、创建/编辑弹窗、时间选择器、执行结果卡片与节点定时任务页的全量中英双语文案与复数/时间格式适配。\n- **Full scheduled tasks bilingual i18n (#2609)**: Completed Chinese/English localization across the Scheduled Tasks screen, schedule editor, clock picker, run result cards, and node schedules section.\n- **聊天窗可选实时流展示（#2623）**：在聊天窗口新增可选的「实时流」开关（默认关闭），开启后可实时查看 Agent 思考过程、工具调用步骤与流式回复内容。\n- **Opt-in live-stream chat progress view (#2623)**: Added an opt-in live-stream toggle in chat (off by default) to view live agent thinking progress, tool steps, and streamed replies as they arrive.\n- **任务仪表盘新增各 Agent Token 用量图表（#2624）**：在桌面端与移动端任务仪表盘新增按 Agent 拆分的 Token 用量柱状图与占比视图，直观掌握各节点消耗分布。\n- **Per-agent Token usage charts in Task Dashboard (#2624)**: Added per-agent Token usage bar and share breakdowns to both desktop and mobile Task Dashboards.\n- **修复：节点 Token 用量 24h / 7d 视图同步（#2625）**：修复在节点 Token 用量卡片中切换 `24h` 与 `7d` 时间窗口时，曲线、坐标轴与汇总数字不同步的问题。\n- **Fix: Sync Token usage totals, trend, and axes across 24h and 7d (#2625)**: Fixed an issue where switching between 24h and 7d ranges on the Token Usage card left totals, trend lines, or axes out of sync.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
+  "notes": "ANet 桌面版有 macOS（Apple Silicon）与 Windows（x64）安装包；Ubuntu 24.04 在提供安装包的版本里才会出现。\n\nWhat's new in 0.2.844:\n- **跨 Hub 配对（#7069 / #2635）**：发起连接时，可选择已登录的 Hub，或输入对端域名，让客户端自动获取对端 Hub 的指纹，无需手动抄写。\n- **Cross-hub pairing (#7069 / #2635)**: When starting a connection, select a hub you’re already signed in to or enter the other hub’s domain. The app retrieves its fingerprint for you.\n- **生成连接码（#7070 / #2639）**：对方 Hub 简称中的大写字母会自动转为小写。如果输入有误或请求失败，错误原因会显示在「生成连接码」按钮旁。\n- **Generate a connection code (#7070 / #2639)**: Uppercase letters in the other hub’s short name are converted to lowercase. If validation or the request fails, the reason appears beside the Generate Connection Code button.\n\nWhat's new in 0.2.843:\n- **移除顶栏冗余喇叭「下达指令」入口（#2630）**：在 Agent 列表（手机/桌面）、聊天顶栏与作战室移除冗余的喇叭「下达指令（CommandBar）」按钮，释放顶栏空间并消除内部作用域噪音。\n- **Remove redundant megaphone CommandBar header entry (#2630)**: Unmounted the redundant top-bar megaphone CommandBar button across the Agents list (mobile and desktop), Chat header, and Studio controls to reclaim header space.\n- **Grok 模型与思考档位热切双轴确认与不支持状态提示（#2631）**：复用现有 Grok 模型与思考深度选择器，分开展示模型与思考档位的真实执行状态（已保存 / 已受理待下回合确认 / 已生效 / 未确认 / 不支持），明确区分引擎不支持与热切未确认，并在旧版 Hub 省略新字段时平滑降级、防乱序回读倒退且按节点严格隔离。\n- **Per-axis Grok hot-switch confirmation and unsupported state UI (#2631)**: Reuses the existing Grok model and reasoning-effort picker to independently display real execution status (saved, accepted for next turn, active, unconfirmed, unsupported), clearly separating runtime-unsupported from unconfirmed switches while degrading cleanly on older Hubs and isolating state per node.\n- **跨 Hub 联邦一键复制配对包、15 分钟本地倒计时持久化与移动端紧凑顶栏（#2632）**：跨 Hub 联邦配对支持一键复制/粘贴组合配对包、在本地保留 15 分钟有效连接码状态，并优化移动端弹窗顶栏紧凑排版。\n- **Cross-Hub Federation 1-copy pairing bundle, 15-min local TTL state, and compact mobile header (#2632)**: Added a one-click copy/paste pairing bundle, local 15-minute TTL persistence for generated connection codes, and a compact mobile header layout in the Cross-Hub Federation modal.\n\nWhat's new in 0.2.842:\n- **手机端组织页补齐人类成员入口并支持成员昵称编辑（#2627）**：在手机端「设置 → 组织与成员」补齐人类成员入口（与桌面端权限口径一致，现网立即可用），并在桌面端与手机端支持编辑成员显示昵称（对尚未支持该接口的旧版 Hub 优雅提示「请升级 Hub」）。\n- **Phone org human members entry and member display-name editing (#2627)**: Added the human members entry on mobile under Settings → Organization & Members (available immediately with desktop-aligned permissions) and enabled editing member display names on desktop and mobile (gracefully prompting to upgrade Hub on older servers).\n- **新增「跨 Hub 联邦」配对/白名单管理界面与跨 Hub 来源徽章（#2628）**：面向 Hub 管理员与网络 Owner/Admin 在服务器管理页新增「跨 Hub 联邦」弹窗，提供本 Hub 身份与指纹一键复制、30 秒双模式配对向导、已建联 Hub 暂停/恢复/吊销/删除管理，以及「默认零暴露、显式勾选才互通」的入站/出站节点白名单配置；聊天消息与节点收件箱新增克制的「外部 Hub · alias@peer」来源徽章；对未启用联邦或旧版 Hub 优雅降级，不影响现有单 Hub 用户。\n- **Cross-Hub Federation pairing/whitelist UI and origin badge (#2628)**: Added a Cross-Hub Federation management modal in Server settings (visible only to Hub admins and network owners/admins) with one-click Hub identity/fingerprint copy, a 30-second pairing wizard, paired Hub pause/resume/revoke/delete controls, and explicit inbound/outbound node whitelists (zero exposure by default), plus restrained \"External Hub · alias@peer\" origin badges in Chat and Node Inbox; degrades cleanly on older or non-federated Hubs with zero impact on single-Hub users.\n\n更早版本的更新内容：https://github.com/sleep2agi/agent-network-app/releases",
   "downloads": [
     {
-      "name": "ANet_0.2.843_aarch64.dmg",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.843/ANet_0.2.843_aarch64.dmg",
-      "size": 38025353
+      "name": "ANet_0.2.844_aarch64.dmg",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.844/ANet_0.2.844_aarch64.dmg",
+      "size": 37981510
     },
     {
-      "name": "ANet_0.2.843_x64-setup.exe",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.843/ANet_0.2.843_x64-setup.exe",
-      "size": 38498482,
-      "digest": "sha256:3e96613f88d38b40d19f0ef206567a874d5fb75e5d52bb79f766cf81fd76fb5d"
+      "name": "ANet_0.2.844_x64-setup.exe",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.844/ANet_0.2.844_x64-setup.exe",
+      "size": 38448438,
+      "digest": "sha256:a5439a45ac522a806b7ab43770f75ebe65b0f6ddf5be902d1c56baeef8bfc780"
     },
     {
-      "name": "ANet_0.2.843_x64_en-US.msi",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.843/ANet_0.2.843_x64_en-US.msi",
-      "size": 52781056,
-      "digest": "sha256:df05da8611d6d4b0106d4c0c62236d8ba7f044874824bba54cfb5c6cc7b97cd1"
+      "name": "ANet_0.2.844_x64_en-US.msi",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.844/ANet_0.2.844_x64_en-US.msi",
+      "size": 52785152,
+      "digest": "sha256:004af014b0f302fb5457618679a0fe58b5a1964b3b36db1c6e2130374770cca3"
     },
     {
-      "name": "Agent.Network_0.2.843_android-universal.apk",
-      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.843/Agent.Network_0.2.843_android-universal.apk",
-      "size": 118932111,
-      "digest": "sha256:fd5e147314262409be8c419afab5ee0b779a2f6656394a44af030190296d91ca"
+      "name": "Agent.Network_0.2.844_android-universal.apk",
+      "url": "https://github.com/sleep2agi/agent-network-app/releases/download/desktop-v0.2.844/Agent.Network_0.2.844_android-universal.apk",
+      "size": 118945647,
+      "digest": "sha256:ad3d35f588acfcc85ee0c466304fb3547285e77a1664cde78249ea538e5b3ed9"
     }
   ]
 }
