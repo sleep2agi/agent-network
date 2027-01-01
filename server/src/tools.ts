@@ -51,7 +51,7 @@ import { getSessionRequest, takePendingForDaemon, ackSessionRequest } from "./op
 import { requestScopedSecrets, getScopedSecrets, pullScopedSecrets, ackScopedSecrets, requestNodeSecrets, pullNodeSecrets, ackNodeSecrets } from './scoped-secrets.js';
 import { ackSecretGrantsForNode, collectActiveGrantAliasesForVaultKey, recordSecretAudit, sanitizeSecretBrokerSnapshotInPlace, syncSecretGrantsForNode } from './secret-grants.js';
 import { adoptedCloneSourceRow, requestAdopt, getAdopt, ackAdopt, unadopt, resolveManagedDaemon, activeBinding, createdDaemon } from "./node-daemon-bindings.js";
-import { reportStatusInput } from "./report-status-input.js";
+import { reportStatusInput as baseReportInput } from "./report-status-input.js";
 import { forkRecoveryRequestSchema, forkRecoveryResultSchema, publicForkResult } from "./codex-fork-contract.js";
 import { lockNodeAlias } from "./node-token-ownership.js";
 import { clearNodeFromAgentTeams, agentTeamWhoami } from "./agent-teams.js";
@@ -493,6 +493,18 @@ function guardNodePermissionTools(server: McpServer, tokenId: string, networkId:
     };
   }
 }
+
+// #52: keep the public report_status input schema unchanged. Preserve only the two
+// private Grok extensions through Zod's unknown-key strip, then sanitize on ingest.
+const snapshotInput = baseReportInput.config_snapshot.unwrap();
+const snapshotKeys = new Set([...Object.keys(snapshotInput.shape), "grok_model_switch", "grok_reasoning_effort_switch"]);
+const reportStatusInput = {
+  ...baseReportInput,
+  config_snapshot: snapshotInput.loose().overwrite(value => {
+    for (const key of Object.keys(value)) if (!snapshotKeys.has(key)) delete value[key];
+    return value;
+  }).meta({ additionalProperties: undefined }).optional(),
+};
 
 export function registerTools(server: McpServer, clientIP?: string, enforceNetworkId?: string | null, enforceUserId?: string | null, callerAlias?: string | null, callerTokenIsNetwork = false, callerTokenId?: string | null, listing: { includeProtocol?: boolean } = {}, callerIdentityRejected = false) {
   // 多用户 Agent 权限:用户令牌调用者在哪些网络里是受限成员(只看授权 Agent)。
@@ -4487,7 +4499,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     callerNetworkId: string | null,
   ): { row: any | null; sec1Ok: boolean } => {
     const row = db.get<any>(
-      "SELECT node_id, alias, network_id, runtime, config_revision, config_snapshot FROM nodes WHERE node_id = ?1",
+      "SELECT node_id, alias, network_id, runtime, model, config_revision, config_snapshot FROM nodes WHERE node_id = ?1",
       nodeId,
     );
     if (!row) return { row: null, sec1Ok: false };
@@ -4649,7 +4661,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         observeLegacyAdminMcp(effectiveNetId, "update_node_config:security_flag", "no_grant_equivalent", callerRole);
       }
 
-      const validationFail = validatePatch(model, flags, channels, node.runtime);
+      const validationFail = validatePatch(model, flags, channels, node.runtime, node.config_snapshot, node.model);
       if (validationFail) {
         return {
           content: [{
@@ -4753,7 +4765,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const opencodeSnap = readOpencodeSnapshotFlags(node.config_snapshot);
       const agyHotModelCapable = readAgyHotModelCapable(node.config_snapshot);
       const codexHotConfigCapable = readCodexHotConfigCapable(node.config_snapshot);
-      const grokHotConfigCapable = readGrokHotConfigCapable(node.config_snapshot);
+      const grokHotConfigCapable = readGrokHotConfigCapable(node.config_snapshot, model, flags);
       const applyMode = patch.modelVariant !== undefined || patch.agent !== undefined ? "hot" : computeApplyMode(model, flags, channels, {
         runtime: node.runtime,
         opencodeGeneration: opencodeSnap.opencodeGeneration,

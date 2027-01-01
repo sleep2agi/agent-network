@@ -4,6 +4,8 @@
  * Mirrors `codex-catalog.ts` 1:1 with strict allowlist sanitization on both ingest and read.
  */
 
+import { isModelReasoningEffort } from "./codex-config-flags.js";
+
 const MAX_MODELS = 200;
 const MAX_CONTEXT_TOKENS = 100_000_000;
 const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
@@ -63,6 +65,28 @@ export function sanitizeGrokModelContexts(raw: unknown): Record<string, number> 
   return count > 0 ? out : null;
 }
 
+const switchKeys = ["grok_model_switch", "grok_reasoning_effort_switch"] as const;
+const statuses = ["desired", "accepted", "confirmed", "unconfirmed", "unsupported"] as const;
+type SwitchStatus = typeof statuses[number];
+interface SwitchReceipt { desired: string; status: SwitchStatus; accepted: boolean; rpc_code?: number }
+
+function switchReceipt(raw: unknown, effort: boolean): SwitchReceipt | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const { desired, status, accepted, rpc_code } = raw as Record<string, unknown>;
+  if (typeof desired !== "string" || typeof accepted !== "boolean" || !statuses.includes(status as SwitchStatus)) return;
+  if (effort ? !isModelReasoningEffort(desired) : !isSafeModelSlug(desired)
+    || /^(?:xai-|sk-|[nua]tok_|eyJ|gh[pousr]_|github_pat_|grok_|Bearer|Basic)/i.test(desired)
+    || desired.includes("://") || desired.split("/").includes("..")) return;
+  // unconfirmed covers both RPC rejection and successful RPC with conflicting readback.
+  if (status !== "unconfirmed" && accepted !== (status === "confirmed" || status === "accepted")) return;
+  const clean: SwitchReceipt = { desired, status: status as SwitchStatus, accepted };
+  if (rpc_code !== undefined) {
+    if (typeof rpc_code !== "number" || !Number.isInteger(rpc_code) || rpc_code < -2147483648 || rpc_code > 2147483647) return;
+    clean.rpc_code = rpc_code;
+  }
+  return clean;
+}
+
 /** Ingest-time sanitizer called by `trustedConfigSnapshotForNode()` on `report_status`. */
 export function sanitizeGrokCatalogSnapshotInPlace(copy: Record<string, unknown>): void {
   if ("grok_models" in copy) {
@@ -80,35 +104,44 @@ export function sanitizeGrokCatalogSnapshotInPlace(copy: Record<string, unknown>
     if (clean) copy.grok_model_contexts = clean;
     else delete copy.grok_model_contexts;
   }
-  if ("grok_hot_config_capable" in copy) {
-    if (copy.grok_hot_config_capable !== true) delete copy.grok_hot_config_capable;
+  for (const key of ["grok_hot_config_capable", "grok_hot_model_capable"]) {
+    if (typeof copy[key] !== "boolean") delete copy[key];
   }
-  if ("grok_hot_model_capable" in copy) {
-    if (copy.grok_hot_model_capable !== true) delete copy.grok_hot_model_capable;
+  for (const key of switchKeys) {
+    const clean = switchReceipt(copy[key], key === "grok_reasoning_effort_switch");
+    if (clean) copy[key] = clean;
+    else delete copy[key];
   }
 }
 
 /** Read-time projection for `GET /api/nodes` and `GET /api/nodes/:id/config`. */
 export function projectGrokCatalog(
   parsedSnapshot: unknown,
-  opts?: { light?: boolean },
+  opts?: { light?: boolean; hideSwitches?: boolean },
 ): {
   grok_models: string[] | null | undefined;
   grok_model_efforts: string[] | null | undefined;
   grok_model_contexts?: Record<string, number> | undefined;
-  grok_hot_config_capable: true | null;
-  grok_hot_model_capable: true | null;
+  grok_hot_config_capable: boolean | null;
+  grok_hot_model_capable: boolean | null;
+  grok_model_switch?: SwitchReceipt;
+  grok_reasoning_effort_switch?: SwitchReceipt;
 } {
   const obj = parsedSnapshot && typeof parsedSnapshot === "object"
     ? (parsedSnapshot as Record<string, unknown>)
     : null;
   const light = opts?.light === true;
+  const skip = light || opts?.hideSwitches;
+  const model = skip ? undefined : switchReceipt(obj?.grok_model_switch, false);
+  const effort = skip ? undefined : switchReceipt(obj?.grok_reasoning_effort_switch, true);
   const contexts = light ? undefined : sanitizeGrokModelContexts(obj?.grok_model_contexts);
   return {
     grok_models: light ? undefined : sanitizeGrokModelsList(obj?.grok_models),
     grok_model_efforts: light ? undefined : sanitizeGrokModelEfforts(obj?.grok_model_efforts),
     ...(contexts ? { grok_model_contexts: contexts } : {}),
-    grok_hot_config_capable: obj?.grok_hot_config_capable === true ? true : null,
-    grok_hot_model_capable: obj?.grok_hot_model_capable === true ? true : null,
+    ...(model ? { grok_model_switch: model } : {}),
+    ...(effort ? { grok_reasoning_effort_switch: effort } : {}),
+    grok_hot_config_capable: typeof obj?.grok_hot_config_capable === "boolean" ? obj.grok_hot_config_capable : null,
+    grok_hot_model_capable: typeof obj?.grok_hot_model_capable === "boolean" ? obj.grok_hot_model_capable : null,
   };
 }

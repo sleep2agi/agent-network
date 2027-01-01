@@ -466,3 +466,76 @@ describe("#6174 config-apply-validate for Grok ACP hot model/effort switch", () 
     }
   });
 });
+
+describe("#52 ACP switch receipts", () => {
+  test("sanitize both directions, keep explicit false and omit details on light/hidden reads", () => {
+    for (const [status, accepted] of [
+      ["desired", false], ["accepted", true], ["confirmed", true], ["unsupported", false],
+      ["unconfirmed", true], ["unconfirmed", false],
+    ] as const) {
+      const receipt = { desired: "grok-4.6", status, accepted, ...(status === "unsupported" ? { rpc_code: -32601 } : {}) };
+      const raw = { grok_model_switch: { ...receipt, extra: { text: "private" } },
+        grok_hot_model_capable: false, grok_hot_config_capable: false };
+      expect(projectGrokCatalog(raw).grok_model_switch).toEqual(receipt);
+      expect(projectGrokCatalog(raw, { light: true })).not.toHaveProperty("grok_model_switch");
+      expect(projectGrokCatalog(raw, { hideSwitches: true })).not.toHaveProperty("grok_model_switch");
+      sanitizeGrokCatalogSnapshotInPlace(raw);
+      expect(raw).toEqual({ grok_model_switch: receipt, grok_hot_model_capable: false, grok_hot_config_capable: false });
+    }
+    expect(projectGrokCatalog({}).grok_hot_config_capable).toBeNull();
+  });
+
+  test("discard invalid receipts, not just their unknown keys", () => {
+    const ok = { desired: "grok-a", status: "confirmed", accepted: true };
+    for (const value of [null, [], "accepted", { ...ok, accepted: "true" }, { ...ok, accepted: false },
+      { ...ok, status: "success" }, { ...ok, rpc_code: "bad" }, { ...ok, rpc_code: Infinity },
+      { ...ok, rpc_code: 1.1 }, { ...ok, desired: "https://invalid" }, { ...ok, desired: "xai-invalid" },
+      { ...ok, desired: "a".repeat(201) }, { ...ok, desired: "bad\nvalue" }]) {
+      const snap = { grok_model_switch: value, grok_reasoning_effort_switch: { ...ok, desired: "bogus" },
+        grok_hot_config_capable: 0, grok_hot_model_capable: "false" };
+      expect(projectGrokCatalog(snap).grok_model_switch).toBeUndefined();
+      expect(projectGrokCatalog(snap).grok_reasoning_effort_switch).toBeUndefined();
+      sanitizeGrokCatalogSnapshotInPlace(snap);
+      expect(snap).toEqual({});
+    }
+  });
+
+  test("match exact target or current slug, including inherited flags, without restricting legacy or Codex", () => {
+    const snap = { model: "grok-a", flags: { modelReasoningEffort: "high" },
+      grok_model_efforts: ["grok-ab=xhigh", "grok-a=low,high"] };
+    const rt = "grok-build-acp";
+    const high = { modelReasoningEffort: "high" }, xhigh = { modelReasoningEffort: "xhigh" };
+    expect(validatePatch(undefined, high, undefined, rt, snap)).toBeNull();
+    expect(validatePatch("grok-ab", xhigh, undefined, rt, JSON.stringify(snap))).toBeNull();
+    for (const error of [
+      validatePatch(undefined, xhigh, undefined, rt, snap),
+      validatePatch("grok-ab", {}, undefined, rt, snap),
+      validatePatch(" grok-ab ", high, undefined, rt, snap),
+      validatePatch(undefined, xhigh, undefined, rt, { ...snap, model: null }, "grok-a"),
+    ]) expect(error?.field).toBe("flags.modelReasoningEffort");
+    expect(validatePatch("grok-c", xhigh, undefined, rt, snap)).toBeNull();
+    expect(validatePatch("grok-a", xhigh, undefined, rt, "{}")).toBeNull();
+    expect(validatePatch("grok-a", xhigh, undefined, "codex-app-server", snap)).toBeNull();
+    const onlyModel = { grok_hot_model_capable: true, grok_hot_config_capable: false };
+    expect(readGrokHotConfigCapable(onlyModel, "grok-a")).toBe(true);
+    expect(readGrokHotConfigCapable(onlyModel, "grok-a", high)).toBe(false);
+    expect(readGrokHotConfigCapable({ grok_hot_config_capable: true }, "grok-a")).toBe(true);
+    expect(readGrokHotConfigCapable({ grok_hot_config_capable: true, grok_hot_model_capable: false }, "grok-a")).toBe(false);
+  });
+});
+
+test("#52 registered report_status retains the exact public input JSON schema", async () => {
+  const { z } = await import("zod/v4");
+  const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+  const { registerTools } = await import("./tools.js");
+  const { reportStatusInput } = await import("./report-status-input.js");
+  const mcp = new McpServer({ name: "grok-schema-check", version: "1" });
+  registerTools(mcp);
+  try {
+    const schema = (mcp as any)._registeredTools.report_status.inputSchema;
+    const json = (input: any) => JSON.stringify(z.toJSONSchema(input, { io: "input", target: "draft-7" }));
+    expect(json(schema) === json(z.object(reportStatusInput))).toBe(true);
+  } finally {
+    await mcp.close();
+  }
+});

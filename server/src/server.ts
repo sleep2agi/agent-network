@@ -158,6 +158,7 @@ import {
   sanitizeGrokLoginProjection,
   type GrokLoginState,
 } from "./grok-login.js";
+import { isGrokAcpRuntime } from "./config-apply-validate.js";
 import { projectGrokCatalog } from "./grok-catalog.js";
 import {
   clampRuntimeInstallWaitMs,
@@ -11161,7 +11162,7 @@ const served = Bun.serve({
         })(),
         ...(() => {
           const grokProj = sanitizeGrokLoginProjection(snapshot);
-          const grokCat = projectGrokCatalog(snapshot);
+          const grokCat = projectGrokCatalog(snapshot, { hideSwitches: hideConfigModel || !isGrokAcpRuntime(node.runtime) });
           const grokQuota = sanitizeGrokQuotaForSnapshot(snapshot);
           return {
             ...(grokProj.grok_login_capable === true ? { grok_login_capable: true } : {}),
@@ -11170,8 +11171,10 @@ const served = Bun.serve({
             ...(!hideConfigModel && grokCat.grok_models ? { grok_models: grokCat.grok_models } : {}),
             ...(!hideConfigModel && grokCat.grok_model_efforts ? { grok_model_efforts: grokCat.grok_model_efforts } : {}),
             ...(!hideConfigModel && grokCat.grok_model_contexts ? { grok_model_contexts: grokCat.grok_model_contexts } : {}),
-            ...(grokCat.grok_hot_config_capable === true ? { grok_hot_config_capable: true } : {}),
-            ...(grokCat.grok_hot_model_capable === true ? { grok_hot_model_capable: true } : {}),
+            ...(grokCat.grok_model_switch ? { grok_model_switch: grokCat.grok_model_switch } : {}),
+            ...(grokCat.grok_reasoning_effort_switch ? { grok_reasoning_effort_switch: grokCat.grok_reasoning_effort_switch } : {}),
+            ...(grokCat.grok_hot_config_capable !== null ? { grok_hot_config_capable: grokCat.grok_hot_config_capable } : {}),
+            ...(grokCat.grok_hot_model_capable !== null ? { grok_hot_model_capable: grokCat.grok_hot_model_capable } : {}),
             ...(grokQuota ? { grok_quota: grokQuota } : {}),
           };
         })(),
@@ -12090,7 +12093,7 @@ const served = Bun.serve({
           // #6174 / #6175 —— Grok 登录态、脱敏账号、动态模型目录、热切能力与额度双层脱敏投影（1:1 镜像 Codex）
           ...sanitizeGrokLoginProjection(parsedSnapshot),
           ...(() => {
-            const cat = projectGrokCatalog(parsedSnapshot, { light });
+            const cat = projectGrokCatalog(parsedSnapshot, { light, hideSwitches: hideNodeModel || !isGrokAcpRuntime(r.runtime) });
             if (!hideNodeModel) return cat;
             return {
               ...cat,

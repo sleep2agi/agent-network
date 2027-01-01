@@ -366,6 +366,48 @@ describe("#6174 / #6175 Hub Grok projection, NeedsYou linkage, and Device Code R
     expect(okAlert).toBeUndefined();
   });
 
+  test("#52 report_status → full/config match, light omits receipts and MCP validates the target pair", async () => {
+    const model = { desired: "grok-a", accepted: false, status: "unsupported", rpc_code: -32601 };
+    const effort = { desired: "high", accepted: false, status: "unsupported", rpc_code: -32601 };
+    const fields = { grok_model_switch: model, grok_reasoning_effort_switch: effort,
+      grok_hot_config_capable: false, grok_hot_model_capable: false };
+    const report = await mcpCall(nodeGrokToken, "report_status", {
+      resume_id: `res_${NODE_GROK_ID}`, alias: NODE_GROK, node_id: NODE_GROK_ID,
+      network_id: netA, status: "idle", agent: "grok-build-acp", model: "grok-a",
+      config_snapshot: { ...fields, grok_unknown_extension: "drop", model: "grok-a", flags: { modelReasoningEffort: "high" },
+        grok_login_capable: true, grok_login_state: "logged_in",
+        grok_model_switch: { ...model, raw: "drop" }, grok_reasoning_effort_switch: { ...effort, detail: "drop" },
+        grok_model_efforts: ["grok-a=high", "grok-b=low"] },
+    });
+    expect(report.body.ok).toBe(true);
+    const stored = db.get<{ config_snapshot: string }>("SELECT config_snapshot FROM nodes WHERE node_id = ?1", NODE_GROK_ID);
+    const snap = JSON.parse(stored!.config_snapshot);
+    expect(snap).not.toHaveProperty("grok_unknown_extension");
+    expect(snap.grok_model_switch).toEqual(model);
+    expect(snap.grok_reasoning_effort_switch).toEqual(effort);
+    const nodes = async (suffix: string) => (await restFetch(ownerAToken, `/api/nodes?network_id=${netA}${suffix}`))
+      .body.nodes.find((n: any) => n.node_id === NODE_GROK_ID);
+    const full = await nodes("");
+    const config = (await restFetch(ownerAToken, `/api/nodes/${NODE_GROK_ID}/config?network_id=${netA}`)).body;
+    for (const [key, value] of Object.entries(fields)) {
+      expect(full[key]).toEqual(value);
+      expect(config[key]).toEqual(value);
+    }
+    const light = await nodes("&light=1");
+    expect(light.grok_hot_model_capable).toBe(false);
+    expect(light.grok_hot_config_capable).toBe(false);
+    expect(light).not.toHaveProperty("grok_model_switch");
+    expect(light).not.toHaveProperty("grok_reasoning_effort_switch");
+    const apply = async (patch: object) => (await mcpCall(ownerAToken, "update_node_config", {
+      network_id: netA, node_id: NODE_GROK_ID, base_revision: config.config_revision, patch,
+    })).body;
+    for (const patch of [{ model: "grok-b" }, { flags: { modelReasoningEffort: "low" } }]) {
+      expect(await apply(patch)).toMatchObject({ ok: false, error: "invalid_patch", field: "flags.modelReasoningEffort" });
+    }
+    expect(await apply({ model: "grok-b", flags: { modelReasoningEffort: "low" } }))
+      .toMatchObject({ ok: true, apply_mode: "restart" });
+  });
+
   test("Device Code REST relay enforces 401/403/404 permissions, completes start/read/status/cancel, locks creator token, and rejects spoofed URLs", async () => {
     // Unauthenticated -> 401
     const unauth = await restFetch(null, `/api/nodes/${NODE_GROK_ID}/grok-login`, {

@@ -1,3 +1,4 @@
+import { sanitizeGrokModelEfforts } from "./grok-catalog.js";
 import { validSessionControl } from "./parallel-sessions.js";
 // Pure validators / classifiers for RFC-024 node-config-apply. Extracted
 // from server/src/tools.ts so the contract (allowlist, security-sensitive
@@ -233,17 +234,21 @@ export function isHotCodexConfigSupported(
   return flagKeys.every((k) => k === "modelReasoningEffort");
 }
 
-/** True only when a Grok ACP node explicitly advertised hot model + reasoningEffort switching. */
-export function readGrokHotConfigCapable(configSnapshot: unknown): boolean {
-  let parsed: any = null;
+function grokSnapshot(raw: unknown): Record<string, unknown> {
   try {
-    parsed = typeof configSnapshot === "string"
-      ? (configSnapshot ? JSON.parse(configSnapshot) : null)
-      : configSnapshot;
-  } catch {
-    parsed = null;
-  }
-  return parsed?.grok_hot_config_capable === true;
+    const value = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  } catch { /* old or unreadable snapshot */ }
+  return {};
+}
+
+export function readGrokHotConfigCapable(configSnapshot: unknown, model?: string, flags: Record<string, unknown> = {}): boolean {
+  const snap = grokSnapshot(configSnapshot);
+  const config = snap.grok_hot_config_capable === true;
+  // Older agents only advertised one shared capability.
+  if (model === undefined) return config;
+  const modelHot = snap.grok_hot_model_capable === undefined ? config : snap.grok_hot_model_capable === true;
+  return modelHot && (flags.modelReasoningEffort === undefined || config);
 }
 
 /** True when a Grok ACP node can hot-apply model / modelReasoningEffort via warm ACP session RPCs. */
@@ -590,6 +595,8 @@ export function validatePatch(
   flags: Record<string, unknown>,
   channels?: string[] | undefined,
   nodeRuntime?: string | null,
+  configSnapshot?: unknown,
+  currentModel?: string | null,
 ): { field: string; reason: string } | null {
   if (model !== undefined) {
     if (typeof model !== "string" || model.length === 0 || model.length > 200) {
@@ -610,6 +617,18 @@ export function validatePatch(
       }
       if (!EDITABLE_CHANNELS.has(c)) {
         return { field: `channels.${c}`, reason: "not in editable channels allowlist" };
+      }
+    }
+  }
+  if (isGrokAcpRuntime(nodeRuntime) && (model !== undefined || flags.modelReasoningEffort !== undefined)) {
+    const snap = grokSnapshot(configSnapshot);
+    const target = [model, snap.model, snap.model_effective, currentModel]
+      .find((v): v is string => typeof v === "string" && !!v.trim())?.trim();
+    const effort = flags.modelReasoningEffort ?? (snap.flags as Record<string, unknown> | undefined)?.modelReasoningEffort;
+    if (target && isModelReasoningEffort(effort)) {
+      const entry = sanitizeGrokModelEfforts(snap.grok_model_efforts)?.find(row => row.startsWith(target + "="));
+      if (entry && !entry.slice(target.length + 1).split(",").includes(effort)) {
+        return { field: "flags.modelReasoningEffort", reason: "unsupported reasoning effort for the selected Grok model" };
       }
     }
   }
