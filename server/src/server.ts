@@ -1,6 +1,6 @@
 import { externalWork } from "./federation-security.js";
-import { federatedSend, startFederationMessaging } from "./federation-messaging.js";
-import { createFederationRouter } from "./federation-routes.js";
+import { clientDirectory, federatedSend, startFederationMessaging } from "./federation-messaging.js";
+import { createFederationRouter, directoryPath } from "./federation-routes.js";
 import { createHash } from "node:crypto";
 import { existsSync, statfsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -469,7 +469,7 @@ const SERVER_VERSION_SOURCE = RESOLVED_VERSION.source;
 // task_sender_is_node_owner(#6012):Hub 剥离客户端伪造的 meta.sender_is_node_owner 并权威落布尔值(含无主节点显式 false),节点据此判定可信本机直读。
 // node_owner_assign(#7046):支持网络 owner/admin 通过 PUT /api/nodes/:id/owner 将节点人类负责人指派给同网非只读成员（含普通成员 member）或清空为 null。
 // user_secrets_v1(#7053):个人密钥库（user_secrets + AES-256-GCM AAD 隔离）与仅本人私有节点授权 + 三处自动吊销护栏。
-export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "node_lifecycle_grants", "create_node_department", "storage_relay", "skillhub_control", "task_sender_is_node_owner", "node_owner_assign", "user_secrets_v1"] as const;
+export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "node_lifecycle_grants", "create_node_department", "storage_relay", "skillhub_control", "task_sender_is_node_owner", "node_owner_assign", "user_secrets_v1", "federation_directory"] as const;
 
 // In-memory log ring buffer — last N lines streamed via /api/server-logs.
 // Wraps console.log/info/warn/error so EVERY existing log call lands here
@@ -2796,7 +2796,7 @@ const served = Bun.serve({
       return new Response(null, { status: 204, headers: corsHeaders(req) });
     }
 
-    if (url.pathname === "/api/federation/v1/tasks" || url.pathname === "/api/federation/v1/replies") {
+    if (url.pathname === directoryPath || url.pathname === "/api/federation/v1/tasks" || url.pathname === "/api/federation/v1/replies") {
       if (!federationMessages) return Response.json({ ok: false, error: "federation_messaging_disabled" }, { status: 503, headers: {"Cache-Control":"no-store"} });
       return federationMessages.inbound(req, url, server?.requestIP?.(req)?.address);
     }
@@ -2807,6 +2807,9 @@ const served = Bun.serve({
     if (req.headers.has("x-anet-hub") || req.headers.has("x-anet-key") || req.headers.has("x-anet-signature") ||
         req.headers.has("x-anet-time") || req.headers.has("x-anet-nonce")) {
       return Response.json({ok:false,error:"federation_denied"},{status:403,headers:{"Cache-Control":"no-store"}});
+    }
+    if (url.pathname === "/api/federation/directory") {
+      return withCors(req, await clientDirectory(req, url, federationMessages));
     }
     if (process.env.COMMHUB_FEDERATION_MESSAGING === "1" && url.pathname !== "/mcp" && requestToken(req)) {
       const fedAuth = resolveRequestAuth(req);

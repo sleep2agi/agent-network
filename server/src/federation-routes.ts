@@ -17,6 +17,7 @@ import { federationOrigin, resolveFederationTarget } from "./federation-ssrf";
 // Administrators pass network_id in JSON or the query. Invites require
 // peer_fingerprint and may set the local peer_name. Accept requires code, peer_name
 // and an independently obtained fingerprint. Routes replace one direction.
+export const directoryPath = "/api/federation/v1/directory";
 const discovery = "/.well-known/anet-hub.json";
 const claim = "/api/federation/handshake";
 const peers = "/api/federation/peers";
@@ -38,13 +39,29 @@ function validName(name: unknown): string {
   return name;
 }
 
+// Exiting the async iterator early destroys the underlying HTTP response.
+export async function readFederationResponse(res: AsyncIterable<Buffer>, path: string) {
+  const max = path === directoryPath ? 65536 : 16384;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of res) {
+    size += chunk.length;
+    if (size > max) throw new RangeError("federation_response_too_large");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks,size);
+}
+
 // Dial only the validated address. No global agent, automatic redirect or DNS retry.
 export const exchangeHTTPS: Exchange = async (origin, path, data, headers) => {
-  if (path !== discovery && path !== claim && path !== "/api/federation/v1/tasks" && path !== "/api/federation/v1/replies") reject();
+  const directory = path === directoryPath;
+  if (!directory && path !== discovery && path !== claim && path !== "/api/federation/v1/tasks" && path !== "/api/federation/v1/replies") reject();
+  const deadline = performance.now() + 3000;
   const { address, hostname } = await Promise.race([
     resolveFederationTarget(origin),
-    new Promise<never>((_, fail) => AbortSignal.timeout(5000).addEventListener("abort", () => fail())),
+    new Promise<never>((_, fail) => AbortSignal.timeout(directory ? 3000 : 5000).addEventListener("abort", () => fail())),
   ]);
+  if (directory && performance.now() >= deadline) throw new DOMException("timeout","TimeoutError");
   const url = new URL(origin);
   return new Promise((resolve, fail) => {
     const req = request({
@@ -55,23 +72,16 @@ export const exchangeHTTPS: Exchange = async (origin, path, data, headers) => {
       res.on("error", fail);
       // node:https.request never follows a Location header (redirect: "error").
       if (res.statusCode !== 200) { fail(new FederationHttpError(res.statusCode ?? 502)); res.destroy(); return; }
-      let size = 0;
-      const chunks: Buffer[] = [];
-      res.on("data", (chunk: Buffer) => {
-        if ((size += chunk.length) > 16384) { res.destroy(); fail(); return; }
-        chunks.push(chunk);
-      });
-      res.on("end", () => {
-        const raw = Buffer.concat(chunks);
+      readFederationResponse(res,path).then(raw => {
         if (path.startsWith("/api/federation/v1/")) {
           resolve({raw,key_id:res.headers["x-anet-key"],proof:{timestamp:Number(res.headers["x-anet-time"]),
             nonce:res.headers["x-anet-nonce"],signature:res.headers["x-anet-signature"]}});
           return;
         }
-        try { resolve(JSON.parse(raw.toString())); } catch { fail(); }
-      });
+        resolve(JSON.parse(raw.toString()));
+      }).catch(fail);
     });
-    const timer = setTimeout(() => { fail(new DOMException("timeout","TimeoutError")); req.destroy(); },8000);
+    const timer = setTimeout(() => { fail(new DOMException("timeout","TimeoutError")); req.destroy(); },directory ? Math.max(0,deadline-performance.now()) : 8000);
     req.once("close", () => clearTimeout(timer));
     req.on("error", fail);
     req.end(Buffer.isBuffer(data) ? data : data ? JSON.stringify(data) : undefined);

@@ -1,11 +1,12 @@
 import "./require-explicit-test-db";
 import { beforeAll, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, createPublicKey, randomBytes, randomUUID, sign, verify } from "node:crypto";
 import { register, createNetworkTokenForNode } from "./auth";
+import { ensureTenantQuotaSchema, setTenantControl } from "./tenant-quotas";
 import { db } from "./db";
 import { generateHubIdentity, signFederationRequest } from "./federation-crypto";
-import { exchangeHTTPS } from "./federation-routes";
-import { FederationMessaging } from "./federation-messaging";
+import { exchangeHTTPS, readFederationResponse } from "./federation-routes";
+import { clientDirectory, FederationMessaging } from "./federation-messaging";
 
 const local = generateHubIdentity(), remote = generateHubIdentity(), other = generateHubIdentity();
 const tasks = "/api/federation/v1/tasks", replies = "/api/federation/v1/replies";
@@ -229,5 +230,148 @@ test("an existing inbound grant stops delivering when the recipient becomes dele
     expect(db.get("SELECT 1 FROM inbox WHERE content LIKE ?1","%"+w.text+"%")).toBeFalsy();
   } finally {
     db.run("UPDATE api_tokens SET role=?1,delegated_from_node_id=NULL WHERE token_id=?2",[original.role,token]);
+  }
+});
+
+const directory = "/api/federation/v1/directory";
+const profile = {display_name:"synthetic-admin@10.23.45.67",description:"/srv/private/synthetic token=SYNTHETIC_ONLY"};
+function signedDirectory(g: FederationMessaging) {
+  const url = new URL("https://local.example"+directory);
+  const proof = signFederationRequest(remote,{method:"GET",path:directory,body:Buffer.alloc(0)});
+  const get = (signature = proof.signature) => g.inbound(new Request(url,{headers:{
+    "x-anet-hub":remote.hubId,"x-anet-key":remote.keyId,"x-anet-time":String(proof.timestamp),
+    "x-anet-nonce":proof.nonce,"x-anet-signature":signature}}),url);
+  return {get,proof};
+}
+test("directory authenticates GET, rejects replay and exposes only projected local aliases",async () => {
+  const {get,proof} = signedDirectory(new FederationMessaging(local));
+  expect((await get("bad")).status).toBe(401);
+  db.run("INSERT INTO nodes(node_id,node_name,alias,network_id) VALUES ('foreign','other','missing','other')");
+  db.run("UPDATE nodes SET display_name=?1,description=?2,hostname='private' WHERE node_id='id_target'",
+    [profile.display_name,profile.description]);
+  db.run("INSERT INTO sessions(resume_id,node_id,alias,network_id,status) VALUES ('d','id_target','target',?1,'working')",[net]);
+  const result = await get();
+  expect(result.status).toBe(200);
+  const wire = await result.text();
+  for (const field of Object.values(profile)) expect(wire).not.toContain(field);
+  expect(JSON.parse(wire)).toEqual({ok:true,nonce:proof.nonce,nodes:[
+    {alias:"target",status:"working"}]});
+  expect((await get()).status).toBe(401);
+});
+
+test("directory checks membership before cache; isolates timeout, tampering and wrong request nonce",async () => {
+  const member = register("directory_reader",randomUUID()), uid = member.user!.user_id;
+  let mode = "timeout", calls = 0;
+  const gateway = new FederationMessaging(local,async (origin,path,data,h) => {
+    calls++;
+    const identity = origin.includes("other") ? other : remote;
+    if (identity === other && mode === "timeout") throw new DOMException("timeout","TimeoutError");
+    const nonce = identity === other && mode === "nonce" ? "wrong" : h!["X-Anet-Nonce"];
+    const raw = Buffer.from(JSON.stringify({ok:true,nonce,nodes:[{alias:"safe",...profile,node_id:"hidden",status:"invalid"}]}));
+    const proof = signFederationRequest(identity,{method:"GET",path,body:raw});
+    if (identity === other && mode === "tamper") raw[0] = 32;
+    return {raw,proof,key_id:identity.keyId};
+  });
+  const read = (enabled = true) => {
+    const url = new URL("https://local.example/api/federation/directory?refresh=1&network_id="+net);
+    return clientDirectory(new Request(url,{headers:{authorization:"Bearer "+member.token}}),url,enabled ? gateway : undefined);
+  };
+  expect((await read()).status).toBe(403);
+  db.run("INSERT INTO network_members(network_id,user_id,role,agent_access) VALUES (?1,?2,'member','granted')",[net,uid]);
+  for (const enabled of [false,true])
+    expect(await (await read(enabled)).json()).toEqual({ok:true,enabled,peers:[]});
+  expect(calls).toBe(0);
+  db.run("UPDATE network_members SET agent_access='all' WHERE network_id=?1 AND user_id=?2",[net,uid]);
+  for (mode of ["timeout","tamper","nonce"]) {
+    const text = await (await read()).text();
+    for (const field of Object.values(profile)) expect(text).not.toContain(field);
+    const view = JSON.parse(text);
+    expect(view.peers[0].nodes).toEqual([{alias:"safe",qualified_alias:"safe@hub_b",status:"offline"}]);
+    expect(view.peers[1]).toMatchObject({error:"directory_unavailable",nodes:[]});
+  }
+});
+
+test("concurrent refreshes share one fetch per peer, never across management networks",async () => {
+  const second = register("directory_second",randomUUID()).network_id!;
+  let calls = 0;
+  const g = new FederationMessaging(local,async (origin,path,_,h) => {
+    const id = origin.includes("other") ? other : remote;
+    const raw = Buffer.from(JSON.stringify({ok:true,nonce:h!["X-Anet-Nonce"],nodes:[{alias:"n"+(++calls),status:"idle"}]}));
+    return {raw,key_id:id.keyId,proof:signFederationRequest(id,{method:"GET",path,body:raw})};
+  });
+  const [a,b] = await Promise.all([g.directory(net,true),g.directory(net,true)]);
+  expect(calls).toBe(2);
+  expect(a).toEqual(b);
+  expect(a[0].nodes[0].alias).toBe("n1");
+  try {
+    db.run("UPDATE hub_peers SET management_network_id=?1 WHERE peer_hub_id=?2",[second,remote.hubId]);
+    expect((await g.directory(second,false))[0].nodes[0].alias).toBe("n3");
+    expect(calls).toBe(3);
+  } finally { db.run("UPDATE hub_peers SET management_network_id=?1 WHERE peer_hub_id=?2",[net,remote.hubId]); }
+});
+
+test("a previously exposed node disappears on delegation and frozen networks reject directory reads",async () => {
+  ensureTenantQuotaSchema(db);
+  const g = new FederationMessaging(local), get = () => signedDirectory(g).get();
+  const old = process.env.COMMHUB_TENANT_QUOTAS_ENABLED;
+  const row = db.get<{role:string|null}>("SELECT role FROM api_tokens WHERE token_id=?1",token)!;
+  const control = {networkId:net,updatedBy:"directory-test"};
+  try {
+    expect(await (await get()).json()).toMatchObject({nodes:[{alias:"target"}]});
+    db.run("UPDATE api_tokens SET role='node_child' WHERE token_id=?1",[token]);
+    expect(await (await get()).json()).toMatchObject({nodes:[]});
+    process.env.COMMHUB_TENANT_QUOTAS_ENABLED = "1";
+    setTenantControl(db,{...control,frozen:true});
+    expect((await get()).status).toBe(401);
+  } finally {
+    db.run("UPDATE api_tokens SET role=?1 WHERE token_id=?2",[row.role,token]);
+    if (old === undefined) delete process.env.COMMHUB_TENANT_QUOTAS_ENABLED;
+    else process.env.COMMHUB_TENANT_QUOTAS_ENABLED = old;
+    setTenantControl(db,{...control,frozen:false});
+  }
+});
+
+test("directory accepts 64 KiB exactly and rejects one extra byte",async () => {
+  const verified: number[] = [], passed: number[] = [], rejected: unknown[] = [];
+  const g = new FederationMessaging(local,async (origin,path,_,h) => {
+    const id = origin.includes("other") ? other : remote;
+    const size = id === other ? 65537 : 65536;
+    const body = Buffer.from(JSON.stringify({ok:true,nonce:h!["X-Anet-Nonce"],nodes:[]}).padEnd(size));
+    // The production signer enforces its own size limit. Sign each complete wire
+    // sample independently so an invalid signature cannot mask a transport bug.
+    const timestamp = Math.floor(Date.now()/1000), nonce = randomBytes(32).toString("base64url");
+    const digest = createHash("sha256").update(body).digest("hex");
+    const message = Buffer.from(["GET",path,timestamp,nonce,digest].join("\n"));
+    const signature = sign(null,message,id.privateKey);
+    if (JSON.parse(body.toString()).ok && verify(null,message,createPublicKey(id.privateKey),signature))
+      verified.push(body.length);
+    async function* chunks() { yield body.subarray(0,65530); yield body.subarray(65530); }
+    try {
+      const raw = await readFederationResponse(chunks(),path);
+      passed.push(raw.length);
+      return {raw,key_id:id.keyId,proof:{timestamp,nonce,signature:signature.toString("base64url")}};
+    } catch (err) { rejected.push(err); throw err; }
+  });
+  const results = await g.directory(net,true);
+  // Assert outside the gateway, which converts any peer exception to a safe error.
+  expect(verified.sort()).toEqual([65536,65537]);
+  expect(passed).toEqual([65536]);
+  expect(rejected).toHaveLength(1);
+  expect(rejected[0]).toBeInstanceOf(RangeError);
+  expect((rejected[0] as Error).message).toBe("federation_response_too_large");
+  expect(results.map(r=>r.error)).toEqual([null,"directory_unavailable"]);
+});
+
+test("oversized local directory is rejected before signing",async () => {
+  const names = Array.from({length:200},(_,i)=>"界".repeat(110)+i);
+  const query = "WHERE direction='inbound' AND peer_hub_id=?1";
+  const saved = db.get("SELECT exposed_aliases FROM federation_routes "+query,remote.hubId);
+  try {
+    for (const name of names) db.run("INSERT INTO nodes(node_id,node_name,alias,network_id) VALUES (?1,?1,?1,?2)",[name,net]);
+    db.run("UPDATE federation_routes SET exposed_aliases=?2 "+query,[remote.hubId,JSON.stringify(names)]);
+    expect((await signedDirectory(new FederationMessaging(local)).get()).status).toBe(413);
+  } finally {
+    db.run("UPDATE federation_routes SET exposed_aliases=?2 "+query,[remote.hubId,saved.exposed_aliases]);
+    for (const name of names) db.run("DELETE FROM nodes WHERE node_id=?1",[name]);
   }
 });
