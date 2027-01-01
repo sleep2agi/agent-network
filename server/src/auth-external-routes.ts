@@ -5,7 +5,8 @@ import { createHash, randomBytes } from "node:crypto";
 import type { DbAdapter } from "./db-adapter.js";
 import { generateId, hashPassword, hashToken } from "./db.js";
 import { normalizePeerIp } from "./auth_login_guard.js";
-import { createPersonalNetwork, preferredNetworkId, isAnetClientLabel, issueUserToken, type UserTokenKind } from "./auth.js";
+import { registrationMode } from "./admin-auth-settings.js";
+import { resolveToken, createPersonalNetwork, preferredNetworkId, isAnetClientLabel, issueUserToken, type UserTokenKind } from "./auth.js";
 import { isCloudMode, verifyCloudTurnstile } from "./cloud-onboarding.js";
 import {
   bindUserIdentity, createAuthCodeStore, findUserIdentity, getAuthProvidersCapability,
@@ -198,6 +199,9 @@ function findOrProvisionExternalUser(input: {
   const tokenName = provider === "google" ? "google-login" : "phone-login";
 
   const loginExisting = (userId: string): ProvisionResult => {
+    const account = db.get<{ status: string }>("SELECT status FROM users WHERE user_id = ?1", userId);
+    if (account && account.status !== "active") return { ok: false, status: 403,
+      body: { ok: false, error: account.status === "pending" ? "account_pending_approval" : "account_disabled" } };
     const loaded = loadUserAndDefaultNetwork(db, userId);
     if (!loaded) return { ok: false, status: 500, body: { ok: false, error: "identity_user_missing" } };
     if (isTenantQuotasEnabled(env)) {
@@ -217,11 +221,12 @@ function findOrProvisionExternalUser(input: {
       if (raced) return loginExisting(raced.user_id);
       const userCount = db.get<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM users");
       const role = (!userCount || Number(userCount.cnt) === 0) && !isCloudMode(env) ? "admin" : "user";
+      const pending = role !== "admin" && registrationMode() === "approval";
       const userId = generateId("u"), username = makeUsername(provider, contact);
       const safeDisplay = cleanStr(displayName, 80) || username;
       db.run(
-        "INSERT INTO users (user_id, username, password_hash, email, display_name, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        [userId, username, hashPassword(randomBytes(32).toString("hex")), email, safeDisplay, role],
+        "INSERT INTO users (user_id, username, password_hash, email, display_name, role, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        [userId, username, hashPassword(randomBytes(32).toString("hex")), email, safeDisplay, role, pending ? "pending" : "active"],
       );
       if (isTenantQuotasEnabled(env) && role !== "admin") {
         const netQuota = checkNetworkCreationQuota(db, { userId, env });
@@ -230,6 +235,7 @@ function findOrProvisionExternalUser(input: {
       const networkId = createPersonalNetwork(db, userId, username);
       const bound = bindUserIdentity(db, { userId, provider, providerSub, contact });
       if (!bound.ok) throw new Error("identity_already_bound");
+      if (pending) return { ok: false, status: 403, body: { ok: false, error: "account_pending_approval" } };
       return {
         ok: true,
         user: { user_id: userId, username, display_name: safeDisplay, email, role },
@@ -297,6 +303,9 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
       const cap = getAuthProvidersCapability(env);
       return Response.json({
         ok: true,
+        registration_mode: registrationMode(),
+        // PR2 will enable discovery only when the corresponding callbacks exist.
+        github: { enabled: false }, feishu: { enabled: false },
         providers: [
           { id: "password", enabled: cap.password },
           { id: "google", enabled: cap.google.enabled, auth_url: cap.google.authorize_path },
@@ -377,7 +386,7 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
       const consumed = authCodeStore.consume(rawCode);
       if (!consumed.ok) return jsonNoStore({ ok: false, error: consumed.error }, 401);
       const loaded = loadUserAndDefaultNetwork(deps.db, consumed.payload.userId);
-      if (!loaded) return jsonNoStore({ ok: false, error: "invalid_or_expired_auth_code" }, 401);
+      if (!loaded || !resolveToken(consumed.payload.token)) return jsonNoStore({ ok: false, error: "invalid_or_expired_auth_code" }, 401);
       if (isTenantQuotasEnabled(env)) {
         const frz = checkNetworkNotFrozen(deps.db, consumed.payload.networkId, env);
         if (!frz.ok) {

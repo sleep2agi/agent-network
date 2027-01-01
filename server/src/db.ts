@@ -536,6 +536,19 @@ for (const ddl of [
   }
 }
 
+// #60 — Account status governance + Hub-global auth settings (placed after db.ts:520 doc claim anchor).
+try {
+  db.exec("ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','pending','disabled'))");
+} catch (e: any) {
+  if (!/duplicate column|already exists/i.test(e?.message || "")) throw e;
+}
+db.exec("CREATE TABLE IF NOT EXISTS hub_auth_settings (id INTEGER PRIMARY KEY CHECK (id = 1), config TEXT NOT NULL)");
+db.run("INSERT INTO hub_auth_settings (id, config) VALUES (1, ?1) ON CONFLICT (id) DO NOTHING", [JSON.stringify({
+  registration_mode: "open",
+  github: { enabled: false, id: "", callback_url: "" },
+  feishu: { enabled: false, id: "", callback_url: "", domain: "feishu" },
+})]);
+
 // RFC-027 §2 — stop/delete request envelope. Mirrors
 // node_create_requests structure so the daemon-side pull/ack pattern
 // is symmetric with create_node. action='stop'|'delete' picks which

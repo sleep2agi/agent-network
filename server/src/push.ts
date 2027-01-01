@@ -392,12 +392,13 @@ function ensureLivenessSweep(): void {
 export function createSSEStream(
   sessionName: string,
   networkId?: string | null,
-  opts: { node?: Omit<NodeSubscriberInfo, "connectedAt">; onClose?: () => void; signal?: AbortSignal } = {},
+  opts: { subscriberUserId?: string; node?: Omit<NodeSubscriberInfo, "connectedAt">; onClose?: () => void; signal?: AbortSignal } = {},
 ): Response {
   return createStreamForKey(
     clientKey(sessionName, networkId),
     { type: "connected", session: sessionName, network_id: networkId ?? null },
     {
+      subscriberUserId: opts.subscriberUserId,
       ...(opts.node ? { node: { ...opts.node, connectedAt: Date.now() } } : {}),
       ...(opts.onClose ? { onClose: opts.onClose } : {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
@@ -994,6 +995,23 @@ export function closeUserStreamsInNetwork(networkId: string, userId: string): nu
       }
     }
     pruneClosed(key);
+  }
+  return closed;
+}
+
+/** Revocation follows the subscriber, including observers outside their memberships. */
+export function closeAllUserStreams(userId: string): number {
+  let closed = 0;
+  for (const [key, group] of clients) {
+    let changed = false;
+    for (const c of group) {
+      if (!c.closed && c.subscriberUserId === userId) {
+        closeClient(c, "session-revoked");
+        changed = true;
+        closed++;
+      }
+    }
+    if (changed) pruneClosed(key);
   }
   return closed;
 }
