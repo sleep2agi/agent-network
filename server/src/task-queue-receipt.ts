@@ -202,7 +202,7 @@ export function markProtectedDeliveries<T extends { id: string; type: string; ta
  * cannot resurrect a cancelled guarded task or duplicate a start grant. */
 export function allowsLegacyRedispatch(task: Task) {
   const current = task.network_id ? lockTask(task.task_id, task.network_id) : task;
-  return !!current && current.status === task.status && current.to_name === task.to_name && !currentSlot(current);
+  return !!current && !isMetaRecalled(current.meta_json).recalled && current.status === task.status && current.to_name === task.to_name && !currentSlot(current);
 }
 
 export function pendingQueueDelivery(t: Task, s: Slot) {

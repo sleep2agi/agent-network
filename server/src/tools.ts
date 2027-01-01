@@ -192,6 +192,7 @@ import { parallelSupervisorReady, projectParallelSessions, validSessionControl, 
 import { sharedSendDedup, buildDuplicateSendPayload } from "./send_dedup.js";
 import { clientRequestIdFromMeta, idempotentTaskId, idempotentTaskMatches, type StoredIdempotentTask } from "./task-idempotency.js";
 import { stampTaskAuthOrigin, type TaskAuthOrigin } from "./task-auth-origin.js";
+import { isMetaRecalled } from "./task-recall.js";
 import { dispatchQueueInfo, queueDepthByNode, queueDepthKey } from "./task-queue-ahead.js";
 import { parseHubTimestamp } from "./hub-timestamp";
 import { sweepNodeRequestContent } from "./node-request-retention.js";
@@ -951,6 +952,9 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     return sql;
   };
 
+  const recalledAck = () => ({ content: [{ type: "text" as const,
+    text: JSON.stringify({ ok: true, recalled: true, reply_queued: false }) }] });
+
   /** #1548 —— 把一个还标着 blocked 的会话拉回 idle。只在「它刚发出终态回复 / 刚派了任务」这两个活性证据处调用。 */
   const releaseBlockedSession = (alias: string | null | undefined, networkId: string | null | undefined): void => {
     if (!alias) return;
@@ -1631,10 +1635,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const id = uuidv4();
       let updatedTaskId: string | null = null;
       const allowed = db.transaction(() => {
-        const exact = executor && db.get<{ to_node_id: string | null; to_name: string; network_id: string | null }>(
-          "SELECT to_node_id,to_name,network_id FROM tasks WHERE task_id=?1" + (db.dialect === "postgres" ? " FOR UPDATE" : ""), task);
-        if (exact && (exact.network_id !== effectiveNetId ||
+        const exact = db.get<{ to_node_id: string | null; to_name: string; network_id: string | null; meta_json: string | null }>(
+          "SELECT to_node_id,to_name,network_id,meta_json FROM tasks WHERE task_id=?1" + (db.dialect === "postgres" ? " FOR UPDATE" : ""), task);
+        if (executor && exact && (exact.network_id !== effectiveNetId ||
             (exact.to_node_id ? exact.to_node_id !== executor : exact.to_name !== alias))) return false;
+        if (exact && (!effectiveNetId || exact.network_id === effectiveNetId) && isMetaRecalled(exact.meta_json).recalled) return "recalled";
         db.run(
           `INSERT INTO completions (id, session_name, task, result, artifacts, score, duration_minutes, network_id)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
@@ -1656,14 +1661,15 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         const tu = db.run(taskSql, taskParams);
         if (tu.changes === 0 && !exact) {
           const matchParams: any[] = [alias, task];
-          let matchSql = `SELECT task_id FROM tasks WHERE to_name = ?1 AND content = ?2
+          let matchSql = `SELECT task_id, meta_json FROM tasks WHERE to_name = ?1 AND content = ?2
              AND status IN ('delivered', 'acked', 'running')`;
           matchSql = addScope(matchSql, matchParams, effectiveNetId);
           // A completion described only by text must not close the newest queued copy.
           matchSql += executorFilter(matchParams);
-          const matches = db.all<{ task_id: string }>(matchSql + " LIMIT 2", ...matchParams);
+          const matches = db.all<{ task_id: string; meta_json: string | null }>(matchSql + " LIMIT 2", ...matchParams);
           if (matches.length === 1 && !matches[0].task_id.startsWith("fed_in_")) {
             const match = matches[0];
+            if (isMetaRecalled(match.meta_json).recalled) return "recalled";
             const matchUpdateParams: any[] = [result.slice(0, 4000), match.task_id];
             let matchUpdateSql = "UPDATE tasks SET status = 'replied', result = ?1, completed_at = datetime('now') WHERE task_id = ?2";
             matchUpdateSql = addScope(matchUpdateSql, matchUpdateParams, effectiveNetId);
@@ -1676,6 +1682,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         if (updatedTaskId) syncScheduledRunForTask(updatedTaskId, effectiveNetId);
         return true;
       });
+      if (allowed === "recalled") return recalledAck();
       if (!allowed) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "completion_task_not_owned" }) }] };
       // Log event after transaction
       if (updatedTaskId) logTaskEvent(updatedTaskId, null, "replied", alias, "report_completion");
@@ -3175,11 +3182,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       // terminal. Preserve that result as an append-only receipt: never
       // rewrite the task row and never run the parent-task reply chain.
       if (in_reply_to) {
-        type LateTask = { status: string; from_name: string; to_node_id: string | null; thread_id: string | null; turn_id: string | null };
+        type LateTask = { meta_json: string | null; status: string; from_name: string; to_node_id: string | null; thread_id: string | null; turn_id: string | null };
         const lateParams: any[] = [in_reply_to];
-        let lateSql = "SELECT status,from_name,to_node_id,thread_id,turn_id FROM tasks WHERE task_id=?1";
+        let lateSql = "SELECT status,meta_json,from_name,to_node_id,thread_id,turn_id FROM tasks WHERE task_id=?1";
         lateSql = addScope(lateSql, lateParams, effectiveNetId);
         const lateCandidate = db.get<LateTask>(lateSql, ...lateParams) ?? null;
+        if (lateCandidate && isMetaRecalled(lateCandidate.meta_json).recalled &&
+            callerBoundNodeId && callerBoundNodeId === lateCandidate.to_node_id) return recalledAck();
         // #3259 收口 —— 迟到通道只对「终态但**没有成功交付回复**」的任务开放。
         // `replied` 的任务发送方已经拿到了结果，再补一次就是重复投递
         // （#698 的 idempotency 测试就是这条：replay 不能变成第二条 inbox 回复）。
@@ -3229,10 +3238,10 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           const lateTurnId = turnId ?? "unrecorded";
           const lateOutcome = db.transaction(() => {
             const currentParams: any[] = [in_reply_to];
-            let currentSql = "SELECT status,to_node_id,thread_id,turn_id FROM tasks WHERE task_id=?1";
+            let currentSql = "SELECT status,meta_json,from_name,to_node_id,thread_id,turn_id FROM tasks WHERE task_id=?1";
             currentSql = addScope(currentSql, currentParams, effectiveNetId);
-            if (queueInboxId && db.dialect === "postgres") currentSql += " FOR UPDATE";
-            const current = db.get<{ status: string; to_node_id: string | null; thread_id: string | null; turn_id: string | null }>(currentSql, ...currentParams);
+            if (db.dialect === "postgres") currentSql += " FOR UPDATE";
+            const current = db.get<LateTask>(currentSql, ...currentParams);
             if (!current || ["created", "delivered", "acked", "running"].includes(current.status)) {
               return { ok: false as const, error: "late_reply_task_not_terminal" as const };
             }
@@ -3243,6 +3252,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
               || (currentHasCtx && !lateReplyContextMatches(current.thread_id, current.turn_id, threadId!, turnId!))) {
               return { ok: false as const, error: "late_reply_context_mismatch" as const };
             }
+            if (isMetaRecalled(current.meta_json).recalled) return { ok: true as const, recalled: true };
             if (staleQueueReply(in_reply_to)) return { ok: false as const, error: "queue_attempt_mismatch" as const };
             // The original failed reply may already be durable even if the sender
             // never saw its ACK. Do not consume a genuine late result's slot.
@@ -3290,6 +3300,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           if (!lateOutcome.ok) {
             return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: lateOutcome.error, reply_queued: false }) }] };
           }
+          if ("recalled" in lateOutcome) return recalledAck();
           if ("original" in lateOutcome) {
             return { content: [{ type: "text" as const, text: JSON.stringify({
               ok: true, message_id: lateOutcome.inboxId, duplicate: true,
@@ -3318,6 +3329,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       }
       const replyOutcome = db.transaction(() => {
         type ReplyTask = {
+          meta_json: string | null;
           status: string;
           from_node_id: string | null;
           from_name: string;
@@ -3329,11 +3341,16 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         let callerNodeId: string | null = null;
         if (in_reply_to) {
           const taskParams: any[] = [in_reply_to];
-          let taskSql = "SELECT status, from_node_id, from_name, to_name, to_node_id, network_id FROM tasks WHERE task_id = ?1";
+          let taskSql = "SELECT status, meta_json, from_node_id, from_name, to_name, to_node_id, network_id FROM tasks WHERE task_id = ?1";
           taskSql = addScope(taskSql, taskParams, effectiveNetId);
-          if ((queueInboxId || ackInboxId) && db.dialect === "postgres") taskSql += " FOR UPDATE";
+          if (db.dialect === "postgres") taskSql += " FOR UPDATE";
           taskBefore = db.get<ReplyTask>(taskSql, ...taskParams) ?? null;
           if (!taskBefore) return { ok: false as const, error: "reply_task_not_found" as const };
+          if (isMetaRecalled(taskBefore.meta_json).recalled) {
+            if (callerTokenIsNetwork && (!callerBoundNodeId || callerBoundNodeId !== taskBefore.to_node_id))
+              return { ok: false as const, error: "reply_task_not_owned" as const };
+            return { ok: true as const, replyLogged: false, recalled: true };
+          }
           if (!["created", "delivered", "acked", "running"].includes(taskBefore.status)) {
             return { ok: false as const, error: "reply_task_terminal" as const, taskStatus: taskBefore.status };
           }
@@ -3520,6 +3537,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         }
         return { ok: true as const, replyLogged: false };
       });
+      if ("recalled" in replyOutcome) return recalledAck();
       if (replyOutcome.ok && "heldForIdle" in replyOutcome && replyOutcome.heldForIdle && in_reply_to) {
         if (!replyOutcome.heldForIdle.duplicate) {
           evictTaskStageMemory(effectiveNetId, in_reply_to);
