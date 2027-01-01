@@ -1,5 +1,5 @@
 import "./require-explicit-test-db";
-import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { db } from "./db.js";
 import { register } from "./auth.js";
@@ -106,6 +106,9 @@ beforeAll(async () => {
   await update({ github: { enabled: true, client_id: "gh_demo", client_secret: secret, callback_url: hubOrigin + auth + "github/callback" },
     feishu: { enabled: true, app_id: app, app_secret: secret, domain, callback_url: hubOrigin + auth + "feishu/callback" } });
 }, 30000);
+// Each case starts beyond the prior 10-minute state expiry simulation and rate window.
+let clock = Date.now();
+beforeEach(() => setSystemTime(new Date(clock += 661_000)));
 afterAll(() => {
   hub?.stop(true);
   setSystemTime();
@@ -166,6 +169,7 @@ test("existing identities survive closed mode, new users require approval with n
   expect((await signIn("github")).is_new_user).toBe(false);
   githubId++;
   expect((await (await start("github")).run()).json.error).toBe("registration_closed");
+  expect(!!db.get("SELECT 1 FROM audit_log WHERE action = 'github_callback_failed' AND detail LIKE '%provision_denied%'")).toBe(true);
   await update({ registration_mode: "approval" });
   expect((await (await start("github")).run()).json.error).toBe("account_pending_approval");
   const id = db.get<{ user_id: string }>("SELECT user_id FROM users WHERE status = 'pending'")!.user_id;
@@ -199,6 +203,7 @@ test("missing key, upstream errors and disclosure checks", async () => {
   await signIn("github");
   await signIn("feishu");
   const audit = JSON.stringify(db.all("SELECT * FROM audit_log"));
+  expect(audit.includes("oauth_upstream_failed")).toBe(true);
   expect(audit.includes("github_login")).toBe(true);
   expect(audit.includes("feishu_")).toBe(true);
   const visible = observed.join(" ") + audit;
@@ -221,4 +226,55 @@ test("configuration is re-read and changes invalidate outstanding state", async 
   const id = db.get<{ user_id: string }>("SELECT user_id FROM user_identities WHERE provider = 'github' AND provider_sub = ?1", String(githubId))!.user_id;
   expect((await request("/api/admin/users/" + id + "/status", { status: "disabled" })).status).toBe(200);
   expect((await exchange(code)).status).toBe(401);
+});
+
+test("unreadable credentials produce a fixed audit reason without disclosing callback data", async () => {
+  const original = db.get<{ config: string }>("SELECT config FROM hub_auth_settings")!.config;
+  const config = JSON.parse(original);
+  config.github.sealed.tag = randomBytes(16).toString("base64");
+  try {
+    db.run("UPDATE hub_auth_settings SET config = ?1", [JSON.stringify(config)]);
+    const flow = await start("github");
+    expect((await flow.run()).status).toBe(503);
+    const audit = JSON.stringify(db.all("SELECT * FROM audit_log WHERE action = 'github_callback_failed'"));
+    expect(audit.includes("oauth_reconfiguration_required")).toBe(true);
+    for (const v of [flow.state, upstreamCode, config.github.sealed.tag]) expect(audit.includes(v)).toBe(false);
+  } finally { db.run("UPDATE hub_auth_settings SET config = ?1", [original]); }
+});
+
+test("inactive Lark drafts stay private", async () => {
+  await update({ feishu: { enabled: false, domain: "lark" } });
+  try {
+    const cap = (await request(auth + "providers")).json.feishu;
+    expect(cap).toEqual({ enabled: false, domain: "feishu", authorize_path: "/api/auth/feishu/start" });
+  } finally { await update({ feishu: { enabled: true, domain } }); }
+});
+
+test("provider rotation and spoofed forwarded headers cannot bypass either budget", async () => {
+  const old = process.env.COMMHUB_TRUSTED_PROXY_IPS;
+  delete process.env.COMMHUB_TRUSTED_PROXY_IPS;
+  const marker = synthetic();
+  try {
+    for (const kind of ["start", "callback"]) {
+      for (let i = 0; i < 32; i++) {
+        const provider = i % 2 ? "github" : "feishu";
+        const url = base + auth + provider + "/" + kind + "?state=" + marker + "&code=" + marker;
+        const res = await fetch(url, { redirect: "manual", headers: { "X-Forwarded-For": "192.0.2." + i, "X-Real-IP": "192.0.2." + i } });
+        expect(res.status).toBe(i < 30 ? kind === "start" ? 302 : 400 : 429);
+        if (i >= 30) {
+          expect(res.headers.get("cache-control")).toBe("private, no-store");
+          expect((await res.json() as any).error).toBe("rate_limited");
+        }
+      }
+    }
+    const audit = JSON.stringify(db.all("SELECT * FROM audit_log WHERE action LIKE '%callback_failed'"));
+    for (const value of [marker, email, access, secret, openId]) expect(audit.includes(value)).toBe(false);
+    for (const reason of ["invalid_or_expired_state", "rate_limited", "feishu_callback_failed", "github_callback_failed"])
+      expect(audit.includes(reason)).toBe(true);
+    process.env.COMMHUB_TRUSTED_PROXY_IPS = "127.0.0.1";
+    const forwarded = await fetch(base + auth + "github/start", { redirect: "manual", headers: { "X-Forwarded-For": "192.0.2.10" } });
+    expect(forwarded.status).toBe(302);
+  } finally {
+    if (old === undefined) delete process.env.COMMHUB_TRUSTED_PROXY_IPS; else process.env.COMMHUB_TRUSTED_PROXY_IPS = old;
+  }
 });
