@@ -8,6 +8,7 @@ import { federationFingerprint, pruneFederationNonces, signFederationRequest, ve
 import { isAgentRestricted } from "./agent-access";
 import { resolveToken } from "./auth";
 import { directoryPath, activeFederationRoutes, exchangeHTTPS, federationIdentity, FederationHttpError, readFederationBytes } from "./federation-routes";
+import { pushNetworkObserverEvent } from "./push";
 import { pushInboxEvent } from "./inbox-count";
 import { dispatchVerdict, inboxDenied, nodeIdentity } from "./node-permissions";
 import { checkNetworkNotFrozen, consumeDailyTaskQuotaInTx } from "./tenant-quotas";
@@ -29,8 +30,9 @@ type Wire = z.infer<typeof envelope>;
 type Peer = { peer_hub_id: string; management_network_id: string; peer_name: string; base_url: string;
   public_key: string; key_id: string; previous_public_key: string | null; previous_key_expires_at: number; requests_per_minute: number };
 type Link = { task_id: string; peer_id: string; network_id: string; origin_task_id: string; direction: string;
-  acknowledged: number; request_hash: string; reply_hash: string | null; visited: string; from_name: string; from_node_id: string;
-  to_name: string; to_node_id: string; status: string; meta_json: string | null };
+  acknowledged: number; request_hash: string; reply_hash: string | null; visited: string; from_name: string; from_node_id: string | null;
+  to_name: string; to_node_id: string | null; status: string; meta_json: string | null };
+type Human = { userId: string; username: string };
 type Input = { alias: string; task: string; from?: string; priority?: Wire["priority"]; context?: string;
   ttl_seconds?: number; parent_task_id?: string; meta?: any; attachments?: unknown };
 class Denial extends Error {
@@ -69,12 +71,13 @@ function link(id: string) {
 function write(sql: string, args: any[]) {
   if (db.run(sql, args).changes !== 1) deny(500, "federation_storage_error");
 }
-function saveTask(p: Peer, w: Wire, id: string, node: string, inbound: boolean, hash: string) {
+function saveTask(p: Peer, w: Wire, id: string, node: string | null, inbound: boolean, hash: string, human?: Human) {
   const net = p.management_network_id;
   if (!consumeDailyTaskQuotaInTx(db, { networkId: net }).ok) deny(429, "task_quota");
   const from = inbound ? w.origin_alias + "@" + p.peer_name : w.origin_alias;
   const to = inbound ? w.target : w.target + "@" + p.peer_name;
-  const meta = JSON.stringify({ origin_type: inbound ? "federated" : "node", origin_hub_id: w.origin_hub_id,
+  const meta = JSON.stringify({ origin_type: human ? "human" : inbound ? "federated" : "node",
+    origin_user_id:human?.userId, federated_peer_name:human ? p.peer_name : undefined, origin_hub_id: w.origin_hub_id,
     origin_peer_name: inbound ? p.peer_name : undefined, origin_alias: w.origin_alias, remote_task_id: w.remote_task_id });
   write(`INSERT INTO tasks(task_id,network_id,from_node_id,from_name,to_node_id,to_name,content,meta_json,status,priority,delivered_at,expires_at)
     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,CASE WHEN ?9='delivered' THEN datetime('now') END,datetime('now',?11))`,
@@ -95,15 +98,23 @@ function finish(id: string, w: Wire, hash: string) {
 // request can recover a lost ACK, but cannot replace content or enqueue twice.
 function receive(p: Peer, w: Wire, reply: boolean, hash: string) {
   const net = p.management_network_id, id = reply ? w.remote_task_id : "fed_in_" + digest(p.peer_hub_id + ":" + w.remote_task_id);
-  const node = authorize(p, w.target, !reply), from = w.origin_alias + "@" + p.peer_name;
+  const from = w.origin_alias + "@" + p.peer_name;
   const prior = link(id);
-  // Bind retries to the wire digest; wrap only the local copy, after verification.
-  w = {...w,text:externalText(w.text),context:w.context === undefined ? undefined : externalText(w.context)};
   if (reply) {
     if (!prior || prior.direction !== "outbound" || prior.peer_id !== p.peer_hub_id || prior.network_id !== net ||
-        prior.from_node_id !== node || prior.from_name !== w.target || prior.to_name !== from) deny();
+        prior.from_name !== w.target || prior.to_name !== from) deny();
+    const node = prior.from_node_id;
+    const meta = node === null ? JSON.parse(prior.meta_json ?? "null") : null;
+    if (node === null ? meta?.origin_type !== "human" || !meta.origin_user_id : authorize(p,w.target,false) !== node) deny();
     if (prior.reply_hash === hash) return null;
     if (isMetaRecalled(prior.meta_json).recalled) deny(409, "task_terminal");
+    if (node === null) {
+      finish(id,{...w,text:w.text.replace(/[\p{Cf}\u2028\u2029]/gu,"")},hash);
+      write("UPDATE tasks SET meta_json=?1 WHERE task_id=?2",[
+        JSON.stringify({...meta,reply_origin_type:"federated",origin_peer_name:p.peer_name}),id]);
+      return {type:"new_reply" as const,task_id:id,from,to:w.target,status:w.status,reply_attachment_count:0};
+    }
+    w = {...w,text:externalText(w.text)};
     finish(id, w, hash);
     const messageId = randomUUID();
     write(`INSERT INTO inbox(id,network_id,node_id,session_name,type,from_session,content,in_reply_to,requires_response,meta_json)
@@ -111,6 +122,8 @@ function receive(p: Peer, w: Wire, reply: boolean, hash: string) {
       JSON.stringify({origin_type:"federated",origin_hub_id:p.peer_hub_id,origin_peer_name:p.peer_name,origin_alias:w.origin_alias,remote_task_id:id})]);
     return { type: "new_reply" as const, message_id: messageId, from, in_reply_to: id, status: w.status };
   }
+  const node = authorize(p,w.target,true);
+  w = {...w,text:externalText(w.text),context:w.context === undefined ? undefined : externalText(w.context)};
   if (prior) {
     if (prior.request_hash !== hash || prior.network_id !== net || prior.to_node_id !== node) deny(409, "task_conflict");
     return null;
@@ -227,7 +240,10 @@ export class FederationMessaging {
         return event;
       });
       if (event) {
-        try { pushInboxEvent(w.target, event, p.management_network_id); } catch { /* durable inbox already committed */ }
+        try {
+          if ("reply_attachment_count" in event) pushNetworkObserverEvent(p.management_network_id,event);
+          else pushInboxEvent(w.target, event, p.management_network_id);
+        } catch { /* durable inbox already committed */ }
       }
       return respond({task_id:w.remote_task_id});
     } catch (e) {
@@ -307,6 +323,21 @@ export class FederationMessaging {
   send(net: string, token: string, input: Input) {
     return this.outbound("send_task",audit => this.dispatch(net,token,input,audit));
   }
+  sendHuman(net: string, human: Human, input: Input) {
+    return this.outbound("send_human_task", async audit => {
+      audit.actor = "user:"+human.userId;
+      audit.network = net;
+      if (input.attachments !== undefined || input.meta?.attachments !== undefined) deny(400,"federation_text_only");
+      if (input.parent_task_id !== undefined) deny(400,"parent_task_forbidden");
+      const [target,name,...extra] = input.alias.split("@");
+      if (!human.userId || !alias.safeParse(human.username).success ||
+          (input.from !== undefined && input.from !== human.username) || !target || !name || extra.length) deny();
+      const p = peer(name,true);
+      if (p.management_network_id !== net) deny();
+      return this.deliver(net,input,audit,p,target,human.username,null,[this.identity.hubId],human);
+    });
+  }
+
   private async dispatch(net: string, token: string, input: Input, audit: FederationAudit) {
     if (input.attachments !== undefined || input.meta?.attachments !== undefined) deny(400,"federation_text_only");
     const actor = nodeIdentity(token,net);
@@ -331,9 +362,15 @@ export class FederationMessaging {
     }
     if (visited.length >= 2 || visited.includes(p.peer_hub_id)) deny(409,"federation_loop");
     visited.push(this.identity.hubId);
+    return this.deliver(net,input,audit,p,target,sender,actor.nodeId,visited);
+  }
+
+  private async deliver(net: string, input: Input, audit: FederationAudit, p: Peer, target: string,
+      sender: string, node: string | null, visited: string[], human?: Human) {
+    const actorId = human ? "user:"+human.userId : node!;
     const request = clientRequestIdFromMeta(input.meta);
-    const id = "fed_out_" + (request ? idempotentTaskId(net,actor.nodeId,request) : randomUUID());
-    audit.actor = actor.nodeId; audit.network = net; audit.name = name; audit.peer = p.peer_hub_id; audit.task = id;
+    const id = "fed_out_" + (request ? idempotentTaskId(net,actorId,request) : randomUUID());
+    audit.actor = actorId; audit.network = net; audit.name = p.peer_name; audit.peer = p.peer_hub_id; audit.task = id;
     const w = envelope.safeParse({origin_hub_id:this.identity.hubId,target_hub_id:p.peer_hub_id,origin_alias:sender,target,
       text:input.task,remote_task_id:id,visited_hubs:visited,hop_count:visited.length,priority:input.priority ?? "normal",
       context:input.context,ttl_seconds:input.ttl_seconds});
@@ -341,21 +378,34 @@ export class FederationMessaging {
     const body = Buffer.from(JSON.stringify(w.data));
     if (body.length > maxBytes) deny(413,"payload_too_large");
     const prior = link(id);
-    if (prior && (prior.from_node_id !== actor.nodeId || prior.request_hash !== digest(body))) deny(409,"task_conflict");
+    const hash = digest(body);
+    if (prior && (prior.from_node_id !== node || prior.request_hash !== hash)) deny(409,"task_conflict");
+    if (prior && human) {
+      const meta = JSON.parse(prior.meta_json ?? "null");
+      if (meta?.origin_type !== "human" || meta.origin_user_id !== human.userId || prior.network_id !== net ||
+          prior.direction !== "outbound" || prior.peer_id !== p.peer_hub_id || prior.to_name !== input.alias) deny(409,"task_conflict");
+      if (meta.recalled === true) deny(409,"task_terminal");
+    }
     if (!prior && db.get("SELECT 1 FROM tasks WHERE task_id=?1",id)) deny(409,"task_conflict");
     // Persist the attempt before crossing the network. An unavailable audit
     // store must stop the send, including retries of a previously lost ACK.
     if (!prior?.acknowledged) db.transaction(() => {
-      if (!prior) saveTask(p,w.data,id,actor.nodeId!,false,digest(body));
+      if (!prior) saveTask(p,w.data,id,node,false,hash,human);
       audit.record("pending");
     });
     if (!prior?.acknowledged) {
       if (prior && prior.status !== "created" && !prior.reply_hash) deny(409,"task_terminal");
       await this.signedExchange(p,tasks,body,id);
-      db.transaction(() => {
+      const delivered = db.transaction(() => {
         write("UPDATE federation_deliveries SET acknowledged=1 WHERE task_id=?1", [id]);
-        db.run("UPDATE tasks SET status='delivered',delivered_at=datetime('now') WHERE task_id=?1 AND status='created'", [id]);
+        return db.run("UPDATE tasks SET status='delivered',delivered_at=datetime('now') WHERE task_id=?1 AND status='created'", [id]);
       });
+      if (human && delivered.changes) {
+        try {
+          pushNetworkObserverEvent(net,{type:"new_task",task_id:id,from:sender,to:input.alias,status:"delivered",
+            priority:w.data.priority,request_attachment_count:0});
+        } catch { /* already committed */ }
+      }
     }
     return {ok:true,task_id:id,message_id:id,alias:input.alias,queued:true,status:"delivered"};
   }
@@ -400,6 +450,12 @@ export async function federatedSend(net: string | null | undefined, token: strin
     if (!gateway) deny(503,"federation_messaging_disabled");
     if (!net || !token) deny();
     return await gateway.send(net,token,input);
+  } catch(e) { return failure(e); }
+}
+export async function federatedSendHuman(net: string, human: Human, input: Input) {
+  try {
+    if (!gateway) deny(503,"federation_messaging_disabled");
+    return await gateway.sendHuman(net,human,input);
   } catch(e) { return failure(e); }
 }
 export async function federatedReply(net: string | null | undefined, token: string | null | undefined,

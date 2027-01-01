@@ -1,5 +1,5 @@
 import { externalWork } from "./federation-security.js";
-import { clientDirectory, federatedSend, startFederationMessaging } from "./federation-messaging.js";
+import { clientDirectory, federatedSend, federatedSendHuman, startFederationMessaging } from "./federation-messaging.js";
 import { createFederationRouter, directoryPath } from "./federation-routes.js";
 import { createHash } from "node:crypto";
 import { existsSync, statfsSync } from "node:fs";
@@ -121,7 +121,7 @@ import { expireStaleOpenTasks } from "./task-stale-open.js";
 import { expireDeliveredToOfflineTargets } from "./task-offline-delivery.js";
 import { patrolPendingTaskExpiry } from "./task-queue-expiry.js";
 import { flagOrphanTasks } from "./task-orphan.js";
-import { addAgentNetworkScope, addHumanNetworkScope, addNetworkScope, addOwnTrafficScope, addAgentTimelineScope, canRestWriteNetwork, canRestWriteNetworkAsHuman, canRestWriteNodeSecurity, getUserNetworkIds, resolveRestNetworkScope, resolveRestWriteNetworkId, singleNetworkId, type RestNetworkScope } from "./network-scope.js";
+import { addAgentNetworkScope, addHumanNetworkScope, addNetworkScope, addOwnTrafficScope, addAgentTimelineScope as agentTimelineScope, canRestWriteNetwork, canRestWriteNetworkAsHuman, canRestWriteNodeSecurity, getUserNetworkIds, resolveRestNetworkScope, resolveRestWriteNetworkId, singleNetworkId, type RestNetworkScope } from "./network-scope.js";
 import { attachReplyUsageReferences, countPendingInboxMessages, queryRecentInboxMessages } from "./inbox-messages-query.js";
 import { withBusyElapsed } from "./scheduled-failure-code.js";
 import { pickAliasNetwork } from "./rest-alias-network-fallback.js";
@@ -469,7 +469,7 @@ const SERVER_VERSION_SOURCE = RESOLVED_VERSION.source;
 // task_sender_is_node_owner(#6012):Hub 剥离客户端伪造的 meta.sender_is_node_owner 并权威落布尔值(含无主节点显式 false),节点据此判定可信本机直读。
 // node_owner_assign(#7046):支持网络 owner/admin 通过 PUT /api/nodes/:id/owner 将节点人类负责人指派给同网非只读成员（含普通成员 member）或清空为 null。
 // user_secrets_v1(#7053):个人密钥库（user_secrets + AES-256-GCM AAD 隔离）与仅本人私有节点授权 + 三处自动吊销护栏。
-export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "node_lifecycle_grants", "create_node_department", "storage_relay", "skillhub_control", "task_sender_is_node_owner", "node_owner_assign", "user_secrets_v1", "federation_directory"] as const;
+export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "node_lifecycle_grants", "create_node_department", "storage_relay", "skillhub_control", "task_sender_is_node_owner", "node_owner_assign", "user_secrets_v1", "federation_directory", "federation_human_chat"] as const;
 
 // In-memory log ring buffer — last N lines streamed via /api/server-logs.
 // Wraps console.log/info/warn/error so EVERY existing log call lands here
@@ -1472,6 +1472,16 @@ function withNetworkNameAlias<T extends { network_name?: unknown }>(row: T): T &
 }
 
 // ── REST input schema ───────────────────────────────
+// An agent grant on a same-named local node never grants a human's federated chat.
+function addAgentTimelineScope(...args: Parameters<typeof agentTimelineScope>) {
+  const sql = agentTimelineScope(...args);
+  const [,params,scope] = args;
+  const restricted = scope.agentRestriction?.networkIds;
+  if (!restricted?.length) return sql;
+  const ids = restricted.map(id => "?" + params.push(id));
+  return sql + " AND NOT (from_node_id IS NULL AND substr(task_id,1,8)='fed_out_' AND network_id IN ("+ids.join(",")+"))";
+}
+
 const TaskSchema = z.object({
   alias: z.string().min(1).max(200),
   task: z.string().min(1).max(TASK_CONTENT_MAX),
@@ -3020,6 +3030,8 @@ const served = Bun.serve({
           onClose: obsSse.release,
           signal: req.signal,
           eventFilter: (event) => {
+            if (typeof event.task_id === "string" && event.task_id.startsWith("fed_out_") &&
+                db.get("SELECT 1 FROM tasks WHERE task_id=?1 AND network_id=?2 AND from_node_id IS NULL",event.task_id,observedNetId)) return false;
             if (event.from === me || event.to === me) return true;
             if (collides) return false;
             const { visible, agents } = sets();
@@ -9882,7 +9894,7 @@ const served = Bun.serve({
     const replaceQueue = url.pathname.match(/^\/api\/tasks\/([^/]+)\/queue\/(retry|transfer)$/);
     // A separate path prevents older Hubs ignoring the recipient binding.
     const voiceTask = url.pathname === "/api/voice/tasks";
-    if ((url.pathname === "/api/task" || voiceTask || replaceQueue) && req.method === "POST") {
+    if ((url.pathname === "/api/task" || url.pathname === "/api/tasks" || voiceTask || replaceQueue) && req.method === "POST") {
       // #552 — every non-2xx below goes through reject() so it leaves one log line
       // (status, error, user, requested alias/network/client_request_id; never token/text).
       let raw: unknown;
@@ -9975,12 +9987,20 @@ const served = Bun.serve({
         }, { status: 400 })));
       }
       if (body.alias.includes("@")) {
-        if (voiceTask || replacement || !restAuth?.networkId || !canRestWriteNetwork(restAuth, taskNetId, isAdmin)) {
+        if (voiceTask || replacement || !restAuth || restAuth.isNodeChild || !taskNetId ||
+            !canRestWriteNetwork(restAuth, taskNetId, isAdmin) ||
+            (!restAuth.networkId && (!canSeeTaskStreams(restAuth,requestToken(req)) ||
+              isAgentRestricted(restAuth.userId,taskNetId) || !checkNetworkNotFrozen(db,taskNetId).ok))) {
           return reject(withCors(req, Response.json({ ok: false, error: "federation_denied" }, { status: 403 })));
         }
-        const sent = await federatedSend(taskNetId, restAuth.tokenId, body);
+        const sent = restAuth.networkId
+          ? await federatedSend(taskNetId, restAuth.tokenId, body)
+          : await federatedSendHuman(taskNetId, {userId:restAuth.userId,username:restAuth.username}, body);
         const response = withCors(req, Response.json(sent, { status: typeof sent.status === "number" ? sent.status : 200 }));
         return sent.ok ? response : reject(response);
+      }
+      if (url.pathname === "/api/tasks") {
+        return reject(withCors(req,Response.json({ok:false,error:"federated_target_required"},{status:400})));
       }
       // #1974 —— alias 不在请求的网络里、但在调用者**另一个**网络里(且唯一)⇒ 发到那儿去。
       // 客户端的 Agent 列表是跨网络的(/api/status?light=1 不带 network_id),发送却带着

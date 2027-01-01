@@ -3,6 +3,8 @@ import { beforeAll, expect, test } from "bun:test";
 import { createHash, createPublicKey, randomBytes, randomUUID, sign, verify } from "node:crypto";
 import { register, createNetworkTokenForNode } from "./auth";
 import { ensureTenantQuotaSchema, setTenantControl } from "./tenant-quotas";
+import { recallTaskRecord } from "./task-recall";
+import { idempotentTaskId } from "./task-idempotency";
 import { db } from "./db";
 import { generateHubIdentity, signFederationRequest } from "./federation-crypto";
 import { exchangeHTTPS, readFederationResponse } from "./federation-routes";
@@ -374,4 +376,65 @@ test("oversized local directory is rejected before signing",async () => {
     db.run("UPDATE federation_routes SET exposed_aliases=?2 "+query,[remote.hubId,saved.exposed_aliases]);
     for (const name of names) db.run("DELETE FROM nodes WHERE node_id=?1",[name]);
   }
+});
+
+test("human requests require authenticated ACKs, bind the durable user and never use a namesake inbox",async () => {
+  const human = {userId:randomUUID(),username:"target"};
+  const input = {alias:"sender@hub_b",task:"question",meta:{client_request_id:"dreq_"+randomUUID()}};
+  const id = "fed_out_"+idempotentTaskId(net,"user:"+human.userId,input.meta.client_request_id);
+  let mode = "nonce";
+  const attempts:any[] = [];
+  const g = new FederationMessaging(local,async (_,path,data,h) => {
+    attempts.push(JSON.parse(String(data)));
+    const raw = Buffer.from(JSON.stringify({ok:true,task_id:id,nonce:mode==="nonce" ? "wrong" : h!["X-Anet-Nonce"]}));
+    const proof = signFederationRequest(remote,{method:"POST",path,body:raw});
+    if (mode==="signature") proof.signature = "broken";
+    return {raw,key_id:remote.keyId,proof};
+  });
+  const send = () => g.sendHuman(net,human,input);
+  await expect(g.sendHuman(net,{...human,username:"bad@alias"},input)).rejects.toThrow("federation_denied");
+  for (mode of ["nonce","signature"]) {
+    await expect(send()).rejects.toThrow("invalid_peer_ack");
+    expect(db.get<{status:string}>("SELECT status FROM tasks WHERE task_id=?1",id)).toEqual({status:"created"});
+  }
+  mode = "valid";
+  expect((await send()).task_id).toBe(id);
+  expect((await send()).task_id).toBe(id);
+  expect(attempts).toHaveLength(3);
+  expect(attempts[0]).toMatchObject({hop_count:1,visited_hubs:[local.hubId],origin_alias:"target",target:"sender"});
+  expect(JSON.stringify(attempts)).not.toContain(human.userId);
+  const saved = db.get("SELECT meta_json FROM tasks WHERE task_id=?1",id).meta_json;
+  for (const change of [{origin_user_id:"different"},{origin_type:"node"}]) {
+    db.run("UPDATE tasks SET meta_json=?1 WHERE task_id=?2",[JSON.stringify({...JSON.parse(saved),...change}),id]);
+    await expect(send()).rejects.toThrow("task_conflict");
+  }
+  db.run("UPDATE tasks SET meta_json=?1 WHERE task_id=?2",[saved,id]);
+  const reply = {...message(),remote_task_id:id,status:"replied",text:"**answer**\n🙂\u200f"};
+  const forged = signed(reply,remote,replies);
+  expect((await forged(g,Buffer.from(JSON.stringify({...reply,text:"changed"})))).status).toBe(401);
+  expect((await signed({...reply,origin_hub_id:other.hubId,visited_hubs:[other.hubId]},other,replies)(g)).status).toBe(403);
+  for (const change of [{origin_alias:"wrong"},{target:"wrong"}])
+    expect((await signed({...reply,...change},remote,replies)(g)).status).toBe(403);
+  for (let i=0;i<2;i++) expect((await signed(reply,remote,replies)(g)).status).toBe(200);
+  expect(db.get<{status:string;result:string}>("SELECT result,status FROM tasks WHERE task_id=?1",id)).toEqual({status:"replied",result:"**answer**\n🙂"});
+  expect(db.get("SELECT 1 FROM inbox WHERE in_reply_to=?1",id)).toBeFalsy();
+  expect(db.get("SELECT reply_hash FROM federation_deliveries WHERE task_id=?1",id).reply_hash).toMatch(/^[a-f0-9]{64}$/);
+});
+
+test("a signed late human reply after recall is terminal, with no result or inbox delivery",async () => {
+  const g = new FederationMessaging(local,async (_,path,data,h) => {
+    const raw = Buffer.from(JSON.stringify({ok:true,task_id:JSON.parse(String(data)).remote_task_id,nonce:h!["X-Anet-Nonce"]}));
+    return {raw,key_id:remote.keyId,proof:signFederationRequest(remote,{method:"POST",path,body:raw})};
+  });
+  const human = {userId:randomUUID(),username:"target"};
+  const {task_id} = await g.sendHuman(net,human,{alias:"sender@hub_b",task:"recall me"});
+  const task = db.get("SELECT * FROM tasks WHERE task_id=?1",task_id);
+  expect(recallTaskRecord(db,{task,actor:human.username}).ok).toBe(true);
+  const late = await signed({...message(),remote_task_id:task_id,status:"replied"},remote,replies)(g);
+  expect(late.status).toBe(409);
+  expect(await late.json()).toMatchObject({error:"task_terminal"});
+  const row = db.get("SELECT status,result,meta_json FROM tasks WHERE task_id=?1",task_id);
+  expect(row).toMatchObject({status:"cancelled",result:null});
+  expect(JSON.parse(row.meta_json).recalled).toBe(true);
+  expect(db.get("SELECT 1 FROM inbox WHERE in_reply_to=?1",task_id)).toBeFalsy();
 });
