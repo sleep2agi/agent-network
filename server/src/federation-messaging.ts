@@ -3,6 +3,7 @@ import { canonicalPeerName, delegatedTarget, externalText, FederationAudit, sock
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod/v4";
 import { db } from "./db";
+import { isMetaRecalled } from "./task-recall";
 import { federationFingerprint, pruneFederationNonces, signFederationRequest, verifyFederationRequest } from "./federation-crypto";
 import { activeFederationRoutes, exchangeHTTPS, federationIdentity, FederationHttpError, readFederationBytes } from "./federation-routes";
 import { pushInboxEvent } from "./inbox-count";
@@ -27,7 +28,7 @@ type Peer = { peer_hub_id: string; management_network_id: string; peer_name: str
   public_key: string; key_id: string; previous_public_key: string | null; previous_key_expires_at: number; requests_per_minute: number };
 type Link = { task_id: string; peer_id: string; network_id: string; origin_task_id: string; direction: string;
   acknowledged: number; request_hash: string; reply_hash: string | null; visited: string; from_name: string; from_node_id: string;
-  to_name: string; to_node_id: string; status: string };
+  to_name: string; to_node_id: string; status: string; meta_json: string | null };
 type Input = { alias: string; task: string; from?: string; priority?: Wire["priority"]; context?: string;
   ttl_seconds?: number; parent_task_id?: string; meta?: any; attachments?: unknown };
 class Denial extends Error {
@@ -60,7 +61,7 @@ function key(p: Peer, kid: string | null) {
   return deny();
 }
 function link(id: string) {
-  return db.get<Link>(`SELECT d.*,t.from_name,t.from_node_id,t.to_name,t.to_node_id,t.status FROM federation_deliveries d
+  return db.get<Link>(`SELECT d.*,t.from_name,t.from_node_id,t.to_name,t.to_node_id,t.status,t.meta_json FROM federation_deliveries d
     JOIN tasks t ON t.task_id=d.task_id AND t.network_id=d.network_id WHERE d.task_id=?1`, id);
 }
 function write(sql: string, args: any[]) {
@@ -100,6 +101,7 @@ function receive(p: Peer, w: Wire, reply: boolean, hash: string) {
     if (!prior || prior.direction !== "outbound" || prior.peer_id !== p.peer_hub_id || prior.network_id !== net ||
         prior.from_node_id !== node || prior.from_name !== w.target || prior.to_name !== from) deny();
     if (prior.reply_hash === hash) return null;
+    if (isMetaRecalled(prior.meta_json).recalled) deny(409, "task_terminal");
     finish(id, w, hash);
     const messageId = randomUUID();
     write(`INSERT INTO inbox(id,network_id,node_id,session_name,type,from_session,content,in_reply_to,requires_response,meta_json)
@@ -276,6 +278,7 @@ export class FederationMessaging {
     const row = link(id), actor = nodeIdentity(token,net);
     if (!row || row.direction !== "inbound" || row.network_id !== net || !actor?.nodeId || row.to_node_id !== actor.nodeId ||
         (target && target !== row.from_name)) deny();
+    if (isMetaRecalled(row.meta_json).recalled) deny(409, "task_terminal");
     const p = peer(row.peer_id);
     if (p.management_network_id !== net || authorize(p,row.to_name,true) !== actor.nodeId) deny();
     audit.actor = actor.nodeId; audit.network = net; audit.name = p.peer_name; audit.peer = p.peer_hub_id; audit.task = id;

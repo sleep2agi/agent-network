@@ -2772,17 +2772,20 @@ export function chainReplyToParent(
     // nothing else; the result's origin is pinned outside the loop above.
     const hopChildId: string = currentChildId;
     type ChildRow = { parent_task_id: string | null; network_id: string | null; from_node_id: string | null; meta_json: string | null };
-    type ParentRow = { task_id: string; from_name: string; to_node_id: string | null; to_name: string; status: string; result: string | null; network_id: string | null };
+    type ParentRow = { meta_json: string | null; task_id: string; from_name: string; to_node_id: string | null; to_name: string; status: string; result: string | null; network_id: string | null };
     const child: ChildRow | null = db.get<ChildRow>(
       "SELECT parent_task_id, network_id, from_node_id, meta_json FROM tasks WHERE task_id = ?1",
       currentChildId
     );
     if (!child?.parent_task_id) return { chained };
     const parent: ParentRow | null = db.get<ParentRow>(
-      "SELECT task_id, from_name, to_node_id, to_name, status, result, network_id FROM tasks WHERE task_id = ?1",
+      "SELECT task_id, from_name, to_node_id, to_name, status, result, network_id, meta_json FROM tasks WHERE task_id = ?1",
       child.parent_task_id
     );
     if (!parent) return { chained };
+    // Recalled ancestors must not receive auto-chain replies or inbox notices.
+    try { if (parent.meta_json && JSON.parse(parent.meta_json)?.recalled === true) return { chained }; }
+    catch { /* legacy non-JSON metadata */ }
 
     // round5 F2 fix: refuse to write into a parent that lives in a
     // different network than the caller. Stops chain-reply being a

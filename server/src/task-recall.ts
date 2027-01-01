@@ -55,17 +55,31 @@ export function isMetaRecalled(raw: string | null | undefined): { recalled: bool
 }
 
 /**
- * 原子撤回一条未终结任务：
+ * 原子撤回任务：
  * - 已撤回 ⇒ 幂等返回 ok:true, already_recalled:true；
- * - 已终结（replied/failed/expired/普通 cancelled）⇒ 409 task_already_terminal；
+ * - 已终结（replied/failed/expired/普通 cancelled）⇒ 默认 409，显式 force 才允许撤回；
  * - 排队或运行中（created/delivered/acked/running）⇒ 同事务内把 tasks.status 置 cancelled、
  *   保留现有 meta_json 并写入 recalled/recalled_at/recalled_by、ack 对应 inbox 行防 Agent 再领走。
  */
 export function recallTaskRecord(
   database: typeof HubDb,
-  opts: { task: RecallableTaskRow; actor: string; now?: Date },
+  opts: { task: RecallableTaskRow; actor: string; now?: Date; force?: boolean },
 ): RecallTaskOutcome {
-  const { task, actor } = opts;
+  // Re-read under the write transaction: a reply or another recall can win
+  // after authorization. Merge only the latest metadata for the same network.
+  return database.transaction(() => {
+    const current = database.get<RecallableTaskRow>(
+      "SELECT task_id,network_id,status,meta_json FROM tasks WHERE task_id = ?1" +
+      (database.dialect === "postgres" ? " FOR UPDATE" : ""), opts.task.task_id);
+    if (!current || current.network_id !== opts.task.network_id) {
+      return { ok: false, httpStatus: 409, error: "task_already_terminal",
+        task_id: opts.task.task_id, task_status: opts.task.status };
+    }
+    return recallLocked(database, current, opts.actor, opts.force === true, opts.now);
+  });
+}
+
+function recallLocked(database: typeof HubDb, task: RecallableTaskRow, actor: string, force: boolean, now?: Date): RecallTaskOutcome {
   const already = isMetaRecalled(task.meta_json);
   if (already.recalled) {
     return {
@@ -77,7 +91,8 @@ export function recallTaskRecord(
       recalled_at: already.recalled_at,
     };
   }
-  if (!RECALLABLE_STATUSES.has(task.status)) {
+  const terminal = ["replied", "failed", "expired", "cancelled"].includes(task.status);
+  if (!RECALLABLE_STATUSES.has(task.status) && !(force && terminal)) {
     return {
       ok: false,
       httpStatus: 409,
@@ -87,7 +102,7 @@ export function recallTaskRecord(
     };
   }
 
-  const recalledAt = (opts.now ?? new Date()).toISOString();
+  const recalledAt = (now ?? new Date()).toISOString();
   const nextMeta = JSON.stringify({
     ...parseMetaObject(task.meta_json),
     recalled: true,
@@ -96,12 +111,13 @@ export function recallTaskRecord(
   });
 
   const netId = typeof task.network_id === "string" && task.network_id ? task.network_id : null;
-  const updatedChanges = database.transaction(() => {
-    const updateParams: unknown[] = [nextMeta, task.task_id];
-    let updateSql = `UPDATE tasks SET status = 'cancelled', completed_at = datetime('now'), meta_json = ?1
-       WHERE task_id = ?2 AND status IN ('created', 'delivered', 'acked', 'running')`;
+  let updatedChanges: number;
+  {
+    const updateParams: unknown[] = [nextMeta, task.task_id, task.status];
+    let updateSql = `UPDATE tasks SET status = 'cancelled', completed_at = COALESCE(completed_at, datetime('now')), meta_json = ?1
+       WHERE task_id = ?2 AND status = ?3`;
     if (netId) {
-      updateSql += ` AND network_id = ?3`;
+      updateSql += ` AND network_id = ?4`;
       updateParams.push(netId);
     }
     const updated = database.run(updateSql, updateParams);
@@ -119,8 +135,8 @@ export function recallTaskRecord(
       );
       syncScheduledRunForTask(task.task_id, netId);
     }
-    return updated.changes;
-  });
+    updatedChanges = updated.changes;
+  }
 
   if (updatedChanges === 0) {
     const fresh = database.get<{ status: string; meta_json: string | null }>(

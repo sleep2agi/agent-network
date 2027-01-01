@@ -142,3 +142,84 @@ describe("#5502 POST /api/tasks/:id/recall", () => {
     expect(b.error).toBe("recall_sender_only");
   });
 });
+
+async function recall(id: string, token: string, body?: string) {
+  return fetch(`${base}/api/tasks/${id}/recall`, { method: "POST", body,
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" } });
+}
+
+async function tool(token: string, name: string, args: Record<string, string>) {
+  const res = await fetch(base + "/mcp", {
+    method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-03-26" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+  });
+  expect(res.status).toBe(200);
+  const raw = await res.text();
+  const data = raw.split("\n").filter(x => x.startsWith("data:")).at(-1);
+  return JSON.parse(JSON.parse(data ? data.slice(5) : raw).result.content[0].text);
+}
+
+const force = JSON.stringify({ force: true });
+for (const status of ["replied", "failed", "expired", "cancelled"]) {
+  test("only explicit boolean force recalls " + status + " once, retaining result and metadata", async () => {
+    const { db } = await import("./db.js");
+    const id = "force_" + status;
+    await seedTask(id, { status, from: memberUsername, result: "original", meta: { nested: { n: 2 } } });
+    for (const body of [undefined, "", "bad json", "null", "{}", '{"force":false}', '{"force":1}', '{"force":"true"}']) {
+      const res = await recall(id, memberToken, body);
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ error: "task_already_terminal", task_status: status });
+    }
+    const first = await recall(id, memberToken, force);
+    expect(first.status).toBe(200);
+    const result = await first.json() as any;
+    expect(result).toMatchObject({ ok: true, recalled: true, already_recalled: false, previous_status: status });
+    expect(typeof result.recalled_at).toBe("string");
+    expect(await (await recall(id, ownerToken, force)).json()).toMatchObject({ already_recalled: true, recalled_at: result.recalled_at });
+    const row = db.get<any>("SELECT status,result,meta_json FROM tasks WHERE task_id=?1", id);
+    expect(row.status).toBe("cancelled");
+    expect(row.result).toBe("original");
+    expect(JSON.parse(row.meta_json)).toEqual({ nested: { n: 2 }, recalled: true, recalled_by: memberUsername, recalled_at: result.recalled_at });
+    expect(db.all("SELECT action FROM audit_log WHERE target_id=?1 AND action='task_force_recall'", id)).toHaveLength(1);
+    expect(db.all("SELECT actor FROM task_events WHERE task_id=?1 AND detail='recalled'", id)).toEqual([{ actor: memberUsername }]);
+  });
+}
+
+test("force cannot bypass authorship or network scope", async () => {
+  const { register } = await import("./auth.js");
+  const outsider = register("outside_recall72", "Recall-Outside-72!");
+  const id = "force_denied";
+  await seedTask(id, { status: "failed", from: ownerUsername });
+  expect((await recall(id, memberToken, force)).status).toBe(403);
+  expect([403, 404]).toContain((await recall(id, outsider.token!, force)).status);
+  expect((await recall(id, ownerToken)).status).toBe(409);
+});
+
+test("late MCP replies and completions acknowledge recall without a task or inbox write", async () => {
+  const { db } = await import("./db.js");
+  const { createNetworkTokenForNode, resolveToken } = await import("./auth.js");
+  const uid = resolveToken(ownerToken)!.user.user_id;
+  db.run("UPDATE nodes SET owner_user_id=?1 WHERE node_id='n_target'", [uid]);
+  db.run("INSERT INTO sessions(resume_id,alias,node_id,network_id,status) VALUES ('r72','target-bot','n_target',?1,'idle')", [net]);
+  const token = createNetworkTokenForNode(uid, net, "target-bot", "n_target").token!;
+  for (const status of ["running", "replied", "failed"]) {
+    const id = "late_" + status;
+    await seedTask(id, { from: memberUsername, status, meta: { keep: 1 } });
+    expect((await recall(id, ownerToken, status === "running" ? "" : force)).status).toBe(200);
+    const read = () => db.get<any>("SELECT status,meta_json,result FROM tasks WHERE task_id=?1", id);
+    // Also protect legacy records carrying the marker but still showing a live status.
+    if (status === "running") db.run("UPDATE tasks SET status='running' WHERE task_id=?1", [id]);
+    const before = read();
+    expect(before.status).toBe(status === "running" ? "running" : "cancelled");
+    expect(JSON.parse(before.meta_json).recalled).toBe(true);
+    for (const name of ["send_reply", "send_peer_reply", "report_completion"]) {
+      const result = name === "report_completion"
+        ? await tool(token, name, { task: id, alias: "target-bot", result: "late" })
+        : await tool(token, name, { in_reply_to: id, alias: memberUsername, text: "late" });
+      expect(result).toMatchObject({ ok: true, recalled: true, reply_queued: false });
+      expect(read()).toEqual(before);
+    }
+    expect(db.all("SELECT id FROM inbox WHERE in_reply_to=?1", id)).toHaveLength(0);
+  }
+});

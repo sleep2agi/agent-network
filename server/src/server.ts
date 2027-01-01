@@ -12390,11 +12390,13 @@ const served = Bun.serve({
       }));
     }
 
-    // ── REST: recall an un-answered task (#5502) ──
+    // ── REST: recall a task (#5502, #72) ──
     const queueCancelMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/queue\/cancel$/);
     const taskRecallMatch = queueCancelMatch ?? url.pathname.match(/^\/api\/tasks?\/([^/]+)\/recall$/);
     if (taskRecallMatch && req.method === "POST") {
       const taskId = decodeURIComponent(taskRecallMatch[1] ?? "");
+      const body = queueCancelMatch ? null : await req.json().catch(() => null) as { force?: unknown } | null;
+      const force = body?.force === true;
       const params: any[] = [taskId];
       let sql = `SELECT ${TASK_REST_SELECT} FROM tasks WHERE task_id = ?1`;
       sql = addAgentTimelineScope(sql, params, restScope, { from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id" });
@@ -12449,7 +12451,7 @@ const served = Bun.serve({
       }
       const outcome = queueCancelMatch
         ? cancelWaiting(taskId, taskNetId!, revision!, actor, task.from_node_id)
-        : recallTaskRecord(db, { task, actor });
+        : recallTaskRecord(db, { task, actor, force });
       if (!outcome) {
         return withCors(req, Response.json({ ok: false, error: "queue_changed" }, { status: 409 }));
       }
@@ -12459,6 +12461,8 @@ const served = Bun.serve({
           { status: outcome.httpStatus },
         ));
       }
+      if (force && !outcome.already_recalled) logAudit(restAuth?.userId ?? null, actor,
+        "task_force_recall", "task", taskId, outcome.previous_status, undefined, taskNetId ?? undefined);
       evictTaskStageMemory(taskNetId, taskId);
       return withCors(req, Response.json(outcome));
     }
