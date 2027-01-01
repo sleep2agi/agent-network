@@ -131,6 +131,7 @@ describe("#6949 PR-B — /api/auth/providers & default-OFF zero regression", () 
     expect(prov.headers.get("cache-control")).toContain("no-store");
     expect(prov.json).toEqual({
       ok: true,
+      registration_mode: "open", github: { enabled: false }, feishu: { enabled: false },
       providers: [
         { id: "password", enabled: true },
         { id: "google", enabled: false, auth_url: "/api/auth/google/start" },
@@ -207,6 +208,58 @@ describe("#6949 PR-B — Google OAuth 2.0 (PKCE) E2E + /api/auth/exchange", () =
     process.env.GOOGLE_OAUTH_REDIRECT_URI = `${BASE}/api/auth/google/callback\n`;
     process.env.GOOGLE_OAUTH_ALLOWED_ORIGINS = "https://platform.anet.sh\n";
   }
+
+  for (const provider of ["password", "google"]) {
+    test("empty approval hub bootstraps an active " + provider + " admin, then requires approval", async () => {
+      const original = db.get<{ config: string }>("SELECT config FROM hub_auth_settings")!.config;
+      const signup = (username: string) => reqJson("POST", "/api/auth/register", { body: { username, password: STRONG_PW } });
+      try {
+        db.run("UPDATE hub_auth_settings SET config = ?1", [JSON.stringify({ ...JSON.parse(original), registration_mode: "approval" })]);
+        let first;
+        if (provider === "google") {
+          enableGoogleEnv();
+          const start = await reqJson("GET", "/api/auth/google/start?origin=https://platform.anet.sh");
+          const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+          const callback = await reqJson("GET", `/api/auth/google/callback?code=fixture&state=${encodeURIComponent(state)}`);
+          const code = new URL(callback.headers.get("location")!).searchParams.get("auth_code")!;
+          first = await reqJson("POST", "/api/auth/exchange", { body: { code } });
+        } else first = await signup("bootstrap60");
+        expect(first.json.pending_approval).toBeUndefined();
+        expect(first.json.user.role).toBe("admin");
+        expect((await reqJson("GET", "/api/auth/me", { token: first.json.token })).status).toBe(200);
+        expect(db.get<{ status: string }>("SELECT status FROM users WHERE role = 'admin'")!.status).toBe("active");
+        const next = await signup("second60");
+        expect(next.json.pending_approval).toBe(true);
+        expect(next.json.user.status).toBe("pending");
+        expect(!!next.json.token).toBe(false);
+      } finally { db.run("UPDATE hub_auth_settings SET config = ?1", [original]); }
+    });
+  }
+
+  test("approval also blocks external provisioning and exchange rechecks revoked sessions", async () => {
+    enableGoogleEnv();
+    const token = register("external_admin60", STRONG_PW).token!;
+    const policy = (registration_mode: string) => reqJson("PUT", "/api/admin/auth-settings", { token, body: { registration_mode } });
+    async function callback() {
+      const start = await reqJson("GET", "/api/auth/google/start?origin=https://platform.anet.sh");
+      const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+      return reqJson("GET", `/api/auth/google/callback?code=fixture&state=${encodeURIComponent(state)}`);
+    }
+    try {
+      expect((await policy("approval")).status).toBe(200);
+      expect((await callback()).json.error).toBe("account_pending_approval");
+      expect((await callback()).json.error).toBe("account_pending_approval");
+      const id = db.get<{ user_id: string }>("SELECT user_id FROM users WHERE status = 'pending'")!.user_id;
+      expect(db.get("SELECT 1 FROM api_tokens WHERE user_id = ?1", id)).toBeFalsy();
+      const set = (status: string) => reqJson("POST", `/api/admin/users/${id}/status`, { token, body: { status } });
+      await set("active");
+      const code = new URL((await callback()).headers.get("location")!).searchParams.get("auth_code")!;
+      await set("disabled");
+      expect((await callback()).json.error).toBe("account_disabled");
+      await set("active");
+      expect((await reqJson("POST", "/api/auth/exchange", { body: { code } })).status).toBe(401);
+    } finally { await policy("open"); }
+  });
 
   test("existing Google identity lands in the team after being added as admin", async () => {
     enableGoogleEnv();

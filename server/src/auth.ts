@@ -58,7 +58,7 @@ export interface AuthResult {
   must_change_password?: boolean;
 }
 
-function validatePasswordStrength(password: string, label = "password"): string | null {
+export function validatePasswordStrength(password: string, label = "password"): string | null {
   if (!password || password.length < 8) return `${label} must be at least 8 characters`;
   if (WEAK_PASSWORDS.has(password.toLowerCase())) return `${label} is too common`;
   return null;
@@ -76,7 +76,7 @@ export function createPersonalNetwork(store: typeof db, userId: string, username
   return networkId;
 }
 
-export function register(username: string, password: string, email?: string, displayName?: string, opts: { issueTokens?: boolean; client?: SessionClientInfo; disableFirstUserAdmin?: boolean; joiningNetwork?: boolean } = {}): AuthResult {
+export function register(username: string, password: string, email?: string, displayName?: string, opts: { pending?: boolean; issueTokens?: boolean; client?: SessionClientInfo; disableFirstUserAdmin?: boolean; joiningNetwork?: boolean } = {}): AuthResult {
   if (!username || username.length < 2) return { ok: false, error: "username must be at least 2 characters" };
   if (username.length > 50) return { ok: false, error: "username too long (max 50)" };
   if (!/^[a-zA-Z0-9_\-\u4e00-\u9fff]+$/.test(username)) return { ok: false, error: "username contains invalid characters" };
@@ -88,6 +88,7 @@ export function register(username: string, password: string, email?: string, dis
   const userCount = db.get<{ cnt: number }>("SELECT COUNT(*) as cnt FROM users");
   const isFirstUser = !userCount || userCount.cnt === 0;
   const grantFirstUserAdmin = isFirstUser && !opts.disableFirstUserAdmin;
+  const isPending = !!opts.pending && !grantFirstUserAdmin;
   if (grantFirstUserAdmin) {
     if (!password || password.length < 4) return { ok: false, error: "password must be at least 4 characters" };
   } else {
@@ -100,8 +101,8 @@ export function register(username: string, password: string, email?: string, dis
   const assignedRole = grantFirstUserAdmin ? "admin" : "user";
 
   db.run(
-    "INSERT INTO users (user_id, username, password_hash, email, display_name, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    [userId, username, pwHash, email || null, displayName || username, assignedRole]
+    "INSERT INTO users (user_id, username, password_hash, email, display_name, role, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    [userId, username, pwHash, email || null, displayName || username, assignedRole, isPending ? "pending" : "active"]
   );
 
   // Only adminCreateUser can provision directly into a network. It adds the
@@ -110,7 +111,7 @@ export function register(username: string, password: string, email?: string, dis
     return { ok: true, user: { user_id: userId, username, display_name: displayName || username, email: email || null, role: assignedRole } };
   }
   const networkId = createPersonalNetwork(db, userId, username);
-  if (opts.issueTokens === false) {
+  if (isPending || opts.issueTokens === false) {
     return {
       ok: true,
       user: { user_id: userId, username, display_name: displayName || username, email: email || null, role: assignedRole },
@@ -146,7 +147,7 @@ export function register(username: string, password: string, email?: string, dis
 
 export function login(username: string, password: string, client: SessionClientInfo = {}): AuthResult {
   const user = db.get<any>(
-    "SELECT user_id, username, password_hash, display_name, avatar_url, email, role, must_change_password FROM users WHERE username = ?1",
+    "SELECT user_id, username, password_hash, display_name, avatar_url, email, role, status, must_change_password FROM users WHERE username = ?1",
     username);
 
   if (!user) {
@@ -168,6 +169,7 @@ export function login(username: string, password: string, client: SessionClientI
   // stored hash in place (zero downtime, no forced password change).
   const verify = verifyPassword(password, user.password_hash);
   if (!verify.ok) return { ok: false, error: "invalid username or password" };
+  if (user.status !== "active") return { ok: false, error: user.status === "pending" ? "account_pending_approval" : "account_disabled" };
   if (verify.needsRehash) {
     try {
       const upgraded = hashPassword(password);
@@ -371,7 +373,7 @@ function lookupToken(token: string): { row: any; rejected?: undefined } | { row?
                  WHEN EXISTS (SELECT 1 FROM network_members nm WHERE nm.network_id = t.network_id AND nm.user_id = t.user_id) THEN 1
                  ELSE 0 END AS is_member
      FROM api_tokens t JOIN users u ON t.user_id = u.user_id
-     WHERE t.token_hash = ?1
+     WHERE t.token_hash = ?1 AND u.status = 'active'
        AND (t.expires_at IS NULL OR t.expires_at > datetime('now'))
        AND t.revoked_at IS NULL${cutoff ? `
        AND NOT (t.scope = 'user' AND t.network_id IS NULL AND COALESCE(t.last_used_at, t.created_at) < datetime('now', ?2))` : ""}`,
@@ -1004,8 +1006,8 @@ export function adminCreateUser(input: AdminCreateUserInput, actor: { userId: st
 
 /** Hub 管理员的用户列表:每个用户带上他所在的网络与角色、agent_access。不含密码哈希。 */
 export function listUsersWithMemberships() {
-  const users = db.all<{ user_id: string; username: string; display_name: string | null; email: string | null; role: string; created_at: string }>(
-    "SELECT user_id, username, display_name, email, role, created_at FROM users ORDER BY created_at",
+  const users = db.all<{ user_id: string; username: string; display_name: string | null; email: string | null; role: string; status: string; created_at: string }>(
+    "SELECT user_id, username, display_name, email, role, status, created_at FROM users ORDER BY created_at",
   );
   const memberships = db.all<{ user_id: string; network_id: string; network_name: string | null; role: string; agent_access: string | null }>(
     `SELECT nm.user_id, nm.network_id, n.network_name, nm.role, nm.agent_access
@@ -1017,7 +1019,21 @@ export function listUsersWithMemberships() {
     list.push({ network_id: m.network_id, network_name: m.network_name, role: m.role, agent_access: m.agent_access === "all" ? "all" : "granted" });
     byUser.set(m.user_id, list);
   }
-  return users.map((u) => ({ ...u, networks: byUser.get(u.user_id) ?? [] }));
+  const identities = new Map<string, { provider: string }[]>();
+  for (const row of db.all<{ user_id: string; provider: string }>("SELECT DISTINCT user_id, provider FROM user_identities")) {
+    const list = identities.get(row.user_id) ?? [];
+    list.push({ provider: row.provider });
+    identities.set(row.user_id, list);
+  }
+  const cutoff = idleCutoffOffset();
+  const counts = db.all<{ user_id: string; n: number }>(
+    `SELECT user_id, COUNT(*) AS n FROM api_tokens WHERE ${SESSION_TOKEN_SQL}
+      AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > datetime('now'))
+      ${cutoff ? "AND COALESCE(last_used_at, created_at) >= datetime('now', ?1)" : ""} GROUP BY user_id`,
+    ...(cutoff ? [cutoff] : []));
+  const sessions = new Map(counts.map(r => [r.user_id, Number(r.n)]));
+  return users.map(u => ({ ...u, networks: byUser.get(u.user_id) ?? [], identities: identities.get(u.user_id) ?? [],
+    active_sessions: u.status === "active" ? sessions.get(u.user_id) ?? 0 : 0 }));
 }
 
 // Hub 管理员删**别人的**网络(清理旧测试账号留下的个人网络)。只删空网络:

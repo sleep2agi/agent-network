@@ -73,6 +73,7 @@ import { DAEMON_RECONNECT_GRACE_MS, daemonUnreachable } from "./daemon-reachabil
 import { createSSEStream, createNetworkObserverStream, createUserEventStream, pushEvent, pushNetworkObserverEvent, getSSEStats, PRINTABLE_OBSERVER_KEY_PREFIX, closeUserStreamsInNetwork, getUserPresence, onUserPresenceChange, pushUserEventToNetwork, taskStreamTimes, taskStreamVersion, tryReserveNetworkSseSlot } from "./push.js";
 import { checkAndConsumeStorageQuota, checkNetworkNotFrozen, checkStorageQuotaPreview, consumeDailyTaskQuotaInTx, ensureTenantQuotaSchema, getNetworkCloudQuotaSummary, getTierQuotaLimits, isTenantQuotasEnabled, publicQuotaErrorBody, refundStorageQuota, releaseStorageReservation, reserveStorageQuota, resolveNetworkTier, settleStorageReservation, utcDayKey } from "./tenant-quotas.js";
 import { cloudTenantRateMonitor, handleAdminCloudRequest, recordTenantQuotaDenial, resolveLegacySseNetworkId, TenantQuotaError } from "./tenant-rest.js";
+import { adminAuth, registrationMode } from "./admin-auth-settings.js";
 import { createExternalAuthRouter, ensureAuthIdentitiesSchema, type ExternalAuthRouterDeps } from "./auth-external-routes.js";
 import { enterMcpInflight, leaveMcpInflight, getMcpInflightStats } from "./mcp-inflight.js";
 import { eventLoopStats, startEventLoopLagMonitor } from "./event-loop-lag.js";
@@ -727,7 +728,7 @@ export function peerAllowed(peer: string | null, allowed: Set<string> | null = A
  * 不设 / 其它值 = 开放（旧行为）。第一个用户（自动成为 admin）不受影响：库里还没有用户时照常放行。
  */
 function registrationClosed(): boolean {
-  if ((process.env.COMMHUB_REGISTRATION ?? "").trim().toLowerCase() !== "closed") return false;
+  if (registrationMode() !== "closed") return false;
   if (isCloudMode()) return true;
   return !!db.get<{ ok: number }>("SELECT 1 AS ok FROM users LIMIT 1");
 }
@@ -3118,11 +3119,11 @@ const served = Bun.serve({
           if (!sse.ok) return sse.response;
           const info = nodeSubscriberInfo(req, server, authCtx.tokenId, sessionName, scopedNetId);
           if (!info.nodeId) info.nodeId = resolvedCaller.nodeId;
-          return createSSEStream(sessionName, scopedNetId, { node: info, onClose: sse.release, signal: req.signal });
+          return createSSEStream(sessionName, scopedNetId, { subscriberUserId: authCtx.userId, node: info, onClose: sse.release, signal: req.signal });
         }
         const sse = guardNetworkSse(req, scopedNetId);
         if (!sse.ok) return sse.response;
-        return createSSEStream(sessionName, scopedNetId, { onClose: sse.release, signal: req.signal });
+        return createSSEStream(sessionName, scopedNetId, { subscriberUserId: authCtx.userId, onClose: sse.release, signal: req.signal });
       }
 
       // ── Path 3 (#247): utok_ (user token, dashboard SSE path) — 4 gates ──
@@ -3174,7 +3175,7 @@ const served = Bun.serve({
         }
         const sse = guardNetworkSse(req, scopedNetId);
         if (!sse.ok) return sse.response;
-        return createSSEStream(sessionName, scopedNetId, { onClose: sse.release, signal: req.signal });
+        return createSSEStream(sessionName, scopedNetId, { subscriberUserId: authCtx.userId, onClose: sse.release, signal: req.signal });
       }
       // 多用户 Agent 权限:Agent 频道推的是**所有人**发给这个 Agent 的任务原文,
       // 受限成员即使被授权了这个 Agent 也不能订阅(他只该看到自己与它的往来,走自己的用户名频道)。
@@ -3197,7 +3198,7 @@ const served = Bun.serve({
       }
       const sse = guardNetworkSse(req, scopedNetId);
       if (!sse.ok) return sse.response;
-      return createSSEStream(sessionName, scopedNetId, { onClose: sse.release, signal: req.signal });
+      return createSSEStream(sessionName, scopedNetId, { subscriberUserId: authCtx.userId, onClose: sse.release, signal: req.signal });
     }
 
     // ── V3: License endpoints ──
@@ -3294,11 +3295,15 @@ const served = Bun.serve({
           const turnstile = await verifyCloudTurnstile({ body: body && typeof body === "object" ? body : {}, remoteIp: clientIP });
           if (!turnstile.ok) return withCors(req, Response.json({ ok: false, error: turnstile.error }, { status: turnstile.status }));
         }
+        // Recheck after asynchronous body and Turnstile verification.
+        if (registrationClosed()) return withCors(req, Response.json({ ok: false, error: "registration_closed" }, { status: 403 }));
+        const pending = registrationMode() === "approval";
         const result = register(body.username, body.password, body.email, body.display_name, {
           client: { label: body.client_label, userAgent: req.headers.get("user-agent"), kind: body.client_kind },
-          disableFirstUserAdmin: cloudMode,
+          disableFirstUserAdmin: cloudMode, pending,
         });
         if (result.ok) logAudit(result.user!.user_id, body.username, "register", "user", result.user!.user_id);
+        if (result.ok && pending && result.user?.role !== "admin") return withCors(req, Response.json({ ok: true, pending_approval: true, user: { ...result.user, status: "pending" } }));
         const payload = !result.ok && cloudMode ? normalizeCloudRegisterFailure(result.error) : result;
         return withCors(req, Response.json(payload, { status: result.ok ? 200 : 400 }));
       } catch (e: any) {
@@ -4740,6 +4745,12 @@ const served = Bun.serve({
     //   Hub 管理员:任意;某网络 owner/admin:只能带上自己管的 network_id(新用户进这个网络)。
     //   新成员默认 agent_access='granted' —— 看不到任何 Agent,等管理员在 agent-grants 里授权。
     // GET  → Hub 管理员:全部用户 + 每人所在网络 / 角色 / agent_access。
+    const governance = url.pathname.match(/^\/api\/admin\/users\/([a-zA-Z0-9_-]+)\/(status|reset-password|revoke-sessions)$/);
+    if (governance || url.pathname === "/api/admin/auth-settings") {
+      const ip = getClientIP(req, server);
+      if (!checkRateLimit(`admin-auth:${ip}`, 30)) return withCors(req, Response.json({ ok: false, error: "rate_limited" }, { status: 429 }));
+      return withCors(req, await adminAuth(req, requestToken(req, { allowQueryToken: false }), governance, ip));
+    }
     if (url.pathname === "/api/admin/users" && (req.method === "GET" || req.method === "POST")) {
       const token = requestToken(req, { allowQueryToken: false });
       const resolved = token ? resolveToken(token) : null;
@@ -4748,7 +4759,8 @@ const served = Bun.serve({
       const hubAdmin = resolved.user.role === "admin";
       if (req.method === "GET") {
         if (!hubAdmin) return withCors(req, Response.json({ ok: false, error: "admin required" }, { status: 403 }));
-        return withCors(req, Response.json({ ok: true, users: listUsersWithMemberships() }));
+        logAudit(resolved.user.user_id, resolved.user.username, "admin_users_list", "user");
+        return withCors(req, Response.json({ ok: true, users: listUsersWithMemberships() }, { headers: { "Cache-Control": "no-store" } }));
       }
       const clientIP = getClientIP(req, server);
       if (!checkRateLimit(`admin-users:${clientIP}`, 30)) {
