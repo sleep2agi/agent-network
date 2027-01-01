@@ -9,7 +9,7 @@ description: Open the assistant, choose the wizard or a model, and troubleshoot 
 
 ## Show or hide the assistant {#toggle}
 
-1. Open **Settings → Appearance**. The AI assistant is on by default. Turn it off to hide the floating button.
+1. Open **Settings → Appearance** to toggle the AI assistant (on by default when introduced in 0.2.839; off by default starting in 0.2.840, toggle on as needed, or turn off to hide the floating button).
 2. Drag the button to the edge of the screen and tap it to open the conversation.
 3. Try asking “What should I check before sending a task from my phone to a node on my computer?” The button disappears when ANet moves to the background. Return to ANet to continue.
 

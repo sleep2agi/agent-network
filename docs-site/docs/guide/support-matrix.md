@@ -8,7 +8,7 @@
 |---|---|---|
 | CLI · `@sleep2agi/agent-network` | `2.3.0-preview.221` | `2.3.15` |
 | 节点 · `@sleep2agi/agent-node` | `2.5.0-preview.187` | `2.5.15` |
-| Hub · `@sleep2agi/commhub-server` | `0.9.0-preview.280` | `0.9.24` |
+| Hub · `@sleep2agi/commhub-server` | `0.9.0-preview.280` | `0.9.25` |
 
 [桌面版 0.2.842](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.842) 独立编号。请在运行节点的机器上执行 `anet -v` 查看本机组件版本。Hub 独立发布，连接团队 Hub 时请向管理员确认服务端版本。
 
