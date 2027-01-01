@@ -34,7 +34,7 @@ opencode --version
 
 输出应包含 `2.0.22`。这次修改的 `PATH` 只在当前终端及其子进程生效。通过 daemon 创建时，另行检查后台服务实际发现的版本。
 
-模型和 provider 必须已经写在这台机器的 OpenCode 配置里，anet 不另造一套预设：
+使用下方 CLI 示例创建节点前，请先在这台机器上配置模型和服务商。已有节点尚未选模型时，可直接看[启动后选模型](#deferred-model)。
 
 - 全局 `~/.config/opencode/opencode.json`
 - 项目 `opencode.json`，或 `.opencode/opencode.json`（后写的覆盖先写的；同一目录里 `.opencode` 覆盖旁边的直接文件）
@@ -120,6 +120,22 @@ V2 的人类界面是 `opencode --server <url> --session <id>`，由节点的启
 检测到 CLI 后，仍需检查本机配置、服务连接和模型授权。设备报告 `unknown` 时，先查看检测详情。代际、模式和本机工具授权无法通过 `update_node_config` 修改。
 
 Linux 上，daemon 要看到本轮的启动证据（`opencode-launch-health.json` 里的 bridge / serve / TUI）才把这次共存启动当成完成。Hub 首次注册的 `succeeded`，或启动器自己的退出码 0，单独都不算健康。这个证据路径没有在其它平台验收。
+
+## 启动后选模型 {#deferred-model}
+
+从节点 2.5.14 起，使用私有本机服务的 V2 共存节点即使还没有初始模型，也能启动并显示 `idle`。只有选定有效模型才能建立对话。上面的 CLI 和 daemon 创建示例仍需按要求填写模型。
+
+1. 核对节点是 V2 共存模式，服务已经启动。原生 Windows 仍需连接已有的共享服务。
+2. 打开节点的模型面板，绑定已获授权的服务商，读取模型目录。选中准确的 `provider/model`，等待节点返回应用结果。
+3. 发送「只回复已连接」，确认能收到回复。目录可读但对话失败时，先检查账号授权和额度，再决定是否切换模型。
+
+<figure class="guide-shot">
+  <a class="shot-light" href="/network/providers-light.webp" target="_blank" rel="noopener"><img src="/network/providers-light.webp" alt="OpenCode V2 服务商选择面板 · 查看原图" width="2880" height="1800" loading="lazy" decoding="async"></a>
+  <a class="shot-dark" href="/network/providers-dark.webp" target="_blank" rel="noopener"><img src="/network/providers-dark.webp" alt="OpenCode V2 服务商选择面板 · 查看原图" width="2880" height="1800" loading="lazy" decoding="async"></a>
+  <figcaption>在搜索框里输入服务商名称，选择对应条目查看模型。列表中的模型数量会随配置变化。</figcaption>
+</figure>
+
+节点 2.5.15 在原生服务商配置中会检查工作目录的 `.env` 权限是否为 `0600`。核对文件归属和权限即可，无需打印内容。升级节点前先查 [CLI 配对](/guide/support-matrix#release-channels)。
 
 ## 模型目录 {#catalog}
 

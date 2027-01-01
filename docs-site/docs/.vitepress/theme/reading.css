@@ -377,3 +377,39 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* Use the active VitePress theme for guide screenshots, including manual overrides. */
+.vp-doc .guide-shot { margin: 24px 0; }
+.vp-doc .guide-shot a { display: block; border-radius: 12px; }
+.vp-doc .guide-shot a:focus-visible { outline: 3px solid var(--vp-c-brand-1); outline-offset: 3px; }
+.vp-doc .guide-shot .shot-dark,
+.dark .vp-doc .guide-shot .shot-light { display: none; }
+.dark .vp-doc .guide-shot .shot-dark { display: block; }
+.vp-doc .guide-shot img {
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 12px;
+  cursor: zoom-in;
+}
+.vp-doc .guide-shot figcaption {
+  margin-top: 8px;
+  color: var(--vp-c-text-2);
+  font-size: 14px;
+  line-height: 1.65;
+}
+.core-guide .vp-doc :not(pre) > code { white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .core-guide .vp-doc table { display: table; table-layout: fixed; width: 100%; }
+  .core-guide .vp-doc :is(th, td) {
+    vertical-align: top;
+    padding: 10px;
+    overflow-wrap: anywhere;
+  }
+  .core-guide .vp-doc th:first-child { width: 38%; }
+  .core-guide .vp-doc .language-http pre code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+}

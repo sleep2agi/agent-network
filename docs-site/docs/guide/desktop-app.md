@@ -15,7 +15,21 @@ description: 在桌面端创建本地工作区或登录团队 Hub，连接项目
 
 以后可以在「设置 → 账号与 Hub」切换账号。桌面端需要同时处理两个工作区时，从账号行打开新窗口。切换账号后，先核对当前 Hub 和网络。
 
+### 保存首次登录密码 {#local-password}
+
+从[桌面版 0.2.836](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.836) 起，首次创建本地账号后，弹窗会显示初始密码和本机连接地址。关闭后不再重复显示。请先把密码保存到密码管理器，避免截屏分享。
+
+要[在手机上继续](#dashboard-shells)，请填写手机可以访问的 Hub 地址。回环地址只会指向当前设备。错过弹窗时先核对账号和 Hub，再由该 Hub 的管理员[处理密码重置](/guide/upgrade#forgot-password)。
+
+还没创建节点时可以打开 [AI 助手](/guide/ai-assistant)。附件发送失败时请查看[上传限制](/guide/secrets#attachments)。
+
 ## 发出第一条消息 {#聊天与文件}
+
+<figure class="guide-shot">
+  <a class="shot-light" href="/network/chat-light.webp" target="_blank" rel="noopener"><img src="/network/chat-light.webp" alt="桌面端选中节点后的对话界面 · 查看原图" width="2880" height="1800" loading="lazy" decoding="async"></a>
+  <a class="shot-dark" href="/network/chat-dark.webp" target="_blank" rel="noopener"><img src="/network/chat-dark.webp" alt="桌面端选中节点后的对话界面 · 查看原图" width="2880" height="1800" loading="lazy" decoding="async"></a>
+  <figcaption>在左侧选择节点，在会话下方的输入框里发消息。点击图片可查看原图。</figcaption>
+</figure>
 
 打开一个在线节点的会话，发出这条任务。
 

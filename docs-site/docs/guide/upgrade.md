@@ -9,10 +9,16 @@ Agent Network 有两个 npm 发布通道：
 
 | 通道 | 装法 | 适合 |
 |---|---|---|
-| `latest`（稳定） | `anet upgrade` 或 `npm install -g @sleep2agi/agent-network` | 大多数用户 |
+| `latest`（稳定） | `anet upgrade --channel latest` 或 `npm install -g @sleep2agi/agent-network` | 大多数用户 |
 | `preview` | `anet upgrade --channel preview` 或 `npm install -g @sleep2agi/agent-network@preview` | 想提前试新功能 |
 
-切回稳定通道：`anet upgrade --channel latest`。查通道此刻指向哪个版本：`npm view @sleep2agi/agent-network dist-tags`（`agent-node`、`commhub-server` 同理）。
+切回默认通道请运行 `anet upgrade --channel latest`。版本号后缀无法单独确定发布通道。可将[版本快照](/guide/support-matrix#release-channels)与下列命令返回的实时标签对照。
+
+```bash
+npm view @sleep2agi/agent-network dist-tags
+npm view @sleep2agi/agent-node dist-tags
+npm view @sleep2agi/commhub-server dist-tags
+```
 
 版本号怎么读：
 
@@ -43,10 +49,11 @@ anet upgrade --dry-run
 `--dry-run` 只解析目标版本并打印动作，不安装任何包。默认沿用当前 CLI 的发布通道；
 只有明确要切换时才加 `--channel latest` 或 `--channel preview`。
 
-当前通道按已装 anet 版本与 npm dist-tags 比对得出（`latest` 本身也是 `-preview.N` 形式的版本号，
-所以不能只看版本号后缀）：等于 `latest` 指向的版本或是正式版 → `latest`；等于 `preview` 指向的版本、
-或比 `latest` 更新 → `preview`；比 `latest` 旧 → 留在 `latest`。版本号无法解析、或是预发布版本却查不到 dist-tags
-时，`anet upgrade` 直接拒绝并提示用 `--channel` 指定，不会替你猜。开始安装前会打印
+未指定通道时，CLI 先将已装版本与 npm 标签逐一精确比对，先查 `latest`，再查 `preview`。例如，当 `preview` 指向 `2.3.15` 时，即使版本号没有预发布后缀，已装的 `2.3.15` 也会沿用 `preview`。
+
+两个标签都未匹配时，没有预发布后缀的版本选 `latest`。预发布版本只有比 `latest` 更新时才选 `preview`。若已装版本无法解析，或比较时缺少有效的 `latest` 标签，需用 `--channel` 明确指定通道。
+
+开始安装前会打印
 `Channel:` 一行（含判定依据）和 `Will install from the <通道> channel:` 下要装的每个包的确切版本。
 
 ## 2. 停止 Hub 并备份

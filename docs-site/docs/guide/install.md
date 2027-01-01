@@ -10,6 +10,8 @@
 
 需要 **Node.js ≥ 22.13.0** 和 **Bun ≥ 1.2.0**。下面的安装命令已包含 Bun。已安装 `anet` 的用户请先[核对版本和通道](/guide/upgrade#channels)。
 
+**先选通道。** 下文 Windows 步骤使用支持原生 Windows 的 `preview`，macOS 和 Linux 默认安装 `latest`。版本号带有 `-preview.N` 的包也可能属于 `latest`。选包前请核对[通道版本表](/guide/support-matrix#release-channels)。
+
 ## Windows · PowerShell {#windows}
 
 在 Windows 上运行 Codex，无需 Linux、WSL 或 tmux。以下步骤安装预览通道的 CLI 和配套节点。

@@ -1,5 +1,14 @@
 # Changelog
 
+## 31 December 2026 · Desktop 0.2.842 and npm preview {#releases-2026-12-31}
+
+- **Hub 0.9.24** adds editing of member nicknames by the member or a network owner or admin, plus [personal grants for private nodes](/en/guide/secrets). Cross-Hub federation is off by default.
+- **CLI 2.3.15** pairs with node **2.5.15**. The node adds stricter checks for the working directory’s `.env` with native OpenCode V2 providers and recovery for the private service. Check the [CLI pairing](/en/guide/support-matrix#release-channels) before upgrading.
+- [Desktop 0.2.842](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.842) supports member nickname editing with Hub 0.9.24. Older Hubs may require an upgrade. The mobile client also lists people under Settings → Organization and members.
+- [0.2.839](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.839) added the [floating AI assistant](/en/guide/ai-assistant). Toggle it under Settings → Appearance. Starting with [0.2.836](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.836), desktop shows the [initial password](/en/guide/desktop-app#local-password) once when you create a local account.
+- **CLI 2.3.14 and node 2.5.14** on npm `preview` include Codex sign-in recovery fixes. [OpenCode V2 co-presence nodes](/en/guide/opencode#deferred-model) can start before you select a model. Choose a provider and model before starting a conversation.
+- **Hub 0.9.23** on npm `preview` adds [data export and import previews](/en/guide/hub-migration) and Pi runtime support. See the [channel table](/en/guide/support-matrix#release-channels) for the separate `latest` versions.
+
 ## Unreleased · Handle unstarted subtasks from the progress view {#delegated-queue-actions}
 
 Open the original task you sent to see which subtasks you can act on. When the Hub confirms that work never started and the task is still valid, supported clients can offer a retry with the same recipient or a transfer to another idle member. A waiting task can only be transferred when the Hub explicitly allows it. The Hub checks the request again at confirmation to avoid dispatching work twice.

@@ -6,6 +6,8 @@ pageClass: api-reference
 
 本页是 [REST API 参考](/api/rest) 的一部分：Token、网络成员、文件、节点改名、调试与 Legacy 端点。基础约定（地址、认证、错误格式）见[总览](/api/rest)。
 
+使用 `POST /api/hub/export` 和 `POST /api/hub/import` 前，请查看[迁移 Hub 数据](/guide/hub-migration)中的权限、请求格式与预演步骤。
+
 ## Token 管理端点
 
 **需要用户令牌。** 节点令牌不能列出、签发或撤销令牌，返回 403 `user_token_required`。

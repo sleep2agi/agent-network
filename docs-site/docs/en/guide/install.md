@@ -10,6 +10,8 @@ To run a node yourself, [ask an agent to set it up](/en/guide/getting-started#ai
 
 You need **Node.js ≥ 22.13.0** and **Bun ≥ 1.2.0**. The install commands below include Bun. If you have `anet` installed, [check your release channel](/en/guide/upgrade#channels) first.
 
+**Choose a channel first.** The Windows instructions use `preview` for native Windows support. The macOS and Linux commands use `latest` by default. A version ending in `-preview.N` can still be on `latest`. Check the [channel table](/en/guide/support-matrix#release-channels) before choosing a package.
+
 ## Windows · PowerShell {#windows}
 
 You can run Codex on Windows without Linux, WSL or tmux. These steps install the preview CLI and its matching node package.

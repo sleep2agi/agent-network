@@ -7,6 +7,8 @@ import fallback from '../public/desktop/update/fallback.json'
 // Both languages use the same verified links, including when the API is down.
 let downloadSnapshot: ReturnType<typeof checkDownloadMirrors> | undefined
 
+const editPattern = 'https://github.com/sleep2agi/agent-network/edit/main/docs-site/docs/:path'
+
 export default withMermaid(defineConfig({
   title: 'Agent Network',
   description: '本地优先的多 Agent 协作平台 — Apache 2.0 开源，自部署，纯本机',
@@ -113,6 +115,8 @@ export default withMermaid(defineConfig({
       label: '简体中文',
       lang: 'zh-CN',
       themeConfig: {
+        editLink: { pattern: editPattern, text: '在 GitHub 上编辑此页' },
+        lastUpdated: { text: '更新于' },
         outline: { label: '本页目录' },
         docFooter: { prev: '上一篇', next: '下一篇' },
         sidebarMenuLabel: '文档导航',
@@ -155,6 +159,7 @@ export default withMermaid(defineConfig({
             collapsed: false,
             items: [
               { text: '桌面与手机客户端', link: '/guide/desktop-app' },
+              { text: '应用内 AI 助手', link: '/guide/ai-assistant' },
               { text: '任务', link: '/guide/tasks' },
               { text: '定时任务', link: '/guide/schedules' },
             ]
@@ -181,6 +186,7 @@ export default withMermaid(defineConfig({
               { text: '云上搭 Hub · 阿里云 / 腾讯云', link: '/deploy/cloud-hub' },
               { text: '干净服务器从零部署', link: '/deploy/clean-server' },
               { text: '远程机器：anet daemon', link: '/deploy/daemon' },
+              { text: '迁移 Hub 数据', link: '/guide/hub-migration' },
               { text: '让 Hub 常驻', link: '/deploy/keep-alive' },
               { text: '生产部署 / 公网部署安全', link: '/deploy/production' },
             ]
@@ -191,6 +197,7 @@ export default withMermaid(defineConfig({
             items: [
               { text: '账号、Token 与角色', link: '/guide/account-system' },
               { text: '多用户与权限', link: '/guide/multi-user' },
+              { text: '密钥与附件权限', link: '/guide/secrets' },
               { text: '网络隔离', link: '/concepts/networks' },
               { text: '安全设计', link: '/concepts/security' },
               { text: '升级与发布通道', link: '/guide/upgrade' },
@@ -221,6 +228,8 @@ export default withMermaid(defineConfig({
       lang: 'en-US',
       description: 'Local-first Multi-Agent Collaboration — Apache 2.0 open source, self-hosted',
       themeConfig: {
+        editLink: { pattern: editPattern, text: 'Edit this page on GitHub' },
+        lastUpdated: { text: 'Updated' },
         nav: [
           { text: 'Interactive Tour', link: '/en/tour' },
           { text: 'Download', link: '/en/download' },
@@ -257,6 +266,7 @@ export default withMermaid(defineConfig({
             collapsed: false,
             items: [
               { text: 'Desktop & Mobile Clients', link: '/en/guide/desktop-app' },
+              { text: 'In-app AI Assistant', link: '/en/guide/ai-assistant' },
               { text: 'Tasks', link: '/en/guide/tasks' },
               { text: 'Schedules', link: '/en/guide/schedules' },
             ]
@@ -283,6 +293,7 @@ export default withMermaid(defineConfig({
               { text: 'Hub on Alibaba or Tencent Cloud', link: '/en/deploy/cloud-hub' },
               { text: 'Fresh Server From Scratch', link: '/en/deploy/clean-server' },
               { text: 'Remote Machines: anet daemon', link: '/en/deploy/daemon' },
+              { text: 'Migrate Hub Data', link: '/en/guide/hub-migration' },
               { text: 'Keeping the Hub Running', link: '/en/deploy/keep-alive' },
               { text: 'Production / Public Internet', link: '/en/deploy/production' },
             ]
@@ -293,6 +304,7 @@ export default withMermaid(defineConfig({
             items: [
               { text: 'Accounts, Tokens & Roles', link: '/en/guide/account-system' },
               { text: 'Multi-user and permissions', link: '/en/guide/multi-user' },
+              { text: 'Secrets and Attachments', link: '/en/guide/secrets' },
               { text: 'Network Isolation', link: '/en/concepts/networks' },
               { text: 'Security Design', link: '/en/concepts/security' },
               { text: 'Upgrades & Release Channels', link: '/en/guide/upgrade' },
@@ -351,11 +363,6 @@ export default withMermaid(defineConfig({
       },
     },
     footer: { message: 'Powered by Sleep2AGI', copyright: '© 2026 sleep2agi' },
-    editLink: {
-      pattern: 'https://github.com/sleep2agi/agent-network/edit/main/docs-site/docs/:path',
-      text: '在 GitHub 上编辑此页 / Edit this page on GitHub',
-    },
-    lastUpdated: { text: '更新于 / Updated' },
   },
   mermaid: {},
   lastUpdated: true,

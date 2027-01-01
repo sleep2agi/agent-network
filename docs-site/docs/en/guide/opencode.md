@@ -34,7 +34,7 @@ opencode --version
 
 Look for `2.0.22`. The updated `PATH` applies to this shell and its children. When creating through a daemon, check the version visible to that service separately.
 
-The model and provider must already be in OpenCode's config on this machine. anet does not invent a preset:
+For the CLI creation example below, first configure the model and provider on this machine. If your existing node is waiting for a model, follow [select a model after startup](#deferred-model).
 
 - global `~/.config/opencode/opencode.json`
 - project `opencode.json`, or `.opencode/opencode.json` (later files override earlier ones; `.opencode` overrides the direct file in the same directory)
@@ -120,6 +120,22 @@ Omitting the generation stays on V1. A V2 binary on `PATH` does not flip that cr
 After detecting the CLI, check local configuration, server connectivity and model authorization. If the host reports `unknown`, inspect the check details first. `update_node_config` cannot change the generation, mode or local tool consent.
 
 On Linux, the daemon treats a co-presence start as finished only after it sees this round's launch evidence (`opencode-launch-health.json` for bridge / serve / TUI). A Hub registration `succeeded`, or the launcher's own exit 0, is not health by itself. That evidence path is not accepted on other platforms.
+
+## Select a model after startup {#deferred-model}
+
+Starting with node 2.5.14, a V2 co-presence node running its own local service can come online as `idle` without an initial model. The node waits to open a conversation until it has a valid model. Keep the explicit model in the CLI and daemon creation examples above.
+
+1. Confirm the node uses V2 co-presence and its service is running. The native Windows path still requires an existing shared service.
+2. Open the node’s model panel, bind an authorized provider and request its catalog. Select the exact `provider/model` entry and wait for the node to apply it.
+3. Send “Reply only with connected” and check for a reply. If the catalog loads but the request fails, check account access and quota before switching models.
+
+<figure class="guide-shot">
+  <a class="shot-light" href="/network/providers-light.webp" target="_blank" rel="noopener"><img src="/network/providers-light.webp" alt="OpenCode V2 provider picker · Open full size" width="2880" height="1800" loading="lazy" decoding="async"></a>
+  <a class="shot-dark" href="/network/providers-dark.webp" target="_blank" rel="noopener"><img src="/network/providers-dark.webp" alt="OpenCode V2 provider picker · Open full size" width="2880" height="1800" loading="lazy" decoding="async"></a>
+  <figcaption>In this Chinese interface, 搜索 filters providers and 已连接 marks a connected provider. Select a provider to see its models.</figcaption>
+</figure>
+
+Node 2.5.15 checks that the working directory’s `.env` for native provider setup has mode `0600`. Check the file owner and permissions without printing its contents. Follow [the CLI pairing](/en/guide/support-matrix#release-channels) before updating the node.
 
 ## Model catalog {#catalog}
 

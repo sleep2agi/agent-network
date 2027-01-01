@@ -4,6 +4,14 @@
 
 完整命令见 [CLI 参考](/guide/cli)，部署问题见[生产部署](/deploy/production)，runtime 专属问题见 [Runtime 对比](/guide/runtimes)。
 
+## 按现象快速定位 {#quick-checks}
+
+- **首次登录**　[错过初始密码](/guide/desktop-app#local-password) · [手机连不上 Hub](/guide/desktop-app#dashboard-shells)
+- **AI 助手**　[找不到悬浮球或模型不回答](/guide/ai-assistant#assistant-help)
+- **运行时**　[CLI 和节点版本不匹配](/guide/support-matrix#release-channels) · [OpenCode 空闲但未选模型](/guide/opencode#deferred-model) · [Pi 追问接不上文](/guide/runtimes#pi-check)
+- **权限**　[无权访问密钥](/guide/secrets#access) · [附件被拦截](/guide/secrets#attachments)
+- **迁移**　[核对导入预演](/guide/hub-migration#preview) · [校验失败或 HTTP 413](/guide/hub-migration#verification)
+
 ## 先收集最小诊断
 
 在出问题的机器和项目目录运行：

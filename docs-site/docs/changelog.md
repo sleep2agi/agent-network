@@ -1,5 +1,14 @@
 # 更新日志
 
+## 2026 年 12 月 31 日 · 桌面版 0.2.842 与 npm 预览通道 {#releases-2026-12-31}
+
+- **Hub 0.9.24** 支持本人、网络 owner 或 admin 编辑成员昵称，新增[个人密钥与私有节点授权](/guide/secrets)。跨 Hub 联邦通信默认关闭。
+- **CLI 2.3.15** 与**节点 2.5.15** 配对发布。新版节点 加强 OpenCode V2 原生服务商的工作目录 `.env` 检查和私有服务故障恢复。升级前先核对 [CLI 配对](/guide/support-matrix#release-channels)。
+- [桌面版 0.2.842](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.842) 配合 Hub 0.9.24 支持编辑成员昵称。旧版 Hub 可能需要升级。手机端也可在「设置 → 组织与成员」查看人类成员。
+- [0.2.839](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.839) 新增[应用内 AI 助手](/guide/ai-assistant)，可在「设置 → 外观」开关悬浮球。从 [0.2.836](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.836) 起，桌面端首次创建本地账号后会一次性显示[初始密码](/guide/desktop-app#local-password)。
+- **CLI 2.3.14 与节点 2.5.14** 已在 npm `preview` 通道配对发布，修复了 Codex 登录恢复问题。[OpenCode V2 共存节点](/guide/opencode#deferred-model)可以先启动，再绑定服务商并选择模型，开始对话前需完成配置。
+- **Hub 0.9.23** 在 npm `preview` 通道新增[数据导出、导入预演](/guide/hub-migration)和 Pi 运行时支持。默认通道 `latest` 的版本请查[通道版本表](/guide/support-matrix#release-channels)。
+
 ## 未发布 · 在任务进度里处理尚未开工的分工 {#delegated-queue-actions}
 
 打开你发起的主任务，查看每项分工。Hub 确认子任务未开工且仍在有效期内时，支持此功能的界面会显示可用操作。你可以让原接收人重试，或在允许转交时另选一位空闲成员。等待中的任务只有在 Hub 明确允许时才能转交。确认时系统会再检查一次，已经开始或处理过的任务不会重复派发。

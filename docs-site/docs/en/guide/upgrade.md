@@ -10,10 +10,16 @@ Agent Network ships on two npm channels:
 
 | Channel | Install | For |
 |---|---|---|
-| `latest` (stable) | `anet upgrade` or `npm install -g @sleep2agi/agent-network` | most users |
+| `latest` (stable) | `anet upgrade --channel latest` or `npm install -g @sleep2agi/agent-network` | most users |
 | `preview` | `anet upgrade --channel preview` or `npm install -g @sleep2agi/agent-network@preview` | trying new features early |
 
-Switch back to stable with `anet upgrade --channel latest`. To see which version a channel points to right now: `npm view @sleep2agi/agent-network dist-tags` (same for `agent-node` and `commhub-server`).
+Use `anet upgrade --channel latest` to switch back to the default channel. Check the [dated release table](/en/guide/support-matrix#release-channels) against the live tags below. A version suffix alone cannot identify the channel.
+
+```bash
+npm view @sleep2agi/agent-network dist-tags
+npm view @sleep2agi/agent-node dist-tags
+npm view @sleep2agi/commhub-server dist-tags
+```
 
 Reading version numbers:
 
@@ -46,13 +52,11 @@ anet upgrade --dry-run
 current CLI channel is kept by default. Use `--channel latest` or
 `--channel preview` only when you intentionally want to switch channels.
 
-The current channel is decided by comparing the installed anet version with the
-npm dist-tags (the `latest` build itself carries a `-preview.N` version, so the
-suffix alone says nothing): equal to the `latest` version or a stable release →
-`latest`; equal to the `preview` version or newer than `latest` → `preview`;
-older than `latest` → stays on `latest`. If the installed version cannot be
-parsed, or it is a prerelease and the dist-tags cannot be fetched, `anet upgrade` refuses and asks you to
-pass `--channel` instead of guessing. Before installing it prints a `Channel:`
+Without an explicit channel, the CLI first looks for an exact match with the npm tags, checking `latest` before `preview`. For example, while the `preview` tag points to `2.3.15`, that version selects `preview` even though it has no prerelease suffix.
+
+If neither tag matches, a version without a prerelease suffix selects `latest`. An unmatched prerelease selects `preview` only if it is newer than `latest`. If the installed version is invalid or the comparison requires a missing or invalid `latest` tag, specify `--channel` explicitly.
+
+Before installing it prints a `Channel:`
 line (with the reason) and, under `Will install from the <channel> channel:`, the
 exact version of every package it will install.
 

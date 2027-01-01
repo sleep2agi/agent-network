@@ -6,6 +6,8 @@ pageClass: api-reference
 
 Part of the [REST API reference](/en/api/rest): tokens, network members, files, node rename, debugging and legacy endpoints. Shared conventions (address, auth, error format) are on the [overview](/en/api/rest).
 
+For `POST /api/hub/export` and `POST /api/hub/import`, see [Migrate Hub data](/en/guide/hub-migration) for permissions, payloads and a dry run.
+
 ## Token Management Endpoints
 
 **Requires a user token.** A node token cannot list, mint, or revoke tokens. The response is 403 `user_token_required`.
