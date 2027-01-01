@@ -1,7 +1,7 @@
 import { db, hashPassword, logAudit } from "./db.js";
 import { resolveToken, validatePasswordStrength } from "./auth.js";
 import { closeAllUserStreams } from "./push.js";
-import { encryptSecret, VaultError } from "./vault.js";
+import { encryptSecret, getVaultMasterKey, VaultError } from "./vault.js";
 
 type Mode = "open" | "approval" | "closed";
 type Provider = {
@@ -160,4 +160,28 @@ export async function adminAuth(req: Request, token: string, match: RegExpMatchA
   } catch (error) {
     return respond(error instanceof VaultError ? failure("vault_unavailable", 503) : failure("admin_auth_failed", 500));
   }
+}
+
+// Server-only snapshot. Never return this object through a public endpoint.
+export function oauthSettings(name: "github" | "feishu") {
+  try {
+    const config = readSettings()[name];
+    const callback = config.callback_url;
+    if (config.enabled !== true || typeof config.id !== "string" || !/^[A-Za-z0-9_.-]{1,256}$/.test(config.id) ||
+        !config.sealed || !clean(callback, 2048) || !validCallback(callback) || /[*?]/.test(callback) ||
+        !callback.endsWith(`/api/auth/${name}/callback`) ||
+        new URL(callback).pathname !== `/api/auth/${name}/callback` ||
+        (name === "feishu" && config.domain !== "feishu" && config.domain !== "lark")) return null;
+    const { ciphertext, iv, tag } = config.sealed;
+    if (![ciphertext, iv, tag].every(v => typeof v === "string" && v && Buffer.from(v, "base64").toString("base64") === v)
+        || Buffer.from(iv, "base64").length !== 12 || Buffer.from(tag, "base64").length !== 16) return null;
+    const key = process.env.ANET_HUB_SECRET_VAULT_KEY;
+    if (!key || !/^[a-f0-9]{64}$/i.test(key) || !getVaultMasterKey().equals(Buffer.from(key, "hex"))) return null;
+    return { id: config.id, callback, domain: config.domain, sealed: config.sealed };
+  } catch { return null; }
+}
+
+export function configuredFeishuDomain() {
+  try { return readSettings().feishu.domain === "lark" ? "lark" : "feishu"; }
+  catch { return "feishu"; }
 }

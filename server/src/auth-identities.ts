@@ -4,7 +4,7 @@ import type { DbAdapter } from "./db-adapter.js";
 
 export const USER_IDENTITIES_TABLE_NAME = "user_identities", DEFAULT_AUTH_CODE_TTL_MS = 60_000;
 export const DEFAULT_PHONE_OTP_REGIONS = ["+86", "+1", "+852", "+65"] as const;
-export type ExternalAuthProvider = "google" | "phone";
+export type ExternalAuthProvider = "google" | "phone" | "github" | "feishu";
 export interface UserIdentityRow { id: string; user_id: string; provider: ExternalAuthProvider; provider_sub: string; email_or_phone_masked: string | null; created_at: string; }
 export interface AuthProvidersCapability { password: true; google: { enabled: boolean; authorize_path: "/api/auth/google/start" }; phone_otp: { enabled: boolean; regions: string[] }; }
 export interface AuthCodePayload { userId: string; networkId: string; token: string; provider: ExternalAuthProvider; isNewUser?: boolean; }

@@ -5,7 +5,8 @@ import { createHash, randomBytes } from "node:crypto";
 import type { DbAdapter } from "./db-adapter.js";
 import { generateId, hashPassword, hashToken } from "./db.js";
 import { normalizePeerIp } from "./auth_login_guard.js";
-import { registrationMode } from "./admin-auth-settings.js";
+import { createSocialOAuth } from "./auth-github-feishu.js";
+import { configuredFeishuDomain, oauthSettings, registrationMode } from "./admin-auth-settings.js";
 import { resolveToken, createPersonalNetwork, preferredNetworkId, isAnetClientLabel, issueUserToken, type UserTokenKind } from "./auth.js";
 import { isCloudMode, verifyCloudTurnstile } from "./cloud-onboarding.js";
 import {
@@ -179,6 +180,7 @@ function isUniqueConstraintError(err: unknown): boolean {
 }
 
 function makeUsername(provider: ExternalAuthProvider, seed: string): string {
+  if (provider === "github" || provider === "feishu") return provider + "_" + randomBytes(10).toString("hex");
   const base = provider === "google"
     ? seed.split("@")[0]!.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 14) || "user"
     : seed.replace(/\D/g, "").slice(-4) || "user";
@@ -196,7 +198,7 @@ function findOrProvisionExternalUser(input: {
 }): ProvisionResult {
   const { db, provider, providerSub, contact, email, displayName, client } = input;
   const env = input.env ?? process.env;
-  const tokenName = provider === "google" ? "google-login" : "phone-login";
+  const tokenName = provider + "-login";
 
   const loginExisting = (userId: string): ProvisionResult => {
     const account = db.get<{ status: string }>("SELECT status FROM users WHERE user_id = ?1", userId);
@@ -233,6 +235,9 @@ function findOrProvisionExternalUser(input: {
         if (!netQuota.ok) throw new TenantQuotaError(publicQuotaErrorBody(netQuota), netQuota);
       }
       const networkId = createPersonalNetwork(db, userId, username);
+      if ((provider === "github" || provider === "feishu") && role !== "admin") {
+        db.run("UPDATE network_members SET role = 'member', agent_access = 'granted', task_access = 'scoped' WHERE user_id = ?1 AND network_id = ?2", [userId, networkId]);
+      }
       const bound = bindUserIdentity(db, { userId, provider, providerSub, contact });
       if (!bound.ok) throw new Error("identity_already_bound");
       if (pending) return { ok: false, status: 403, body: { ok: false, error: "account_pending_approval" } };
@@ -262,6 +267,7 @@ export interface ExternalAuthRouterDeps {
   registrationClosed: () => boolean;
   logAudit?: (userId: string | null, username: string | null, action: string, targetType: string, targetId?: string, detail?: string, ip?: string) => void;
   env?: NodeJS.ProcessEnv;
+  socialFetcher?: typeof fetch;
   googleFetcher?: typeof fetch;
   verifyGoogleIdToken?: GoogleIdTokenVerifier;
   smsSender?: SmsSender;
@@ -270,6 +276,7 @@ export interface ExternalAuthRouterDeps {
 export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
   const envOf = () => deps.env ?? process.env;
   const authCodeStore = createAuthCodeStore();
+  const social = createSocialOAuth(deps.socialFetcher);
   const stateRedirects = new Map<string, { origin: string; redirectUri: string; expiresAt: number }>();
 
   const envWithRedirectOrigin = (): Record<string, string | undefined> => {
@@ -301,21 +308,61 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
 
     if (url.pathname === "/api/auth/providers" && req.method === "GET") {
       const cap = getAuthProvidersCapability(env);
+      const github = { enabled: !!oauthSettings("github"), authorize_path: "/api/auth/github/start" };
+      const feishu = { enabled: !!oauthSettings("feishu"), authorize_path: "/api/auth/feishu/start", domain: configuredFeishuDomain() };
       return Response.json({
         ok: true,
         registration_mode: registrationMode(),
-        // PR2 will enable discovery only when the corresponding callbacks exist.
-        github: { enabled: false }, feishu: { enabled: false },
+        github, feishu,
         providers: [
           { id: "password", enabled: cap.password },
           { id: "google", enabled: cap.google.enabled, auth_url: cap.google.authorize_path },
           { id: "phone_otp", enabled: cap.phone_otp.enabled },
+          { id: "github", enabled: github.enabled, auth_url: github.authorize_path },
+          { id: "feishu", enabled: feishu.enabled, auth_url: feishu.authorize_path },
         ],
         password: cap.password,
         google: cap.google.enabled,
         phone_otp: cap.phone_otp.enabled,
         allowed_regions: cap.phone_otp.regions,
       }, { status: 200, headers: NO_STORE_PUBLIC });
+    }
+
+    const route = url.pathname.match(/^\/api\/auth\/(github|feishu)\/(start|callback)$/);
+    if (route && req.method === "GET") {
+      const provider = route[1] as "github" | "feishu";
+      if (route[2] === "start") return social.start(provider, url, hubOrigin => {
+        // Anchor same-origin to the configured public callback, never a client-supplied Host.
+        const allowed = new Set([hubOrigin, DEFAULT_GOOGLE_ALLOWED_ORIGIN]);
+        for (const list of [env.GOOGLE_OAUTH_ALLOWED_ORIGINS, env.COMMHUB_CORS_ORIGINS]) {
+          for (const raw of (list ?? "").split(",")) {
+            const origin = parseStrictOrigin(raw);
+            if (origin && !origin.includes("*")) allowed.add(origin);
+          }
+        }
+        const q = url.searchParams;
+        if (q.getAll("redirect_uri").length + q.getAll("origin").length > 1 || q.getAll("next").length > 1) return null;
+        const raw = q.get("redirect_uri") ?? (q.has("origin") ? q.get("origin") + "/login" : hubOrigin + "/login");
+        const parsed = parseAllowedClientRedirectUri(raw, allowed);
+        return parsed?.redirectUri === raw ? raw : null;
+      });
+      const verified = await social.callback(provider, req, url);
+      if (verified instanceof Response) return verified;
+      // Provider emails, names and login handles are neither principals nor trusted profile data.
+      try {
+        const result = findOrProvisionExternalUser({
+          db: deps.db, provider, providerSub: verified.providerSub, contact: "", email: null, displayName: "",
+          registrationClosed: deps.registrationClosed, client: { userAgent: req.headers.get("user-agent") }, env,
+        });
+        if (!result.ok) return jsonNoStore(result.body, result.status);
+        const userId = result.user.user_id;
+        deps.logAudit?.(userId, null, provider + (result.isNewUser ? "_register" : "_login"), "user", userId);
+        const issued = authCodeStore.issue({ userId, networkId: result.networkId, token: result.token, provider, isNewUser: result.isNewUser });
+        const target = new URL(verified.redirect);
+        target.searchParams.set("auth_code", issued.code);
+        target.searchParams.set("next", verified.next);
+        return new Response(null, { status: 302, headers: { ...NO_STORE_PRIVATE, "Referrer-Policy": "no-referrer", Location: target.href } });
+      } catch { return jsonNoStore({ ok: false, error: "oauth_login_failed" }, 500); }
     }
 
     if (url.pathname === "/api/auth/google/start" && req.method === "GET") {
@@ -387,6 +434,13 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
       if (!consumed.ok) return jsonNoStore({ ok: false, error: consumed.error }, 401);
       const loaded = loadUserAndDefaultNetwork(deps.db, consumed.payload.userId);
       if (!loaded || !resolveToken(consumed.payload.token)) return jsonNoStore({ ok: false, error: "invalid_or_expired_auth_code" }, 401);
+      if (consumed.payload.provider === "github" || consumed.payload.provider === "feishu") {
+        if (consumed.payload.isNewUser && loaded.user.role !== "admin" && registrationMode() !== "open") {
+          deps.db.run("DELETE FROM api_tokens WHERE token_hash = ?1", [hashToken(consumed.payload.token)]);
+          return jsonNoStore({ ok: false, error: "registration_policy_changed" }, 403);
+        }
+        loaded.user.email = null;
+      }
       if (isTenantQuotasEnabled(env)) {
         const frz = checkNetworkNotFrozen(deps.db, consumed.payload.networkId, env);
         if (!frz.ok) {

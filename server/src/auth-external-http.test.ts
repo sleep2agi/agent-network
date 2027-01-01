@@ -131,11 +131,15 @@ describe("#6949 PR-B — /api/auth/providers & default-OFF zero regression", () 
     expect(prov.headers.get("cache-control")).toContain("no-store");
     expect(prov.json).toEqual({
       ok: true,
-      registration_mode: "open", github: { enabled: false }, feishu: { enabled: false },
+      registration_mode: "open",
+      github: { enabled: false, authorize_path: "/api/auth/github/start" },
+      feishu: { enabled: false, authorize_path: "/api/auth/feishu/start", domain: "feishu" },
       providers: [
         { id: "password", enabled: true },
         { id: "google", enabled: false, auth_url: "/api/auth/google/start" },
         { id: "phone_otp", enabled: false },
+        { id: "github", enabled: false, auth_url: "/api/auth/github/start" },
+        { id: "feishu", enabled: false, auth_url: "/api/auth/feishu/start" },
       ],
       password: true,
       google: false,
@@ -185,6 +189,8 @@ describe("#6949 PR-B — /api/auth/providers & default-OFF zero regression", () 
       { id: "password", enabled: true },
       { id: "google", enabled: true, auth_url: "/api/auth/google/start" },
       { id: "phone_otp", enabled: true },
+      { id: "github", enabled: false, auth_url: "/api/auth/github/start" },
+      { id: "feishu", enabled: false, auth_url: "/api/auth/feishu/start" },
     ]);
     expect(prov.json.password).toBe(true);
     expect(prov.json.google).toBe(true);
