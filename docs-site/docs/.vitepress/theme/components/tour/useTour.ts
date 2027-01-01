@@ -1,14 +1,35 @@
-import { computed, onUnmounted, reactive, ref } from 'vue'
+import { computed, h, onUnmounted, reactive, ref } from 'vue'
 import {
   HOSTS, MOBILE_TABS, READ_ONLY_CHECK, STARTERS, TOOLS, exampleAgents, nameError, sampleReply, suggestName, wizardSteps,
   type Act, type Agent, type DeviceFrame, type HostId, type Runtime, type Tab, type TourLang, type Translate, type Turn, type WizardStep,
 } from './tourData'
+
+// One same-origin sprite, using the client’s Ionicons and runtime marks.
+export function TourIcon({ name, size = 20 }: { name: string, size?: number }) {
+  return h('svg', { width: size, height: size, fill: 'currentColor', 'aria-hidden': 'true', class: ['glyph', 'glyph-' + name] },
+    [h('use', { href: '/network/client-icons.svg#' + name })])
+}
+
+// AliasAvatar uses a different hash for the ring than for the portrait.
+export function avatarRing(alias: string) {
+  let hash = 0
+  for (let i = 0; i < alias.length; i++) hash = (hash * 31 + alias.charCodeAt(i)) >>> 0
+  return 'hsl(' + [180, 200, 220, 270, 300, 330, 30, 90][hash % 8] + ' 60% 45%)'
+}
 
 type CreateStep = 'quick' | 'server' | WizardStep | 'creating' | 'done'
 type Goal = 'add' | 'chat' | 'forward' | 'recipient' | 'download'
 
 export function useTour(lang: TourLang, embedded: boolean) {
   const t: Translate = (zh, en) => lang === 'zh' ? zh : en
+  const notice = ref('')
+  let hideNotice: ReturnType<typeof setTimeout>
+  function explain(label: string) {
+    clearTimeout(hideNotice)
+    notice.value = label + t(' · 请在客户端使用此功能。演示不会连接你的设备。', ' · Available in the app. This demo never connects to your device.')
+    hideNotice = setTimeout(() => { notice.value = '' }, 3500)
+  }
+  onUnmounted(() => clearTimeout(hideNotice))
   const guided = ref(!embedded)
   const frame = ref<DeviceFrame>('desktop')
   const mobile = computed(() => frame.value === 'mobile')
@@ -51,6 +72,7 @@ export function useTour(lang: TourLang, embedded: boolean) {
   }
   function replay() {
     cancelTimers()
+    notice.value = ''
     createStep.value = undefined
     agents.value = exampleAgents(lang)
     active.value = agents.value[embedded ? 1 : 0]
@@ -184,7 +206,8 @@ export function useTour(lang: TourLang, embedded: boolean) {
   }
   function enqueue(agent: Agent, prompt: string, forwarded = false) {
     const busy = agent.turns.some(item => item.waiting)
-    agent.turns.push({ prompt, waiting: 'queued', forwarded })
+    const time = new Date().toTimeString().slice(0, 5)
+    agent.turns.push({ prompt, time, waiting: 'queued', forwarded })
     if (!busy) runTurn(agent, agent.turns.at(-1)!)
   }
   function send(readOnly = false) {
@@ -263,7 +286,7 @@ export function useTour(lang: TourLang, embedded: boolean) {
     return active.value.turns.length ? 'composer' : 'starter-chip'
   })
   return reactive({
-    lang, t, guided, frame, mobile, switchFrame, agents, active, list, tab, filter, showingChat,
+    lang, t, explain, notice, guided, frame, mobile, switchFrame, agents, active, list, tab, filter, showingChat,
     showTab, openChat, form, host, models, error, wizard, createStep, selectHost, selectTool,
     openCreate, backCreate, nextCreate, starter, send, menu, picking, search, matches, ignoreReleaseClick, openMenu, closeMenu, forward,
     act, goal, jump, replay, destination, defaultRecipient, latestReply, target,
