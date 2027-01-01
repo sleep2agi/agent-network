@@ -15,6 +15,7 @@ export const BOOLEAN_FLAGS = new Set([
   "--copresence",
   "--dangerously-allow-full-access",
   "--dev-open",
+  "--enterprise",
   "--dry-run",
   "--external-appserver",        // #630
   "--f",

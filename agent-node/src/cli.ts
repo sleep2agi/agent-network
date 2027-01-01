@@ -260,6 +260,7 @@ import { CodexQueueClaims, ProtectedRedeliveries, isProtectedRedelivery, type Qu
 import { extractInboxTaskExpiryMs } from "./runtime/codex-app-server/timeout-env";
 import type { AgentGoal } from "./goals/types";
 import { inspectExplicitDelegation } from "./explicit-delegation";
+import { employeeEnvironment } from "./runtime/enterprise-plan";
 import { maskedEnv } from "./secret-mask";
 import { maskSecretsInText, summarizeHits } from "./outbound-secret-mask";
 import { checkFeishuToolDeny, isFeishuChannelTurn } from "./feishu-tool-deny";
@@ -5691,7 +5692,7 @@ async function processWithClaude(
       keepClaudeAiConnectors: claudeAiConnectorsOptIn(fileConfig?.flags),
     }),
     cwd: process.cwd(),
-    stderr: (data: string) => { if (data.trim()) log(`[stderr] ${data.trim().slice(0, 300)}`); },
+    stderr: (data: string) => { if (data.trim()) log(`[stderr] ${maskSecretsInText(data.trim()).masked.slice(0, 300)}`); },
     hooks: {
       PreToolUse: [{ hooks: [async (input: any) => {
         log(`[tool] ${input.tool_name}(${JSON.stringify(input.tool_input).slice(0, 80)})`);
@@ -5722,6 +5723,9 @@ async function processWithClaude(
   };
   const budget = currentMaxBudget();  // RFC-024 — re-read per think for hot-apply
   Object.assign(options.env, ownedManagedChildEnv());
+  if (fileConfig.enterprisePlan === true) {
+    options.env = await employeeEnvironment(options.env, COMMHUB_URL, AUTH_TOKEN);
+  }
   if (budget > 0) options.maxBudgetUsd = budget;
   // #130 hotfix — intern-s2-preview emits Anthropic-spec `tool_use` content
   // blocks only when biased by a system prompt; the default tool_choice:auto
@@ -5757,6 +5761,7 @@ async function processWithClaude(
   // hint immediately. Heuristic covers Anthropic standard + intern A02xx +
   // common shapes from MiniMax / 小米 / generic OpenAI-compat 401s.
   const remediationHint = (msg: string): string => {
+    if (fileConfig.enterprisePlan === true) return "→ Check anet enterprise status and restart the node after reauthorization";
     const base = (process.env.ANTHROPIC_BASE_URL || "").toLowerCase();
     if (base.includes("intern-ai.org.cn")) return "→ Refresh INTERN_S1_API_KEY at https://chat.intern-ai.org.cn and re-export it";
     if (base.includes("minimax")) return "→ Refresh MiniMax API key at https://platform.minimaxi.com";

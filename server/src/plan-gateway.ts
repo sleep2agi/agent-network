@@ -3,6 +3,8 @@
 // IP-pinned HTTPS upstream proxy (zero real key exposure), SSE usage metering, RPM/concurrency
 // limiting, atomic hold/settle, and HTTP 402 hard cutoff on insufficient balance.
 
+import { isModelAllowedByTier, reserveEmployee, verifyEmployeeLease } from "./plan-employee.js";
+import { vaultGet } from "./vault.js";
 import { randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { request as httpsRequest } from "node:https";
@@ -12,7 +14,7 @@ import { createPinnedProbeLookup, type ProbeResolvedAddress } from "./hub-provid
 import { assertSecureTlsEnv, isForbiddenIp, isLoopbackHost } from "./probe-validate.js";
 import { computeUsageCostMicroUsd, holdCredits, settleHold } from "./plan-ledger.js";
 import { readBoundedJsonBody } from "./plan-rest.js";
-import { isPlanEnabled } from "./plan-schema.js";
+import { isEnterpriseModelEnabled, isPlanEnabled } from "./plan-schema.js";
 import { verifyPlanToken } from "./plan-tokens.js";
 import { redactTokens } from "./redact-tokens.js";
 
@@ -216,12 +218,20 @@ export function accumulateSseUsage(protocol: PlanGatewayProtocol, dataLine: stri
   }
 }
 
-function loadUpstreamConfig(upstreamId: string, env: NodeJS.ProcessEnv): PlanUpstreamConfig | null {
-  const raw = env.ANET_PLAN_UPSTREAMS_JSON;
-  if (!raw) return null;
+type Upstreams = Record<string, Partial<PlanUpstreamConfig> & {vaultKey?:string;networkId?:string}>;
+function upstreams(env: NodeJS.ProcessEnv): Upstreams {
+  try { return JSON.parse(env.ANET_PLAN_UPSTREAMS_JSON || "{}") ?? {}; }
+  catch { return {}; }
+}
+
+function loadUpstreamConfig(upstreamId: string, env: NodeJS.ProcessEnv, networkId: string, employee: boolean): PlanUpstreamConfig | null {
   try {
-    const map = JSON.parse(raw) as Record<string, Partial<PlanUpstreamConfig>>;
-    const cfg = map?.[upstreamId];
+    const cfg = upstreams(env)[upstreamId];
+    // Only the operator can pin the credential source and HTTPS destination.
+    if (cfg?.vaultKey !== undefined) {
+      if (!employee || cfg.networkId !== networkId || typeof cfg.vaultKey !== "string" || !cfg.vaultKey || cfg.apiKey !== undefined) return null;
+      cfg.apiKey = vaultGet(networkId,cfg.vaultKey) ?? "";
+    }
     if (!cfg || typeof cfg.baseUrl !== "string" || !cfg.baseUrl.trim() || typeof cfg.apiKey !== "string" || !cfg.apiKey.trim()) return null;
     return { baseUrl: cfg.baseUrl.trim().replace(/\/+$/, ""), apiKey: cfg.apiKey.trim(), headers: cfg.headers };
   } catch {
@@ -256,17 +266,6 @@ function acquireRateSlot(accountId: string, rpmLimit: number, nowMs: number): { 
   };
 }
 
-function isModelAllowedByTier(allowedModelsJson: string | null | undefined, modelId: string): boolean {
-  if (!allowedModelsJson) return false;
-  try {
-    const list = JSON.parse(allowedModelsJson);
-    if (!Array.isArray(list)) return false;
-    return list.includes("*") || list.includes(modelId);
-  } catch {
-    return false;
-  }
-}
-
 const ROUTE_PROTOCOL: Record<string, PlanGatewayProtocol> = {
   "/api/plan/v1/chat/completions": "openai-chat-completions",
   "/api/plan/v1/responses": "openai-responses",
@@ -282,7 +281,9 @@ export async function handlePlanGatewayRequest(args: {
 
   const protocol: PlanGatewayProtocol | "generic" = ROUTE_PROTOCOL[url.pathname] ?? "generic";
   const rawToken = extractVirtualToken(req);
-  const verified = rawToken ? verifyPlanToken(rawToken, nowMs) : null;
+  const standard = rawToken ? verifyPlanToken(rawToken, nowMs) : null;
+  const employee = !standard && rawToken && isEnterpriseModelEnabled(env) ? verifyEmployeeLease(rawToken, nowMs) : null;
+  const verified = standard ?? employee;
   if (!verified) return gatewayError(protocol, 401, "invalid_api_key", "Invalid, expired, or revoked ANet Plan token");
 
   const acc = db.get<{ tier_id: string; status: string }>("SELECT tier_id, status FROM plan_accounts WHERE account_id = ?1", verified.account_id);
@@ -291,9 +292,15 @@ export async function handlePlanGatewayRequest(args: {
   if (!tier) return gatewayError(protocol, 403, "tier_not_found", "ANet Plan tier configuration is missing");
 
   if (url.pathname === "/api/plan/v1/models" && req.method === "GET") {
-    const rows = db.all<{ model_id: string; protocol: string; max_output_tokens: number | string }>(
-      "SELECT model_id, protocol, max_output_tokens FROM plan_pricing WHERE enabled = 1 ORDER BY model_id",
-    ).filter((r) => isModelAllowedByTier(tier.allowed_models_json, r.model_id));
+    // General Plan credentials cannot discover or use employee-only Vault routes.
+    const providers = upstreams(env);
+    const rows = db.all<{ model_id: string; upstream_id: string; protocol: string; max_output_tokens: number | string }>(
+      "SELECT model_id, upstream_id, protocol, max_output_tokens FROM plan_pricing WHERE enabled = 1 ORDER BY model_id",
+    ).filter((r) => {
+      const cfg = providers[r.upstream_id];
+      if (cfg?.vaultKey !== undefined && (!employee || cfg.networkId !== verified.network_id)) return false;
+      return isModelAllowedByTier(tier.allowed_models_json, r.model_id) && (!employee || employee.models.includes(r.model_id));
+    });
     return Response.json(
       { object: "list", data: rows.map((r) => ({ id: r.model_id, object: "model", owned_by: "anet-plan", protocol: r.protocol, max_output_tokens: Number(r.max_output_tokens) })) },
       { status: 200, headers: NO_STORE },
@@ -310,6 +317,11 @@ export async function handlePlanGatewayRequest(args: {
   const modelId = typeof body.model === "string" ? body.model.trim() : "";
   if (!modelId) return gatewayError(routeProtocol, 400, "invalid_model", "Field 'model' is required");
 
+  if (employee && !employee.models.includes(modelId)) return gatewayError(routeProtocol,403,"model_not_allowed","Model not granted");
+  if (employee && ((body.n !== undefined && body.n !== 1) || (body.max_completion_tokens !== undefined &&
+      (body.max_tokens !== undefined || routeProtocol !== "openai-chat-completions"))))
+    return gatewayError(routeProtocol,400,"invalid_request","Use one completion and one output limit");
+
   const pricing = db.get<{
     model_id: string; upstream_id: string; upstream_model: string; protocol: string;
     input_per_1m_micro_usd: number | string; cached_input_per_1m_micro_usd: number | string;
@@ -320,7 +332,7 @@ export async function handlePlanGatewayRequest(args: {
   if (pricing.protocol !== routeProtocol) return gatewayError(routeProtocol, 400, "protocol_mismatch", `Model '${modelId}' requires protocol '${pricing.protocol}'`);
   if (!isModelAllowedByTier(tier?.allowed_models_json, modelId)) return gatewayError(routeProtocol, 403, "model_not_allowed", `Model '${modelId}' is not enabled on your current plan tier`);
 
-  const upstream = loadUpstreamConfig(pricing.upstream_id, env);
+  const upstream = loadUpstreamConfig(pricing.upstream_id, env, verified.network_id, !!employee);
   if (!upstream) return gatewayError(routeProtocol, 503, "upstream_not_configured", "Upstream provider is not configured");
   const upstreamPath = routeProtocol === "openai-chat-completions" ? "/chat/completions"
     : routeProtocol === "openai-responses" ? "/responses"
@@ -334,15 +346,18 @@ export async function handlePlanGatewayRequest(args: {
   const maxAllowedOut = Math.max(1, Number(pricing.max_output_tokens));
   const rawMaxOut = routeProtocol === "openai-responses" ? body.max_output_tokens : (body.max_completion_tokens ?? body.max_tokens);
   const reqMaxOut = typeof rawMaxOut === "number" && Number.isFinite(rawMaxOut) && rawMaxOut > 0 ? Math.min(Math.floor(rawMaxOut), maxAllowedOut) : Math.min(DEFAULT_MAX_OUT_ESTIMATE, maxAllowedOut);
-  const estInputTokens = Math.max(1, Math.ceil(parsed.bytes / 3.5));
+  // Employee admission uses UTF-8 bytes as a conservative text estimate.
+  const estInputTokens = employee ? parsed.bytes : Math.max(1, Math.ceil(parsed.bytes / 3.5));
   const inRate = Number(pricing.input_per_1m_micro_usd), cacheRate = Number(pricing.cached_input_per_1m_micro_usd), outRate = Number(pricing.output_per_1m_micro_usd);
   const upInRate = Number(pricing.upstream_in_per_1m_micro_usd), upOutRate = Number(pricing.upstream_out_per_1m_micro_usd);
-  const holdMicroUsd = Math.max(1, computeUsageCostMicroUsd({ uncachedInputTokens: estInputTokens, cachedInputTokens: 0, outputTokens: reqMaxOut, inputPer1MMicroUsd: inRate, cachedInputPer1MMicroUsd: 0, outputPer1MMicroUsd: outRate }));
+  const holdMicroUsd = Math.max(1, computeUsageCostMicroUsd({ uncachedInputTokens: estInputTokens, cachedInputTokens: 0, outputTokens: reqMaxOut, inputPer1MMicroUsd: employee ? Math.max(inRate,cacheRate) : inRate, cachedInputPer1MMicroUsd: 0, outputPer1MMicroUsd: outRate }));
 
   const requestId = `pgw_${randomUUID()}`;
-  const hold = holdCredits({ requestId, accountId: verified.account_id, tokenId: verified.token_id, modelId, holdMicroUsd, nowMs });
+  const reservation = {requestId,accountId:verified.account_id,tokenId:verified.token_id,modelId,holdMicroUsd,nowMs};
+  const hold = employee ? reserveEmployee(rawToken,reservation) : holdCredits(reservation);
   if (!hold.ok) {
     rate.release();
+    if (hold.error === "employee_limit") return gatewayError(routeProtocol,402,hold.error,"Monthly employee allowance insufficient");
     if (hold.error === "insufficient_balance" || hold.error === "daily_cap_exceeded") {
       return gatewayError(routeProtocol, 402, "payment_required", `ANet Token Plan ${hold.error}: please top up or upgrade your plan`, {
         anet_code: "anet_plan_insufficient_balance", reason: hold.error,
@@ -353,7 +368,11 @@ export async function handlePlanGatewayRequest(args: {
   }
 
   const forwardPayload: Record<string, unknown> = { ...body, model: pricing.upstream_model };
-  if (typeof rawMaxOut === "number" && rawMaxOut > maxAllowedOut) {
+  if (employee) {
+    const field = routeProtocol === "openai-responses" ? "max_output_tokens"
+      : body.max_completion_tokens !== undefined ? "max_completion_tokens" : "max_tokens";
+    forwardPayload[field] = Math.max(1,reqMaxOut);
+  } else if (typeof rawMaxOut === "number" && rawMaxOut > maxAllowedOut) {
     if (routeProtocol === "openai-responses") forwardPayload.max_output_tokens = maxAllowedOut;
     else if (body.max_completion_tokens !== undefined) forwardPayload.max_completion_tokens = maxAllowedOut;
     else forwardPayload.max_tokens = maxAllowedOut;

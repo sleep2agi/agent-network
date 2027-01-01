@@ -12,6 +12,9 @@ export const PLAN_TABLE_NAMES = [
   "plan_tiers",
   "plan_accounts",
   "plan_tokens",
+  "plan_employee_grants",
+  "plan_employee_keys",
+  "plan_employee_nodes",
   "plan_holds",
   "plan_ledger",
   "plan_pricing",
@@ -21,6 +24,10 @@ export const PLAN_TABLE_NAMES = [
 
 export function isPlanEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.ANET_PLAN_ENABLED === "1";
+}
+
+export function isEnterpriseModelEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isPlanEnabled(env) && env.ANET_ENTERPRISE_MODEL_ENABLED === "1";
 }
 
 export function getPlanPublicBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
@@ -55,11 +62,25 @@ CREATE TABLE IF NOT EXISTS plan_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_plan_tokens_net ON plan_tokens(network_id, status);
 
+CREATE TABLE IF NOT EXISTS plan_employee_grants (
+  network_id TEXT NOT NULL, user_id TEXT NOT NULL, monthly_limit INTEGER NOT NULL,
+  models_json TEXT NOT NULL, PRIMARY KEY(network_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS plan_employee_nodes (
+  network_id TEXT NOT NULL, user_id TEXT NOT NULL, node_id TEXT NOT NULL, parent_id TEXT NOT NULL,
+  PRIMARY KEY(network_id,user_id,node_id,parent_id)
+);
+CREATE TABLE IF NOT EXISTS plan_employee_keys (
+  token_id TEXT PRIMARY KEY, network_id TEXT NOT NULL, user_id TEXT NOT NULL,
+  node_id TEXT NOT NULL, parent_id TEXT NOT NULL UNIQUE, token_hash TEXT UNIQUE, expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plan_employee_keys_user ON plan_employee_keys(network_id,user_id);
 CREATE TABLE IF NOT EXISTS plan_holds (
   request_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, token_id TEXT NOT NULL, model_id TEXT NOT NULL,
   held_promo_micro_usd INTEGER NOT NULL DEFAULT 0, held_paid_micro_usd INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'held', expires_at INTEGER NOT NULL, created_at TEXT NOT NULL, settled_at TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_plan_holds_token_time ON plan_holds(token_id,created_at);
 CREATE INDEX IF NOT EXISTS idx_plan_holds_exp ON plan_holds(status, expires_at);
 
 CREATE TABLE IF NOT EXISTS plan_ledger (

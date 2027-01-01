@@ -105,6 +105,7 @@ export const OUTBOUND_SECRET_PATTERNS: Array<{ kind: string; regex: RegExp }> = 
   // GitHub fine-grained PAT: `github_pat_` + 20+ base62/underscore chars.
   { kind: "github_pat", regex: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g },
   // anet tokens — network / user / admin. Underscore + dash accepted.
+  { kind: "anet_plan", regex: /\banet_plan_[A-Za-z0-9_-]{16,}\b/g },
   { kind: "ntok", regex: /\bntok_[A-Za-z0-9_-]{20,}\b/g },
   { kind: "utok", regex: /\butok_[A-Za-z0-9_-]{20,}\b/g },
   { kind: "atok", regex: /\batok_[A-Za-z0-9_-]{20,}\b/g },
