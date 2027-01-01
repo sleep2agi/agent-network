@@ -15,7 +15,21 @@ Unsure what to do first? Choose a template in [Guided setup](/en/guide/getting-s
 
 Switch accounts under **Settings → Accounts and Hubs**. On desktop, open an account in a new window to work in two workspaces at once. Check the active Hub and network after switching.
 
+### Save the initial password {#local-password}
+
+From [desktop 0.2.836](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.836), a dialog shows the initial password and local address once after a local account is first created. Save the password in a password manager before closing the dialog. Avoid sharing a screenshot.
+
+To [continue on your phone](#dashboard-shells), use a reachable Hub address. A loopback address connects to the device you enter it on. If you missed the dialog, check the account and Hub first. Only the administrator of that Hub should [reset access](/en/guide/upgrade#forgot-password).
+
+Need help before creating a node? Open the [AI assistant](/en/guide/ai-assistant). For an attachment error, check [upload restrictions](/en/guide/secrets#attachments).
+
 ## Send your first message {#chat-and-files}
+
+<figure class="guide-shot">
+  <a class="shot-light" href="/network/chat-light.webp" target="_blank" rel="noopener"><img src="/network/chat-light.webp" alt="Desktop conversation with the selected agent · Open full size" width="2880" height="1800" loading="lazy" decoding="async"></a>
+  <a class="shot-dark" href="/network/chat-dark.webp" target="_blank" rel="noopener"><img src="/network/chat-dark.webp" alt="Desktop conversation with the selected agent · Open full size" width="2880" height="1800" loading="lazy" decoding="async"></a>
+  <figcaption>Select a node on the left. Type in the box below the conversation. Open the image for full size.</figcaption>
+</figure>
 
 Open an online node’s chat and send this request.
 

@@ -2,21 +2,40 @@
 
 **先看任务在哪台机器上执行。** 在 Windows、手机或平板上操作客户端，都可以把任务发到 Hub 中有权使用的远程节点。下面的平台限制取决于运行节点的那台机器。
 
+## 发布通道快照 · 2026 年 12 月 31 日 {#release-channels}
+
+| npm 包 | `latest` | `preview` |
+|---|---|---|
+| CLI · `@sleep2agi/agent-network` | `2.3.0-preview.221` | `2.3.15` |
+| 节点 · `@sleep2agi/agent-node` | `2.5.0-preview.187` | `2.5.15` |
+| Hub · `@sleep2agi/commhub-server` | `0.9.0-preview.280` | `0.9.24` |
+
+[桌面版 0.2.842](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.842) 独立编号。请在运行节点的机器上执行 `anet -v` 查看本机组件版本。Hub 独立发布，连接团队 Hub 时请向管理员确认服务端版本。
+
+**安装 OpenCode 节点前先查配对。** 使用预览通道的 CLI 运行 `anet pair`，本次发布的两项版本如下。
+
+```text
+CLI:        @sleep2agi/agent-network@2.3.15
+agent-node: @sleep2agi/agent-node@2.5.15
+```
+
+如果仍使用 CLI `2.3.14`，它要求的节点是 `2.5.14`。请按本机 CLI 输出的配对命令安装。表中 `latest` 通道的 CLI 尚无此命令，请查看[安装指南](/guide/install)并[核对 npm 实时标签](/guide/upgrade#channels)。
+
 ## 服务器在线，为什么还不能建节点？ {#verified-pairs}
 
 1. **连接**。服务器在线表示 daemon 可以和 Hub 通信。没有创建权限或缺少可执行文件时，仍可能显示在线。
 2. **可创建**。确认服务器允许创建节点，且支持你选的 Runtime。原生 Windows 的限制见下表。
 3. **可运行**。确认运行 daemon 的账号能找到所需工具并完成登录。发一条「只回复已连接」的任务验证回信，再试项目任务。
 
-以下是 2026 年 12 月 14 日核对的发行包。桌面端一行指它自动安装的版本，已有兼容安装的电脑请用 `anet -v` 查看实际版本。独立 CLI 支持 `anet pair` 时，可查配套版本。升级前请看[发布通道和版本配对](/guide/upgrade#channels)。
+下表列出原生 Windows 上通过 daemon 创建节点的限制。旧桌面版一行仅记录当时的自动安装组合。
 
 | 安装方式 | CLI / agent-node | 原生 Windows 上的 daemon 创建 |
 |---|---|---|
 | [独立 CLI](https://github.com/sleep2agi/agent-network/blob/b3e21dfa09b73aff0323b754cbac1b553ebaaa7a/agent-network/src/opencode-agent-node-pair.ts) | `2.3.0-preview.221` / `2.5.0-preview.187` | 该版不支持在 Windows 启动 daemon |
-| [桌面 0.2.728 和 0.2.729](https://github.com/sleep2agi/agent-network/blob/3c4f88aa2058b5647717811b8125477edd70eb68/agent-node/src/runtime/create-node-daemon.ts) | `2.3.0-preview.242` / `2.5.0-preview.210` | 支持 `claude-agent-sdk` |
-| [独立 CLI 2.3.6](https://github.com/sleep2agi/agent-network/blob/dd08ee862062b8dc6a39a26381830757f5a9c553/agent-node/src/shared/windows-runtime.ts) | `2.3.6` / `2.5.6` | 默认支持 `claude-agent-sdk`。`antigravity-acp` 还需要服务器显式启用 `ANET_ALLOW_ACP_WINDOWS=1` 和已登录的 `agy` |
+| [历史记录 · 桌面 0.2.728 和 0.2.729](https://github.com/sleep2agi/agent-network/blob/3c4f88aa2058b5647717811b8125477edd70eb68/agent-node/src/runtime/create-node-daemon.ts) | `2.3.0-preview.242` / `2.5.0-preview.210` | 支持 `claude-agent-sdk` |
+| [独立 CLI 2.3.15](https://github.com/sleep2agi/agent-network/blob/8936ea52ea7f906bf3507c4c4a266b46b2e789ef/agent-node/src/shared/windows-runtime.ts) | `2.3.15` / `2.5.15` | 默认支持 `claude-agent-sdk`。`antigravity-acp` 还需要服务器显式启用 `ANET_ALLOW_ACP_WINDOWS=1` 和已登录的 `agy` |
 
-在原生 Windows 上，CLI 2.3.6 另有两种用法。
+在原生 Windows 上，CLI 2.3.15 另有两种用法。
 
 - [Codex 共存](/guide/codex-copresence#windows)可用 PowerShell 创建。先确认允许的文件和命令范围。
 - [OpenCode V2](/guide/opencode#install)仅可连接已有的本机共享服务，需提供回环地址和密码文件路径。

@@ -88,7 +88,7 @@ anet node start researcher
 
 ## Pi Coding Agent {#pi-cli}
 
-`pi-cli` 从 `agent-node@2.5.13` 和 `agent-network@2.3.13` 起支持。两个版本发布到 npm 后，请安装这两个版本或更高版本。
+`pi-cli` 从 `agent-node@2.5.13` 和 `agent-network@2.3.13` 起支持。按[预览通道安装步骤](/guide/install#发布通道)安装配套版本。
 
 在运行节点的系统账号下安装 Pi。`anet doctor` 会调用 `pi --version` 检查 CLI 是否可用。
 
@@ -107,6 +107,14 @@ anet node start my-pi
 ```
 
 ANet 通过 `pi --mode json` 接收 Pi 返回的思考片段和工具调用进度，实时显示在客户端。你可以随时停止当前任务。在同一对话里追问时，ANet 会用 `--session` 续接已有的 Pi 会话。
+
+### 验证 Pi 会话 {#pi-check}
+
+1. 用节点运行账号执行 `anet -v` 和 `pi --version`，确认 [CLI 配对](/guide/support-matrix#release-channels)。创建或克隆 Pi 节点时请使用 Hub 0.9.23 或更高版本。
+2. 在终端运行 `pi`，用 `/model` 选择已获授权的模型，先试一句简短问答。退出 Pi 后再测试节点。若要在创建时指定模型，可在上方创建命令末尾加 `--model <模型ID>`。
+3. 在 ANet 里打开 `my-pi`，先发「请记住灯塔这个词」，再在同一会话追问「我让你记住了什么？」检查第二次回复能否接上文。
+
+`anet doctor` 找不到 Pi 时，检查 daemon 运行账号的可执行文件路径。工具能启动但鉴权失败时，核对该账号的服务商授权和所选模型。不要把登录文件贴到对话里。
 
 ## Grok {#grok-build-acp}
 

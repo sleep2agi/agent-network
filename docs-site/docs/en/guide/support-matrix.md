@@ -2,21 +2,40 @@
 
 **Check where the task runs.** The Windows, phone and tablet clients can all send tasks to remote nodes you can access on the Hub. Platform requirements depend on the machine running the node.
 
+## Release channels on 31 December 2026 {#release-channels}
+
+| npm package | `latest` | `preview` |
+|---|---|---|
+| CLI · `@sleep2agi/agent-network` | `2.3.0-preview.221` | `2.3.15` |
+| Node · `@sleep2agi/agent-node` | `2.5.0-preview.187` | `2.5.15` |
+| Hub · `@sleep2agi/commhub-server` | `0.9.0-preview.280` | `0.9.24` |
+
+[Desktop 0.2.842](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.842) has its own version number. Run `anet -v` on the host to see the installed components. The Hub ships independently. If you connect to a team Hub, check its version with your administrator.
+
+**Check the pair before installing OpenCode.** Run `anet pair` with the preview CLI. For this release the first two lines identify:
+
+```text
+CLI:        @sleep2agi/agent-network@2.3.15
+agent-node: @sleep2agi/agent-node@2.5.15
+```
+
+If you still run CLI `2.3.14`, its required node is `2.5.14`. Always use the pair printed by your installed CLI. The `latest` CLI listed above lacks this command. Check the [installation guide](/en/guide/install) and [live npm tags](/en/guide/upgrade#channels).
+
 ## Why can't I create a node on an online server? {#verified-pairs}
 
 1. **Connection.** Online means the daemon can reach the Hub. It can stay online even when a permission or executable is missing.
 2. **Creation.** Check that the server permits node creation and offers your runtime. Native Windows has the restrictions below.
 3. **Execution.** Check that the account running the daemon can find the required tools and sign in. Send a task asking for the single word “connected” and verify the reply before trying a project task.
 
-These are the packages checked on 14 December 2026. The desktop row describes automatic installation. If a compatible installation already exists, use `anet -v` to see what is installed. Where available, `anet pair` shows the required pair. See [release channels and pairing](/en/guide/upgrade#channels) before upgrading.
+The table covers native Windows daemon creation. The older desktop row records only the automatic installation in those two releases.
 
 | Installation | CLI / agent-node | Node creation via a native Windows daemon |
 |---|---|---|
 | [Standalone CLI](https://github.com/sleep2agi/agent-network/blob/b3e21dfa09b73aff0323b754cbac1b553ebaaa7a/agent-network/src/opencode-agent-node-pair.ts) | `2.3.0-preview.221` / `2.5.0-preview.187` | This version cannot start the daemon on Windows |
-| [Desktop 0.2.728 and 0.2.729](https://github.com/sleep2agi/agent-network/blob/3c4f88aa2058b5647717811b8125477edd70eb68/agent-node/src/runtime/create-node-daemon.ts) | `2.3.0-preview.242` / `2.5.0-preview.210` | Supports `claude-agent-sdk` |
-| [Standalone CLI 2.3.6](https://github.com/sleep2agi/agent-network/blob/dd08ee862062b8dc6a39a26381830757f5a9c553/agent-node/src/shared/windows-runtime.ts) | `2.3.6` / `2.5.6` | Defaults to `claude-agent-sdk`. For `antigravity-acp` the host must opt in with `ANET_ALLOW_ACP_WINDOWS=1` and have a signed-in `agy` |
+| [Historical · Desktop 0.2.728 and 0.2.729](https://github.com/sleep2agi/agent-network/blob/3c4f88aa2058b5647717811b8125477edd70eb68/agent-node/src/runtime/create-node-daemon.ts) | `2.3.0-preview.242` / `2.5.0-preview.210` | Supports `claude-agent-sdk` |
+| [Standalone CLI 2.3.15](https://github.com/sleep2agi/agent-network/blob/8936ea52ea7f906bf3507c4c4a266b46b2e789ef/agent-node/src/shared/windows-runtime.ts) | `2.3.15` / `2.5.15` | Defaults to `claude-agent-sdk`. For `antigravity-acp` the host must opt in with `ANET_ALLOW_ACP_WINDOWS=1` and have a signed-in `agy` |
 
-CLI 2.3.6 also offers two standalone paths on native Windows.
+CLI 2.3.15 also offers two standalone paths on native Windows.
 
 - Create a [Codex co-presence node](/en/guide/codex-copresence#windows) from PowerShell after checking file and command permissions.
 - Connect [OpenCode V2](/en/guide/opencode#install) to an existing local service using its loopback address and the path to a password file.

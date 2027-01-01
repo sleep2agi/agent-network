@@ -4,6 +4,14 @@ Debug in this order: environment → Hub → authentication → node → runtime
 
 See the [CLI reference](/en/guide/cli) for complete syntax, [Production deployment](/en/deploy/production) for infrastructure, and [Runtimes](/en/guide/runtimes) for runtime-specific setup.
 
+## Find your symptom {#quick-checks}
+
+- **First login** — [Missed the initial password](/en/guide/desktop-app#local-password) · [Phone cannot reach the Hub](/en/guide/desktop-app#dashboard-shells)
+- **Assistant** — [Missing floating button or no model response](/en/guide/ai-assistant#assistant-help)
+- **Runtime** — [CLI and node mismatch](/en/guide/support-matrix#release-channels) · [OpenCode is idle without a model](/en/guide/opencode#deferred-model) · [Pi cannot resume a session](/en/guide/runtimes#pi-check)
+- **Permissions** — [Secret access denied](/en/guide/secrets#access) · [Attachment blocked](/en/guide/secrets#attachments)
+- **Migration** — [Review the dry run](/en/guide/hub-migration#preview) · [Checksum error or HTTP 413](/en/guide/hub-migration#verification)
+
 ## Collect a minimal diagnostic first
 
 Run these on the affected machine and from the affected project directory:

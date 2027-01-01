@@ -88,7 +88,7 @@ anet node start researcher
 
 ## Pi Coding Agent {#pi-cli}
 
-Support for `pi-cli` starts with `agent-node@2.5.13` and `agent-network@2.3.13`. Once both packages are published to npm, install these versions or later.
+Support for `pi-cli` starts with `agent-node@2.5.13` and `agent-network@2.3.13`. Follow the [preview installation steps](/en/guide/install#release-channels) to install a matching pair.
 
 Install Pi under the operating system account that runs the node. `anet doctor` runs `pi --version` to check that the CLI is available.
 
@@ -107,6 +107,14 @@ anet node start my-pi
 ```
 
 ANet runs `pi --mode json` to stream Pi’s thinking updates and tool progress to the client. You can stop the current task at any time. When you follow up in the same chat, ANet uses `--session` to resume the existing Pi session.
+
+### Verify the Pi session {#pi-check}
+
+1. Run `anet -v` and `pi --version` as the account that runs the node. Check the [CLI pair](/en/guide/support-matrix#release-channels) and use Hub 0.9.23 or later for Pi creation and cloning.
+2. Start Pi interactively with `pi`. Use `/model` to select an authorized model and try a short request. Exit Pi before testing the node. To request a specific model at creation, add `--model <model-id>` to the create command above.
+3. In the ANet chat with `my-pi`, send “Remember the word lighthouse” and then “What word did I give you?” in the same conversation. Check the second reply to verify continuity.
+
+If `anet doctor` cannot find Pi, check the daemon account’s executable path. If the tool starts but authentication fails, check the selected model and that account’s provider access. Never paste the login file into chat.
 
 ## Grok {#grok-build-acp}
 
