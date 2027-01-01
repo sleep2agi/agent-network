@@ -309,8 +309,15 @@ defineExpose({ advance })
           <template v-if="tour.tab === 'tasks'">
             <p>{{ t('任务看板展示项目任务。对话中的消息和回复请在 Agent 里查看。', 'The board tracks project tasks. Find messages and replies under Agents.') }}</p>
             <div class="board">
-              <div v-for="item in board" :key="item.label">
-                <strong>{{ item.label }}</strong><article v-if="item.name">{{ item.name }}<small>{{ item.agent }}</small></article>
+              <div v-for="(item, i) in board" :key="item.label">
+                <strong>{{ item.label }}</strong>
+                <template v-if="i === 0">
+                  <article v-for="(plan, n) in tour.plans" :key="n" class="template-task">
+                    <b>{{ plan.title }}</b><p>{{ plan.goal }}</p>
+                    <label v-for="(step, index) in plan.steps" :key="index"><input type="checkbox" v-model="plan.checked[index]">{{ step }}</label>
+                  </article>
+                </template>
+                <article v-if="item.name">{{ item.name }}<small>{{ item.agent }}</small></article>
               </div>
             </div>
           </template>
@@ -482,6 +489,8 @@ header strong, .group-head strong { overflow: hidden; text-overflow: ellipsis; w
 .panel p { margin: 6px 0; }
 .panel article p, .excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; margin: 0; }
 .panel article, .board article, .template-task label { display: flex; gap: 7px; padding: 6px 0; font-size: 13px; cursor: pointer; }
+.template-task input { flex: none; appearance: auto; accent-color: var(--an-brand); }
+.template-task label:has(:checked) { text-decoration: line-through; color: var(--an-muted); }
 .team button { background: var(--an-surface); padding: 12px; border-radius: 12px; border: 1px solid var(--an-border); margin-top: 10px; }
 .overview { flex: 1; min-width: 0; padding: 20px; overflow: auto; }
 .overview h3 { font-size: 18px; margin: 0; }

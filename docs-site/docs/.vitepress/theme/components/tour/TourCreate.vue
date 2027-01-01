@@ -1,16 +1,54 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import claude from '../../marks/claudecode-color.svg?inline'
-import codex from '../../marks/codex-color.svg?inline'
-import opencode from '../../marks/opencode-light.svg?inline'
-import opencodeDark from '../../marks/opencode-dark.svg?inline'
-import agy from '../../marks/antigravity-color.svg?inline'
-import { HOSTS, TOOLS, type Runtime } from './tourData'
-import type { Tour } from './useTour'
+import { computed, nextTick, ref, watch } from 'vue'
+import { HOSTS, TOOLS, taskTemplates, type Runtime } from './tourData'
+import { TourIcon, type Tour } from './useTour'
 
 const { tour } = defineProps<{ tour: Tour }>()
 const { form, t } = tour
-const logos = { claude, codex, opencode, agy }
+const query = ref('')
+const visibleTools = computed(() => tour.host.tools.filter(id => TOOLS[id].name.toLowerCase().includes(query.value.trim().toLowerCase())))
+const folderEdit = ref(false)
+const guideOpen = ref(false)
+async function openPlanner() {
+  guideOpen.value = true
+  await nextTick()
+  planner.value?.showModal()
+}
+// The offline branch of GuidedSetupScreen is usable without a key, model or network.
+const planner = ref<HTMLDialogElement>()
+const planSteps = [t('选模型', 'Model'), t('说需求', 'Goal'), t('看方案', 'Plan')]
+const templates = taskTemplates(t)
+const planStep = ref(0)
+const templateIndex = ref(0)
+const plan = ref({ title: '', goal: '', steps: [] as string[] })
+const invalid = computed(() => !plan.value.goal.trim()
+  || (planStep.value === 2 && (!plan.value.title.trim() || plan.value.steps.some(s => !s.trim()))))
+function chooseTemplate(i: number) {
+  templateIndex.value = i
+  plan.value = { ...templates[i], steps: [...templates[i].steps] }
+}
+function advancePlan() {
+  if (planStep.value === 0) { planStep.value++; return }
+  if (invalid.value) return
+  if (planStep.value === 1) {
+    if (plan.value.goal !== templates[templateIndex.value].goal) plan.value.title = Array.from(plan.value.goal.trim()).slice(0, 40).join('')
+    planStep.value++
+    return
+  }
+  tour.plans.unshift({ ...plan.value, checked: [false, false, false] })
+  planner.value?.close()
+  tour.showTab('tasks')
+}
+function clearPlan() {
+  guideOpen.value = false
+  planStep.value = templateIndex.value = 0
+  plan.value = { title: '', goal: '', steps: [] }
+}
+watch(planStep, async () => {
+  await nextTick()
+  planner.value?.querySelector('h4')?.focus()
+})
+
 const details: Record<Runtime, string> = {
   codex: t('使用这台电脑上的 ChatGPT 登录', 'Uses the ChatGPT sign-in on this computer'),
   claude: t('复用本机 Claude 登录', 'Uses the existing Claude sign-in'),
@@ -46,6 +84,8 @@ const name = ref<HTMLInputElement>()
 const pane = ref<HTMLElement>()
 watch(() => tour.createStep, step => {
   showHosts.value = false
+  query.value = ''
+  folderEdit.value = false
   if (pane.value) pane.value.scrollTop = 0
   if (step === 'name') name.value?.focus({ preventScroll: true })
   else pane.value?.focus({ preventScroll: true })
@@ -60,7 +100,7 @@ function moveSelection(event: KeyboardEvent) {
   event.preventDefault()
   const radios = (event.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>('[role="radio"]')
   const current = [...radios].findIndex(el => el.getAttribute('aria-checked') === 'true')
-  const next = radios[(current + delta + radios.length) % radios.length]
+  const next = radios[current < 0 ? 0 : (current + delta + radios.length) % radios.length]
   next.focus()
   next.click()
 }
@@ -71,9 +111,10 @@ function moveSelection(event: KeyboardEvent) {
     <form class="create-form" @submit.prevent="submit">
       <header :class="{ phone: tour.mobile }">
         <button v-if="tour.mobile && (tour.createStep === 'server' || step)" type="button" class="back"
-          :aria-label="t('返回', 'Back')" @click="tour.backCreate()">‹</button>
+          :aria-label="t('返回', 'Back')" @click="tour.backCreate()"><TourIcon name="chevron-back" /></button>
         <h3>{{ title }}</h3>
-        <button v-if="quick" type="button" class="back" :aria-label="t('关闭', 'Close')" @click="tour.backCreate()">×</button>
+        <button v-if="quick" type="button" class="back" :aria-label="t('查看可用服务器', 'Show available servers')" :aria-expanded="showHosts" @click="showHosts = !showHosts"><TourIcon name="refresh-outline" :size="16" /></button>
+        <button v-if="quick" type="button" class="back" :aria-label="t('关闭', 'Close')" @click="tour.backCreate()"><TourIcon name="close-outline" /></button>
       </header>
 
       <div v-if="tour.createStep === 'creating' || tour.createStep === 'done'" class="result" role="status">
@@ -87,38 +128,59 @@ function moveSelection(event: KeyboardEvent) {
       </div>
 
       <template v-else>
+        <button v-if="quick || tour.createStep === 'server'" type="button" class="launch-guide" aria-haspopup="dialog" @click="openPlanner">
+          <i><TourIcon name="sparkles-outline" /></i>
+          <span><b>{{ t('任务向导', 'Task guide') }}</b><small v-if="quick">{{ t('从一句话或模板开始，建好第一条任务', 'Start your first task from a sentence or template') }}</small></span>
+          <TourIcon name="chevron-forward" :size="14" />
+        </button>
         <div v-if="quick" class="location">
           <span>{{ t('运行位置', 'Run on') }}</span>
-          <b>{{ form.host === 'mac' ? t('这台电脑（本机）', 'This computer') : tour.host.name }} · {{ tour.host.os }}</b>
+          <b>{{ form.host === 'mac' ? t('这台电脑', 'This computer') : tour.host.name }}</b>
           <button type="button" data-tour-target="switch-host" :aria-expanded="showHosts" @click="showHosts = !showHosts">
             {{ showHosts ? t('收起', 'Hide') : t('切换', 'Switch') }}
           </button>
         </div>
-        <div v-if="tour.createStep === 'server' || (quick && showHosts)" class="choices">
+        <div v-if="tour.createStep === 'server' || (quick && showHosts)" class="choices servers">
           <button v-for="(host, i) in HOSTS" :key="host.id" type="button"
             :data-tour-target="i === 0 ? 'pick-server' : 'other-server'" :data-host="host.id"
             @click="tour.selectHost(host.id); showHosts = false">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v13H3zM8 21h8m-4-4v4" /></svg>
-            <span><b>{{ host.name }} · {{ host.os }}</b><small>{{ host.tools.map(r => TOOLS[r].name).join(' · ') }}</small></span>
-            <small class="ready">{{ t('在线', 'Online') }} ›</small>
+            <span>
+              <b>{{ host.name }}</b>
+              <small class="runtimes">
+                <i class="online" />{{ t('在线', 'Online') }}
+                <span v-for="tool in host.tools" :key="tool"><TourIcon :name="tool" :size="14" />{{ tool === 'agy' ? 'AGY' : tool === 'claude' ? 'Claude' : TOOLS[tool].name }}</span>
+              </small>
+            </span>
+            <TourIcon name="chevron-forward" :size="14" />
           </button>
         </div>
 
         <template v-if="tour.createStep !== 'server'">
           <template v-if="step">
-            <p class="host-note"><b>{{ tour.host.name }}</b> {{ tour.host.os }} <i /></p>
+            <p class="host-note"><TourIcon name="server-outline" :size="14" /><b>{{ tour.host.name }}</b> {{ tour.host.os }} <i class="online" /></p>
             <ol class="steps">
               <li v-for="(key, i) in tour.wizard" :key="key" :aria-current="i === stepIndex ? 'step' : undefined" :class="{ done: i < stepIndex }">
                 <span>{{ i < stepIndex ? '✓' : i + 1 }}</span>{{ steps[key] }}
               </li>
             </ol>
+            <button v-if="step === 'name' || step === 'runtime' || step === 'confirm'" type="button" class="project" :aria-expanded="folderEdit" @click="folderEdit = !folderEdit">
+              <i><TourIcon name="folder-outline" :size="18" /></i>
+              <span><b>{{ t('从已有项目或会话创建', 'Use an existing project or session') }}</b>
+                <small>{{ form.folder || t('演示只提供示例项目，不会读取你的文件', 'Use a sample project. Your files stay private.') }}</small>
+              </span>
+              <TourIcon :name="folderEdit ? 'chevron-down' : 'chevron-forward'" :size="14" />
+            </button>
+            <label v-if="folderEdit">{{ t('工作目录', 'Working directory') }}
+              <select v-model="form.folder"><option value="">{{ t('自动', 'Automatic') }}</option><option>~/projects/demo</option></select>
+            </label>
             <div class="step-title"><strong>{{ steps[step] }}</strong><small>{{ descriptions[step] }}</small></div>
           </template>
           <section v-if="quick || tour.createStep === 'runtime'">
+            <input v-if="!quick" type="search" v-model="query" class="runtime-query" :placeholder="t('搜索 AI', 'Search AI tools')" :aria-label="t('搜索 AI', 'Search AI tools')" @keydown.enter.prevent />
             <div class="runtime-head">
-              <h4>{{ quick ? steps.runtime : t('可选 AI', 'Available') + ' · ' + tour.host.tools.length }}</h4>
+              <h4>{{ quick ? steps.runtime : t('可选 AI', 'Available') + ' · ' + visibleTools.length }}</h4>
               <button type="button" class="setup-link" aria-haspopup="dialog" data-tour-target="runtime-guide"
-                @click="setup?.showModal()">{{ setupLabel }}</button>
+                @click="setup?.showModal()"><TourIcon name="help-circle-outline" :size="14" />{{ setupLabel }}</button>
             </div>
             <dialog ref="setup" class="setup" :aria-label="setupLabel" @keydown.esc.stop @click.self="setup?.close()">
               <div>
@@ -134,7 +196,7 @@ function moveSelection(event: KeyboardEvent) {
                 </button>
                 <div class="choices">
                   <button v-for="id in logins" :key="id" type="button" @click="chooseReadyTool(id)">
-                    <img :src="logos[id]" alt="" />
+                    <TourIcon :name="id" />
                     <span><b>{{ TOOLS[id].name }}</b><small>{{ details[id] }}</small></span>
                     <small class="ready">{{ t('已就绪', 'Ready') }} ›</small>
                   </button>
@@ -142,16 +204,16 @@ function moveSelection(event: KeyboardEvent) {
                 <small>{{ t('本演示已模拟完成工具安装与登录。', 'Setup and sign-in are simulated for this computer.') }}</small>
               </div>
             </dialog>
-            <div class="choices" role="radiogroup" :aria-label="steps.runtime" @keydown="moveSelection">
-              <button v-for="id in tour.host.tools" :key="id" type="button" :data-runtime="id"
-                role="radio" :aria-checked="form.runtime === id" :tabindex="form.runtime === id ? 0 : -1" @click="tour.selectTool(id)">
-                <img v-if="id === 'opencode'" class="dark-only" :src="opencodeDark" alt="" />
-                <img :class="{ 'light-only': id === 'opencode' }" :src="logos[id]" alt="" />
+            <small v-if="!visibleTools.length" role="status">{{ t('没有匹配的 AI，试试其他名称。', 'No matches. Try a different name.') }}</small>
+            <div v-else class="choices" role="radiogroup" :aria-label="steps.runtime" @keydown="moveSelection">
+              <button v-for="id in visibleTools" :key="id" type="button" :data-runtime="id"
+                role="radio" :aria-checked="form.runtime === id" :tabindex="form.runtime === id || (!visibleTools.includes(form.runtime) && id === visibleTools[0]) ? 0 : -1" @click="tour.selectTool(id)">
+                <TourIcon :name="id" />
                 <span>
                   <b>{{ TOOLS[id].name }}{{ id === 'codex' ? t('（推荐）', ' (recommended)') : '' }}</b>
                   <small v-if="!quick && id === form.runtime">{{ details[id] }}</small>
                 </span>
-                <span class="check" aria-hidden="true">{{ form.runtime === id ? '✓' : '' }}</span>
+                <span class="check"><TourIcon v-if="form.runtime === id" name="checkmark" :size="16" /></span>
               </button>
             </div>
           </section>
@@ -200,6 +262,7 @@ function moveSelection(event: KeyboardEvent) {
               </select>
             </label>
           </component>
+          <p v-if="step === 'confirm' && !form.model" class="model-note">{{ t('模型跟随宿主登录状态，无需在此填写密钥。', 'The host sign-in supplies the model. No key is needed here.') }}</p>
           <dl v-if="tour.createStep === 'confirm'">
             <dt>{{ t('服务器', 'Server') }}</dt><dd>{{ tour.host.name }} ({{ tour.host.os }})</dd>
             <dt>{{ steps.name }}</dt>
@@ -209,6 +272,7 @@ function moveSelection(event: KeyboardEvent) {
             <dt>Runtime</dt><dd>{{ TOOLS[form.runtime].name }}</dd>
             <template v-if="form.runtime === 'opencode'"><dt>{{ t('代际 / 模式', 'Mode') }}</dt><dd>OpenCode V1</dd></template>
             <dt>{{ t('模型', 'Model') }}</dt><dd>{{ form.model || t('跟随宿主登录', 'Use host sign-in') }}</dd>
+            <dt>{{ t('工作目录', 'Working directory') }}</dt><dd>{{ form.folder || t('自动', 'Automatic') }}</dd>
             <template v-if="form.runtime === 'codex'">
               <dt>{{ t('自动执行', 'Auto-execute') }}</dt><dd>{{ form.autoExecute ? t('开启', 'On') : t('关闭', 'Off') }}</dd>
             </template>
@@ -224,14 +288,63 @@ function moveSelection(event: KeyboardEvent) {
         </template>
       </template>
     </form>
+    <dialog v-if="guideOpen" ref="planner" class="planner setup" :aria-label="t('任务向导', 'Task guide')" @keydown.esc.stop @close="clearPlan">
+      <form @submit.prevent="advancePlan">
+        <header>
+          <button type="button" class="back" :aria-label="planStep ? t('上一步', 'Back') : t('关闭', 'Close')" @click="planStep ? planStep-- : planner?.close()">
+            <TourIcon :name="planStep ? 'chevron-back' : 'close-outline'" />
+          </button>
+          <h3>{{ t('任务向导', 'Task guide') }}</h3>
+          <small>{{ planStep + 1 }} / 3</small>
+        </header>
+        <ol class="steps">
+          <li v-for="(label, i) in planSteps" :key="label" :aria-current="planStep === i ? 'step' : undefined" :class="{ done: i < planStep }">
+            <span>{{ i < planStep ? '✓' : i + 1 }}</span>{{ label }}
+          </li>
+        </ol>
+        <div class="plan-page" :key="planStep">
+          <template v-if="planStep === 0">
+            <h4 tabindex="-1">{{ t('如何生成任务计划？', 'How should we plan the task?') }}</h4>
+            <div class="permissions">
+              <button disabled type="button">{{ t('服务商预设', 'Provider') }}</button>
+              <button type="button" aria-pressed="true" @click="advancePlan">{{ t('免配置模板', 'Template') }}</button>
+            </div>
+            <p>{{ t('演示使用免配置模板，不用密钥，也不调用模型。选一个示例就能生成可编辑的任务清单。', 'This demo uses templates. No keys or model calls. Choose an example to make an editable checklist.') }}</p>
+          </template>
+          <template v-else-if="planStep === 1">
+            <h4 tabindex="-1">{{ t('你想做成什么？', 'What do you want to accomplish?') }}</h4>
+            <label>{{ t('写一句目标，或先挑一个例子。不要填写密钥、密码或私密资料。', 'Describe a goal or pick an example. Leave out keys, passwords and private details.') }}
+              <textarea v-model="plan.goal" maxlength="500" rows="3" :placeholder="templates[0].goal" />
+            </label>
+            <button v-for="(example, i) in templates" :key="example.title" class="recipe" type="button"
+              :aria-pressed="example.goal === plan.goal" @click="chooseTemplate(i)">
+              <b>{{ example.title }}</b><small>{{ example.goal }}</small>
+            </button>
+          </template>
+          <template v-else>
+            <h4 tabindex="-1">{{ t('确认第一条任务', 'Review your first task') }}</h4>
+            <p>{{ plan.goal }}</p>
+            <label>{{ t('任务名称', 'Task name') }}<input v-model="plan.title" maxlength="80" /></label>
+            <label v-for="(_, i) in plan.steps" :key="i">
+              {{ t('执行步骤', 'Step') }} {{ i + 1 }}<textarea v-model="plan.steps[i]" maxlength="500" rows="2" />
+            </label>
+          </template>
+        </div>
+        <footer>
+          <button type="submit" class="primary" :disabled="planStep > 0 && invalid">
+            {{ [t('下一步，选示例或写目标', 'Continue to examples'), t('预览模板方案', 'Preview template'), t('创建任务和检查清单', 'Create task and checklist')][planStep] }}
+          </button>
+        </footer>
+      </form>
+    </dialog>
   </section>
 </template>
 
 <style scoped>
-.create-pane { flex: 1; min-width: 0; overflow: auto; padding: 10px clamp(12px, 3%, 30px) 18px; outline: none; scroll-padding-block: 16px; }
-.create-form { max-width: 520px; margin: auto; display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; font-size: 14px; overflow-wrap: anywhere; }
+.create-pane { flex: 1; min-width: 0; overflow: auto; padding: 16px clamp(12px, 3%, 30px) 18px; outline: none; scroll-padding-block: 16px; }
+.create-form { max-width: 560px; margin: auto; display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; font-size: 14px; overflow-wrap: anywhere; }
 h3, h4, p, ol, dl, dd { margin: 0; }
-h3 { font-size: 19px; font-weight: 650; }
+h3 { font-size: 20px; font-weight: 650; }
 h4, label, summary { display: block; font-size: 13px; font-weight: 550; color: var(--an-muted); }
 .runtime-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .setup-link { font-size: 13px; color: var(--an-brand); font-weight: 600; }
@@ -240,22 +353,43 @@ h4, label, summary { display: block; font-size: 13px; font-weight: 550; color: v
 .setup > div { display: grid; gap: 12px; padding: 16px; }
 .preset { border-radius: 12px; background: var(--an-tonal); color: var(--an-brand); padding: 8px 12px; text-align: left; font-weight: 600; }
 header, .location, .choices button, .toggle, .steps, footer { display: flex; align-items: center; gap: 10px; }
+.create-form > header:not(.phone) h3 { margin-right: auto; }
+.back, .setup-link, .launch-guide i, .project i { display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
+.launch-guide, .project { display: flex; gap: 12px; align-items: center; padding: 12px; border-radius: 16px; text-align: left; color: var(--an-brand); background: var(--an-tonal); }
+.launch-guide span, .project span, .servers button > span { flex: 1; min-width: 0; color: var(--an-ink); }
+.launch-guide i, .project i { height: 34px; width: 34px; flex: none; border-radius: 11px; background: var(--an-surface); }
+.project { margin: 14px 12px -7px; background: var(--an-surface); border: 1px solid var(--an-border); }
+.project i { background: var(--an-tonal); }
+.launch-guide b { font-size: 15px; }
+.on-phone .launch-guide { margin-top: -12px; margin-bottom: 6px; }
+.servers button { min-height: 80px; font-size: 16px; border-radius: 14px; }
+.servers .runtimes, .runtimes span { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.servers .runtimes { margin-top: 6px; font-size: 13px; }
+.runtimes span { margin-left: 4px; gap: 3px; }
+.servers button:hover, .project:hover, .launch-guide:hover { box-shadow: inset 0 0 0 1px var(--an-brand); }
+.model-note { font-size: 12px; background: var(--an-tonal); padding: 12px; border-radius: 14px; }
 header { justify-content: space-between; min-height: 44px; }
 .back { color: var(--an-muted); width: 44px; font-size: 24px; }
 .location span, small, .host-note { color: var(--an-muted); font-size: 12px; }
 .location button { color: var(--an-brand); margin-left: auto; }
 b { font-weight: 600; }
 button { min-height: 44px; }
-.choices, dl { border: 1px solid var(--an-border); background: var(--an-surface); border-radius: 12px; }
-.choices button { padding: 9px 13px; text-align: left; width: 100%; }
+.choices, dl { border: 1px solid var(--an-border); background: var(--an-surface); border-radius: 16px; overflow: hidden; }
+.on-phone .servers { border: 0; }
+.servers button + button { border-radius: 0 0 14px 14px; }
+.desktop-window .choices { background: color-mix(in srgb, var(--an-surface) 68%, transparent); }
+.choices button b { font-size: 15px; font-weight: 450; }
+.choices.servers b { font-size: 16px; font-weight: 600; }
+.choices button:focus-visible { outline-offset: -3px; }
+.choices button { padding: 10px 16px; gap: 12px; text-align: left; width: 100%; }
 .choices button + button { border-top: 1px solid var(--an-border); }
 .choices button:hover, .choices [aria-checked=true] { background: var(--an-tonal); }
-.choices button:first-child { border-radius: 11px 11px 0 0; }
-.choices button:last-child { border-radius: 0 0 11px 11px; }
-.choices img, svg { width: 22px; height: 22px; flex: none; }
-svg { stroke: currentColor; fill: none; stroke-width: 1.6; }
-.dark-only, .dark .light-only { display: none; }
-.dark .dark-only { display: block; }
+.desktop-window .create-form > section .choices button { min-height: 49px; }
+.on-phone .create-form > section .choices { background: none; border: none; }
+.on-phone .create-form > section .choices button { border: none; border-radius: 10px; padding-inline: 10px; }
+.on-phone .choices [aria-checked=true] b { font-weight: 600; }
+.on-phone input.runtime-query { margin: 0; border: none; background: var(--an-chrome); min-height: 40px; }
+.on-phone .runtime-head h4 { font-size: 11px; }
 small { display: block; margin-top: 4px; line-height: 1.45; }
 .check, .ready { flex: none; margin: 0 0 0 auto; color: var(--an-green); }
 .check { font-size: 18px; font-weight: bold; color: var(--an-brand); }
@@ -267,24 +401,41 @@ select { appearance: auto; }
 input:focus, select:focus { outline: 2px solid var(--an-brand); outline-offset: -2px; }
 .toggle { min-height: 44px; color: var(--an-ink); }
 .toggle input { appearance: auto; accent-color: var(--an-brand); width: 18px; height: 18px; }
-.permissions { display: flex; gap: 3px; padding: 3px; border-radius: 12px; background: var(--an-chrome); }
+.permissions { display: flex; gap: 8px; margin: 6px 0; }
+.permissions button { border: 1px solid var(--an-border); background: var(--an-surface); color: var(--an-muted); }
+.permissions button[aria-pressed=true]::after { content: ' ✓'; color: var(--an-brand); }
 .permissions button { flex: 1; border-radius: 10px; font-size: 13px; }
-.permissions [aria-pressed="true"] { background: var(--an-surface); color: var(--an-brand); font-weight: 600; }
+.permissions [aria-pressed="true"], .desktop-window .choices [aria-checked=true] { background: color-mix(in srgb, var(--an-brand) 8%, var(--an-tonal)); color: var(--an-ink); font-weight: 600; }
 summary { display: list-item; padding: 10px 0; cursor: pointer; color: var(--an-brand); }
 details label { margin-bottom: 8px; }
 footer button, .primary { flex: 1; background: var(--an-chrome); border-radius: 12px; padding: 9px; font-weight: 600; }
 .primary { color: var(--an-on-brand); background: var(--an-brand); }
 .primary:disabled { opacity: .48; cursor: not-allowed; }
-.on-phone { padding-block: 0; min-height: 0; }
+.on-phone { padding: 0 16px; min-height: 0; scroll-padding-block: 70px 76px; }
+@media (min-height: 1010px) {
+  .create-pane:not(.on-phone) { padding-block: 32px; }
+  .create-pane:not(.on-phone) .create-form { gap: 18px; }
+}
+.desktop-window .create-form > footer { position: sticky; bottom: 0; }
+@media (max-height: 935px) {
+  .create-pane:not(.on-phone) { padding-block: 8px 12px; }
+  .create-pane:not(.on-phone) .create-form { gap: 7px; }
+  .desktop-window .launch-guide { padding-block: 8px; }
+  .desktop-window .create-form > section .choices button { min-height: 46px; }
+}
+.desktop-window .create-pane { scroll-padding-bottom: 78px; }
+.create-form > footer button { min-height: 46px; font-size: 15px; }
+.create-form > footer button:not(.primary) { background: var(--an-tonal); color: var(--an-brand); }
+
 .on-phone .create-form { display: flex; flex-direction: column; min-height: 100%; }
 .on-phone .create-form > * { flex-shrink: 0; }
-.phone { position: relative; justify-content: center; min-height: 52px; border-bottom: 1px solid var(--an-border); }
-.phone .back { position: absolute; left: -12px; }
+.phone { position: sticky; top: 0; z-index: 1; background: var(--an-canvas); justify-content: center; min-height: 56px; border-bottom: 1px solid var(--an-border); }
+.phone .back { position: absolute; left: -10px; }
 .phone h3 { font-size: 17px; }
 .on-phone footer { margin-top: auto; position: sticky; bottom: 0; background: var(--an-canvas); padding: 12px 0; border-top: 1px solid var(--an-border); }
-.host-note { align-self: flex-start; padding: 5px 12px; background: var(--an-tonal); border-radius: 20px; }
-.host-note b { color: var(--an-ink); margin-right: 6px; }
-.host-note i { display: inline-block; width: 8px; height: 8px; background: var(--an-green); border-radius: 50%; margin-left: 4px; }
+.host-note { display: flex; align-items: center; gap: 5px; align-self: flex-start; padding: 5px 12px; background: var(--an-tonal); border-radius: 20px; }
+.host-note b { color: var(--an-ink); }
+.online { display: inline-block; width: 8px; height: 8px; background: var(--an-green); border-radius: 50%; margin-left: 4px; }
 .step-title { padding: 5px 0; font-size: 16px; }
 .steps { list-style: none; align-items: flex-start; justify-content: space-between; padding: 0 0 10px; font-size: 12px; color: var(--an-muted); border-bottom: 1px solid var(--an-border); }
 .steps li { position: relative; display: grid; justify-items: center; gap: 4px; flex: 1; min-width: 0; text-align: center; }
@@ -295,11 +446,24 @@ footer button, .primary { flex: 1; background: var(--an-chrome); border-radius: 
 .steps [aria-current] { color: var(--an-brand); font-weight: 600; }
 .steps [aria-current] span { background: var(--an-brand); color: var(--an-on-brand); border-color: transparent; }
 .edit { color: var(--an-brand); font-weight: 600; padding-left: 8px; min-height: 0; }
-dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 14px; padding: 14px; }
+dl { display: grid; grid-template-columns: auto minmax(0, 1fr); padding-inline: 14px; }
+dt, dd { padding: 11px 0; font-size: 13px; }
+dt:not(:first-child), dd:not(:nth-child(2)) { border-top: 1px solid var(--an-border); }
 dt { color: var(--an-muted); }
 dd { text-align: right; }
 .result { display: grid; text-align: center; gap: 18px; padding-top: 20%; }
 .result strong { color: var(--an-green); }
 .pending { width: 28px; height: 28px; border-radius: 50%; border: 2px solid var(--an-border); border-top-color: var(--an-brand); margin: auto; animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+.planner { width: min(540px, 100% - 20px); background: var(--an-canvas); }
+.planner form { display: flex; flex-direction: column; height: min(720px, 100dvh - 36px); padding: 8px 20px 0; }
+.planner header { min-height: 50px; }
+.planner .steps { margin: 6px 0; }
+.plan-page { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 3px; overflow-wrap: anywhere; }
+.plan-page h4 { font-size: 22px; color: var(--an-ink); outline: none; }
+.plan-page p, .plan-page label, .recipe { display: block; margin: 12px 0; text-align: left; }
+.plan-page textarea, .recipe { width: 100%; padding: 10px 12px; border: 1px solid var(--an-border); background: var(--an-surface); border-radius: 12px; font-size: 15px; color: var(--an-ink); }
+.plan-page textarea { display: block; margin: 6px 0; resize: vertical; font-size: 16px; }
+.recipe[aria-pressed=true] { border-color: var(--an-brand); background: var(--an-tonal); }
+.planner footer { padding: 12px 0; border-top: 1px solid var(--an-border); }
 </style>

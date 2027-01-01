@@ -25,6 +25,11 @@ for (const { input, ok } of NODE_NAME_CASES) {
 assert(tour.nameError(' architect ', agents, zh))
 assert.equal(tour.suggestName('codex', [{ alias: 'Codex助手1' }]), 'Codex助手2')
 for (const lang of ['zh', 'en']) {
+  const templates = tour.taskTemplates((zh, en) => lang === 'zh' ? zh : en)
+  assert.equal(templates.length, 4)
+  for (const { title, goal, steps } of templates) {
+    assert(title.trim() && goal.trim() && steps.length === 3 && steps.every(text => text.trim()))
+  }
   const [plan, write] = tour.STARTERS[lang]
   const planReply = tour.sampleReply(lang, agents[0], plan.text)
   assert.match(planReply, /^1\..*\n2\..*\n3\./)
@@ -38,6 +43,17 @@ console.log('PASS tour data, both languages and ' + NODE_NAME_CASES.length + ' H
 
 if (process.env.ANET_APP_DIR) {
   const loadClient = file => loadModule(path.resolve(process.env.ANET_APP_DIR, 'src', file + '.ts'))
+  const clientTemplates = await readFile(path.join(process.env.ANET_APP_DIR, 'src/i18n-guided-setup.ts'), 'utf8')
+  const options = tour.taskTemplates((zh, en) => [zh, en])
+  for (const [i, recipe] of ['publish', 'dev', 'research', 'organize'].entries()) {
+    const { title, goal, steps } = options[i]
+    for (const [j, field] of ['', '.goal', '.1', '.2', '.3'].entries()) {
+      const pair = [title, goal, ...steps][j]
+      const key = 'setup.' + recipe + field
+      const source = clientTemplates.split('\n').find(line => line.includes("'" + key + "':"))
+      assert(source && pair.every(text => source.includes(text)), 'Client task template changed: ' + key)
+    }
+  }
   const { starterTaskForLanguage } = await loadClient('first-chat-starter')
   const { wizardSteps } = await loadClient('create-node-steps')
   const { suggestedModels } = await loadClient('runtime-catalog')
