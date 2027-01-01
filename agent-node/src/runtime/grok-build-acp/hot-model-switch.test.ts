@@ -442,6 +442,7 @@ const retryBody = new Bun.Transpiler({ loader: "ts" }).transformSync(
   "async function dispatch() {\n" + cli.slice(start, cli.indexOf("\n}", start)) + "\n}",
 );
 const dispatch = new Function("runOnce", "grokSessionId", "clearGrokSession", "turnMeta", "canRetryGrokSetup", `
+  const grokLoginGeneration = 1, turnLoginGen = 1, grokLoginStateMonitor = null;
   const SESSION_ID = "", suppressActiveTurnRetries = false, warn = () => {};
   const classifyGrokModelAuthError = () => null, isGrokBalanceExhaustedError = () => false;
   const invalidateGrokWarmSession = async () => {};

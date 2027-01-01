@@ -723,3 +723,68 @@ describe("#6175 createGrokLoginManager single-node Device Code controller", () =
     expect(src).not.toMatch(/\bimport\s*\{[^}]*\bexec(?:File)?(?:Sync)?\b[^}]*\}\s*from\s*["']node:child_process["']/);
   });
 });
+
+test("#61 same-mask account switch, wizard, expiry and logout reset the actual CLI state", () => {
+  const cli = readFileSync(join(import.meta.dir, "../cli.ts"), "utf8");
+  const slice = (from: string, to: string) => {
+    const start = cli.indexOf(from);
+    return cli.slice(start, cli.indexOf(to, start));
+  };
+  const body = new Bun.Transpiler({ loader: "ts" }).transformSync([
+    "const onBalanceSignal = " + slice("onBalanceSignal: (quota) => {", "      onPhase:").split("onBalanceSignal: ")[1].trim().slice(0, -1) + ";",
+    slice("function handleGrokIdentity(", "grokLoginManager = createGrokLoginManager("),
+    slice("function clearGrokSession(", "if (!configFilePath) return;") + "}",
+    slice("function resetGrokSwitches(", "let grokEffectiveModel:"),
+  ].join("\n"));
+  const state = new Function(`
+    const RUNTIME = "grok", GROK_EXECUTION_MODE = "acp";
+    const turnLoginGen = 0, grokLoginStateMonitor = {refresh: () => ({state: "logged_in"})};
+    let grokLoginGeneration = 0, warm = 0, switches = 0, grokModelAuthState, grokResumeHintFired;
+    let SESSION_ID, grokSessionId, grokQuotaSnapshot, grokCatalogCache, grokEffectiveModel,
+      grokModelSource, runtimeContextUsageHeartbeatSnapshot, grokBillingProber;
+    const noop = () => {}, newCatalog = () => ({}), scheduleGrokStatusPush = noop,
+      refreshGrokCatalogAndPush = noop, grokUsageAccumulator = {reset: noop},
+      orgGoalsContextSyncer = {resetSession: noop}, grokSwitches = {reset: () => switches++},
+      invalidateGrokChild = async () => { warm++; };
+    ${body}
+    return {
+      change: handleGrokIdentity, onBalanceSignal,
+      seed() { SESSION_ID = grokSessionId = grokQuotaSnapshot = grokCatalogCache = grokEffectiveModel = "old"; },
+      read() { return [grokLoginGeneration, warm, switches, SESSION_ID, grokSessionId, grokQuotaSnapshot,
+        grokCatalogCache, grokEffectiveModel]; }
+    };`)();
+  const path = join(makeTempDir(), "auth.json");
+  let now = FIXED_NOW_MS;
+  const write = (name: string) => writeFileSync(path, makeOidcAuthJson({
+    email: name + "@example.org", expSec: (FIXED_NOW_MS + 60000) / 1000,
+  }).text);
+  write("abcAA99");
+  const mon = createGrokLoginStateMonitor({
+    grokHome: join(path, ".."), now: () => now, minIntervalMs: 1000,
+    onChange: status => state.change(status === "logged_in"),
+  });
+  const a = mon.snapshot();
+  expect(a.grok_login_state).toBe("logged_in");
+  const check = (n: number, active: boolean) => {
+    expect(state.read()).toEqual([n, n, n, "", undefined, null, active ? {} : null, undefined]);
+    expect(mon.tick()).toBe(false);
+    state.seed();
+  };
+  state.seed();
+  write("abcBB99");
+  expect(mon.tick()).toBe(true);
+  expect(mon.snapshot()).toEqual(a);
+  state.onBalanceSignal({ source: "acp_billing" });
+  check(1, true);
+  mon.refresh(true);
+  check(2, true);
+  now += 61000;
+  expect(mon.snapshot().grok_login_state).toBe("expired");
+  check(3, false);
+  writeFileSync(path, makeOidcAuthJson({ email: "abcBB99@example.org", expSec: (now + 60000) / 1000 }).text);
+  mon.refresh();
+  check(4, true);
+  rmSync(path);
+  expect(mon.tick()).toBe(true);
+  check(5, false);
+});
