@@ -1,9 +1,17 @@
 # 更新日志
 
+## 2027 年 1 月 1 日 · 桌面版 0.2.847 {#desktop-0-2-847}
+
+- [0.2.847](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.847) 将桌面端节点权限改为双栏展示。Agent、定时任务等页面的第二栏可拖动调宽，双击分隔线恢复默认宽度。
+- [0.2.846](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.846) 改进跨 Hub 配对。点选已保存的 Hub 后，客户端会标出选中项、填入域名并显示指纹获取进度。自动获取对端指纹从 [0.2.844](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.844) 开始支持。
+- [0.2.845](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.845) 新增注册策略与第三方登录配置入口，仅 Hub 管理员可见，需服务端支持。
+- [0.2.843](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.843) 移除了 Agent 列表、聊天顶栏与作战室的喇叭「下达指令」入口。
+
 ## 2026 年 12 月 31 日 · 桌面版 0.2.842 与 npm 预览通道 {#releases-2026-12-31}
 
+- **Hub 0.9.25** 优化了跨 Hub 待处理任务的检查效率。
 - **Hub 0.9.24** 支持本人、网络 owner 或 admin 编辑成员昵称，新增[个人密钥与私有节点授权](/guide/secrets)。跨 Hub 联邦通信默认关闭。
-- **CLI 2.3.15** 与**节点 2.5.15** 配对发布。新版节点 加强 OpenCode V2 原生服务商的工作目录 `.env` 检查和私有服务故障恢复。升级前先核对 [CLI 配对](/guide/support-matrix#release-channels)。
+- **CLI 2.3.15** 与 **节点 2.5.15** 配对发布。新版节点加强 OpenCode V2 原生服务商的工作目录 `.env` 检查和私有服务故障恢复。升级前先核对 [CLI 配对](/guide/support-matrix#release-channels)。
 - [桌面版 0.2.842](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.842) 配合 Hub 0.9.24 支持编辑成员昵称。旧版 Hub 可能需要升级。手机端也可在「设置 → 组织与成员」查看人类成员。
 - [0.2.839](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.839) 新增[应用内 AI 助手](/guide/ai-assistant)，可在「设置 → 外观」开关悬浮球。从 [0.2.836](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.836) 起，桌面端首次创建本地账号后会一次性显示[初始密码](/guide/desktop-app#local-password)。
 - **CLI 2.3.14 与节点 2.5.14** 已在 npm `preview` 通道配对发布，修复了 Codex 登录恢复问题。[OpenCode V2 共存节点](/guide/opencode#deferred-model)可以先启动，再绑定服务商并选择模型，开始对话前需完成配置。

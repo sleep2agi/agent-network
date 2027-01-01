@@ -2,7 +2,7 @@
 
 **先看任务在哪台机器上执行。** 在 Windows、手机或平板上操作客户端，都可以把任务发到 Hub 中有权使用的远程节点。下面的平台限制取决于运行节点的那台机器。
 
-## 发布通道快照 · 2026 年 12 月 31 日 {#release-channels}
+## 发布通道快照 · 2027 年 1 月 1 日（UTC） {#release-channels}
 
 | npm 包 | `latest` | `preview` |
 |---|---|---|
@@ -10,7 +10,7 @@
 | 节点 · `@sleep2agi/agent-node` | `2.5.0-preview.187` | `2.5.15` |
 | Hub · `@sleep2agi/commhub-server` | `0.9.0-preview.280` | `0.9.25` |
 
-[桌面版 0.2.842](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.842) 独立编号。请在运行节点的机器上执行 `anet -v` 查看本机组件版本。Hub 独立发布，连接团队 Hub 时请向管理员确认服务端版本。
+[桌面版 0.2.847](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.847) 独立编号。请在运行节点的机器上执行 `anet -v` 查看本机组件版本。Hub 独立发布，连接团队 Hub 时请向管理员确认服务端版本。
 
 **安装 OpenCode 节点前先查配对。** 使用预览通道的 CLI 运行 `anet pair`，本次发布的两项版本如下。
 

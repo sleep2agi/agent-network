@@ -1,7 +1,15 @@
 # Changelog
 
+## 1 January 2027 · Desktop 0.2.847 {#desktop-0-2-847}
+
+- [0.2.847](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.847) shows node permissions in two columns on desktop. Drag the divider to resize the secondary sidebar on pages such as Agents and Scheduled Tasks. Double-click to restore its default width.
+- [0.2.846](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.846) highlights the saved Hub you select, fills in its domain and shows progress while fetching its fingerprint. [0.2.844](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.844) introduced automatic fingerprint lookup for cross-Hub pairing.
+- [0.2.845](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.845) adds registration policy and third-party sign-in settings for Hub administrators on supported Hubs.
+- [0.2.843](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.843) removed the megaphone shortcut from the Agent list, chat header and Studio.
+
 ## 31 December 2026 · Desktop 0.2.842 and npm preview {#releases-2026-12-31}
 
+- **Hub 0.9.25** speeds up checks for pending cross-Hub work.
 - **Hub 0.9.24** adds editing of member nicknames by the member or a network owner or admin, plus [personal grants for private nodes](/en/guide/secrets). Cross-Hub federation is off by default.
 - **CLI 2.3.15** pairs with node **2.5.15**. The node adds stricter checks for the working directory’s `.env` with native OpenCode V2 providers and recovery for the private service. Check the [CLI pairing](/en/guide/support-matrix#release-channels) before upgrading.
 - [Desktop 0.2.842](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.842) supports member nickname editing with Hub 0.9.24. Older Hubs may require an upgrade. The mobile client also lists people under Settings → Organization and members.
