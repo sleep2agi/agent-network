@@ -30,6 +30,7 @@ export function serializeProfileForConfigJson(
     node_id: normalized.node_id,
     node_name: normalized.node_name,
     runtime: normalized.runtime,
+    ...(normalized.enterprisePlan === true ? { enterprisePlan: true } : {}),
     // #1469 finding-2 — network binding is part of node IDENTITY: which
     // Agent Network the ntok_ is scoped to. Persist it so it survives
     // `anet network use <other>` (which mutates gc.network_id and would

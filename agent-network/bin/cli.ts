@@ -7068,7 +7068,12 @@ async function nodeCloneCommand(tokens: string[], mode: "clone" | "create-from")
   await startCommand();
 }
 
+import { enterpriseCommand, enterpriseHub } from "../src/enterprise-plan";
+
 async function createCommand(idOverride?: string) {
+  const enterprise = args.includes("--enterprise");
+  if (enterprise && (args.includes("--batch") || args.includes("--from") || !(idOverride || args[1])))
+    throw new Error("--enterprise 仅支持单节点创建");
   // Batch mode: `anet create --batch` enters the multi-node wizard
   // (issue #55, Vincent 4335). All other create flows fall through to the
   // existing single-node create path below.
@@ -7107,6 +7112,13 @@ async function createCommand(idOverride?: string) {
 
   const opts = parseOpts();
   const gc = loadGlobal();
+  if (enterprise) {
+    enterpriseHub(gc);
+    if ((opts.runtime && opts.runtime !== "claude-agent-sdk") || opts._envs.length || opts.provider ||
+        opts["base-url"] || opts["api-key-env"] || opts.hub || opts.copresence)
+      throw new Error("--enterprise 需要独立的 Claude Agent SDK 节点，不接受额外供应商或环境配置");
+    opts.runtime = "claude-agent-sdk";
+  }
 
   // Preserve the user-facing alias's product meaning before strict runtime
   // normalization replaces it with the internal `codex-app-server` name.
@@ -7143,7 +7155,7 @@ async function createCommand(idOverride?: string) {
   const envFlagHasAuth = (opts._envs || []).some((e: string) =>
     e.startsWith("ANTHROPIC_AUTH_TOKEN=") || e.startsWith("ANTHROPIC_API_KEY=")
   );
-  const credAlreadyProvided = !!process.env.ANTHROPIC_AUTH_TOKEN
+  const credAlreadyProvided = enterprise || !!process.env.ANTHROPIC_AUTH_TOKEN
     || !!process.env.ANTHROPIC_API_KEY || envFlagHasAuth;
   const explicitRuntime = opts.runtime
     ? runtimeForExecution(opts.runtime, "create node")
@@ -7382,14 +7394,26 @@ async function createCommand(idOverride?: string) {
     opts._envs = collectClaudeVendorEnvForCreate({
       runtime: normalizeRuntime(opts.runtime || "claude-agent-sdk"),
       explicitEnv: opts._envs || [],
-      shellEnv: process.env,
+      shellEnv: enterprise ? {} : process.env,
     });
   } catch (error) {
     console.error(`[anet] ❌ ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
   }
 
-  const profile = createProfileFromOpts(id, opts);
+  if (enterprise) {
+    const info = await enterpriseCommand({ ...gc, network_id: targetNetworkId }, ["status"]);
+    const allowed = info.anthropic_models;
+    if (!Array.isArray(allowed) || !allowed.length || (opts.model && !allowed.includes(opts.model)))
+      throw new Error("当前企业额度没有授权该 Claude SDK 模型，请查看 anet enterprise status");
+    opts.model ||= allowed[0];
+    opts.hub = enterpriseHub(gc);
+  }
+  const profile: Profile & { enterprisePlan?: boolean } = createProfileFromOpts(id, opts);
+  if (enterprise) {
+    profile.enterprisePlan = true;
+    profile.network_id = targetNetworkId;
+  }
   alignOpencodeV2CreateOrExit(profile, opts);
   const stagedProvider = opencodeGenerationOfConfig(profile) === "v2" ? null : stageRuntimeProviderOrExit(profile, opts);
 
@@ -20968,6 +20992,7 @@ switch (command) {
       }
     }
     break;
+  case "enterprise": console.log(JSON.stringify(await enterpriseCommand(loadGlobal(), args.slice(1)), null, 2)); break;
   case "daemon": await daemonCommand(); break; // RFC-026 P2 / #338 — host_supervisor one-cmd
   case "project": await projectCommand(); break;  // #117 — cwd-wide orchestration
   case "grok": await grokCommand(); break;
@@ -21007,6 +21032,7 @@ switch (command) {
   anet setup                                # 装 runtime deps + 选 runtime (wizard)
   anet register                             # 创建账号
   anet login                                # 登录
+  anet enterprise status  # 查看企业模型与月额度
   anet node create <name> # 创建 agent
 
 或一键 demo: cd demos/hello-world && docker compose up`);

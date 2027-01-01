@@ -1,0 +1,33 @@
+#91 Enterprise model access • Linux x64, Bun 1.3.14, Node 24.24.0
+Base 99721658b. Temporary SQLite per suite. Synthetic credentials, no paid traffic.
+
+From server/, with DATABASE_URL unset
+QA_AGGREGATE_CONCURRENCY=1 bun run test $(printf -- '--file=server/%s ' src/plan*.test.ts)
+plan-employee-http         1 pass    70 assertions
+plan-gateway-http          8 pass    66 assertions
+plan-ledger               11 pass   118 assertions
+plan-provider-bridge-http  3 pass    83 assertions
+plan-rest-http             7 pass   103 assertions
+Total 30 pass, 0 fail, 0 skip. Initial concurrent run hit 5s timeouts under memory pressure.
+
+From repo root (bash)
+bun test --timeout 30000 agent-network/src/{enterprise-plan,cli-args,cli-args-wiring,profile-serialize-codex-bin}.test.ts agent-node/src/{runtime/enterprise-plan,claude-sdk-turn-options}.test.ts
+44 pass, 0 fail, 123 assertions. Includes real CLI subprocess with temporary HOME and local HTTP fixture.
+
+Local SDK smoke (separate temporary harness)
+Started a real loopback Hub and issued a bound employee lease via employeeEnvironment.
+Used installed Claude Agent SDK 0.3.289 query with the native Linux binary, no tools or settings.
+Injected an in-memory SSE model response via setPlanGatewayTransportForTest, with the synthetic
+Vault credential checked at the transport. SDK result success, one upstream request, 5 input
+and 2 output tokens at 1 micro-USD each, employee spend 7 micro-USD.
+No production Hub, external vendor, PostgreSQL, daemon fleet or Windows exercise.
+
+TypeScript
+Targeted compiler API semantic diagnostics for changed server and agent-network production files, zero.
+NODE_OPTIONS="--max-old-space-size=515 --max-semi-space-size=4" python3 .github/scripts/check-agent-node-typecheck-ratchet.py
+Pass. 58 existing errors in 31 categories, no new or increased diagnostics.
+
+Documentation checks passed
+python3 scripts/check-doc-claims.py
+python3 scripts/check-doc-source-pins.py
+python3 .github/scripts/check-home-path-baseline.py

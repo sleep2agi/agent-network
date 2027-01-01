@@ -60,11 +60,13 @@ Commands:
   migrate-token-to-envref <n>   Move a node's token out of config.json into .env
 
 Run 'anet node <command> --help' for details.`,
+  "enterprise": `Usage: anet enterprise status [user_id] | grant <user_id> <monthly_micro_usd> <model...> | revoke <user_id>`,
   "node create": `Usage: anet node create <name> [options]
 
 Create a new agent node in ./.anet/nodes/<name>/ and register it on the Hub.
 
 Options:
+  --enterprise           Use your Hub employee allowance (Claude Agent SDK)
   --runtime <id>         claude-agent-sdk (default) | claude-code-cli | codex-sdk |
                          codex-app-server | grok-build-acp | grok-build-cli | opencode-cli |
                          antigravity-acp | pi-cli
