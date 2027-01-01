@@ -4,9 +4,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { DbAdapter } from "./db-adapter.js";
 import { generateId, hashPassword, hashToken } from "./db.js";
-import { normalizePeerIp } from "./auth_login_guard.js";
+import { normalizePeerIp, getLoginClientIp, trustedProxyIps, LoginIpRateLimiter } from "./auth_login_guard.js";
 import { createSocialOAuth } from "./auth-github-feishu.js";
-import { configuredFeishuDomain, oauthSettings, registrationMode } from "./admin-auth-settings.js";
+import { oauthSettings, registrationMode } from "./admin-auth-settings.js";
 import { resolveToken, createPersonalNetwork, preferredNetworkId, isAnetClientLabel, issueUserToken, type UserTokenKind } from "./auth.js";
 import { isCloudMode, verifyCloudTurnstile } from "./cloud-onboarding.js";
 import {
@@ -276,6 +276,8 @@ export interface ExternalAuthRouterDeps {
 export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
   const envOf = () => deps.env ?? process.env;
   const authCodeStore = createAuthCodeStore();
+  // Separate budgets let a login finish even when new starts are throttled.
+  const socialLimit = new LoginIpRateLimiter(60_000, 30);
   const social = createSocialOAuth(deps.socialFetcher);
   const stateRedirects = new Map<string, { origin: string; redirectUri: string; expiresAt: number }>();
 
@@ -309,7 +311,8 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
     if (url.pathname === "/api/auth/providers" && req.method === "GET") {
       const cap = getAuthProvidersCapability(env);
       const github = { enabled: !!oauthSettings("github"), authorize_path: "/api/auth/github/start" };
-      const feishu = { enabled: !!oauthSettings("feishu"), authorize_path: "/api/auth/feishu/start", domain: configuredFeishuDomain() };
+      const config = oauthSettings("feishu");
+      const feishu = { enabled: !!config, authorize_path: "/api/auth/feishu/start", domain: config?.domain ?? "feishu" };
       return Response.json({
         ok: true,
         registration_mode: registrationMode(),
@@ -331,7 +334,18 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
     const route = url.pathname.match(/^\/api\/auth\/(github|feishu)\/(start|callback)$/);
     if (route && req.method === "GET") {
       const provider = route[1] as "github" | "feishu";
-      if (route[2] === "start") return social.start(provider, url, hubOrigin => {
+      const callback = route[2] === "callback";
+      // Do not opt into legacy trust-all forwarded headers on an unconfigured Hub.
+      const ip = peerIp ? getLoginClientIp(req, peerIp, trustedProxyIps(env) ?? new Set()) : "unknown";
+      const failure = (response: Response, reason: string) => {
+        if (callback) deps.logAudit?.(null, null, provider + "_callback_failed", "auth", undefined,
+          JSON.stringify({ status: response.status, reason }));
+        return response;
+      };
+      const budget = socialLimit.check(route[2] + ":" + ip);
+      if (!budget.allowed) return failure(jsonNoStore({ ok: false, error: "rate_limited" }, 429,
+        { "Retry-After": String(Math.ceil((budget.retryAfterMs ?? 1000) / 1000)) }), "rate_limited");
+      if (!callback) return social.start(provider, url, hubOrigin => {
         // Anchor same-origin to the configured public callback, never a client-supplied Host.
         const allowed = new Set([hubOrigin, DEFAULT_GOOGLE_ALLOWED_ORIGIN]);
         for (const list of [env.GOOGLE_OAUTH_ALLOWED_ORIGINS, env.COMMHUB_CORS_ORIGINS]) {
@@ -346,15 +360,20 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
         const parsed = parseAllowedClientRedirectUri(raw, allowed);
         return parsed?.redirectUri === raw ? raw : null;
       });
-      const verified = await social.callback(provider, req, url);
-      if (verified instanceof Response) return verified;
-      // Provider emails, names and login handles are neither principals nor trusted profile data.
       try {
+        const verified = await social.callback(provider, req, url);
+        if (verified instanceof Response) {
+          const { error } = await verified.clone().json() as { error: string };
+          const safe = ["invalid_or_expired_state", "invalid_oauth_code", "redirect_uri_not_allowed",
+            "oauth_not_configured", "oauth_reconfiguration_required", "oauth_upstream_failed"];
+          return failure(verified, safe.includes(error) ? error : "verification_failed");
+        }
+        // Provider emails, names and login handles are neither principals nor trusted profile data.
         const result = findOrProvisionExternalUser({
           db: deps.db, provider, providerSub: verified.providerSub, contact: "", email: null, displayName: "",
           registrationClosed: deps.registrationClosed, client: { userAgent: req.headers.get("user-agent") }, env,
         });
-        if (!result.ok) return jsonNoStore(result.body, result.status);
+        if (!result.ok) return failure(jsonNoStore(result.body, result.status), "provision_denied");
         const userId = result.user.user_id;
         deps.logAudit?.(userId, null, provider + (result.isNewUser ? "_register" : "_login"), "user", userId);
         const issued = authCodeStore.issue({ userId, networkId: result.networkId, token: result.token, provider, isNewUser: result.isNewUser });
@@ -362,7 +381,7 @@ export function createExternalAuthRouter(deps: ExternalAuthRouterDeps) {
         target.searchParams.set("auth_code", issued.code);
         target.searchParams.set("next", verified.next);
         return new Response(null, { status: 302, headers: { ...NO_STORE_PRIVATE, "Referrer-Policy": "no-referrer", Location: target.href } });
-      } catch { return jsonNoStore({ ok: false, error: "oauth_login_failed" }, 500); }
+      } catch { return failure(jsonNoStore({ ok: false, error: "oauth_login_failed" }, 500), "login_failed"); }
     }
 
     if (url.pathname === "/api/auth/google/start" && req.method === "GET") {

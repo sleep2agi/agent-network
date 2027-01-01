@@ -2537,7 +2537,19 @@ function withUtf8CharsetContentType(res: Response): Response {
 }
 
 // ── WebSocket tmux sessions ────────────────────────
-const wsTmuxIntervals = new Map<object, ReturnType<typeof setInterval>>();
+type TerminalData = { tmuxName: string; userId: string; tokenId: string };
+const terminals = new Map<{ close(code: number, reason: string): void }, {
+  userId: string; interval: ReturnType<typeof setInterval>;
+}>();
+
+function closeTerminals(userId: string) {
+  for (const [ws, entry] of terminals) {
+    if (entry.userId !== userId) continue;
+    terminals.delete(ws);
+    clearInterval(entry.interval);
+    ws.close(1008, "session-revoked");
+  }
+}
 
 
 // ── Task expiration patrol (every 5 minutes) ──
@@ -2816,7 +2828,10 @@ const served = Bun.serve({
     if (wsMatch) {
       const tmuxErr = requireTmuxAccess(req, server);
       if (tmuxErr) return withCors(req, tmuxErr);
-      if (rawServer.upgrade(rawReq, { data: { tmuxName: wsMatch[1] } } as any)) return;
+      const auth = resolveRequestAuth(req);
+      if (!auth?.tokenId) return Response.json({ error: "unauthorized" }, { status: 401 });
+      const data: TerminalData = { tmuxName: wsMatch[1]!, userId: auth.userId, tokenId: auth.tokenId };
+      if (rawServer.upgrade(rawReq, { data } as any)) return;
     }
 
     // ── MCP Streamable HTTP endpoint ──
@@ -4750,7 +4765,7 @@ const served = Bun.serve({
     if (governance || url.pathname === "/api/admin/auth-settings") {
       const ip = getClientIP(req, server);
       if (!checkRateLimit(`admin-auth:${ip}`, 30)) return withCors(req, Response.json({ ok: false, error: "rate_limited" }, { status: 429 }));
-      return withCors(req, await adminAuth(req, requestToken(req, { allowQueryToken: false }), governance, ip));
+      return withCors(req, await adminAuth(req, requestToken(req, { allowQueryToken: false }), governance, ip, closeTerminals));
     }
     if (url.pathname === "/api/admin/users" && (req.method === "GET" || req.method === "POST")) {
       const token = requestToken(req, { allowQueryToken: false });
@@ -13511,7 +13526,14 @@ Security: ${SECURITY_LABEL}
   // ── WebSocket handler for tmux terminal streaming ──
   websocket: {
     open(ws) {
-      const { tmuxName } = ws.data as unknown as { tmuxName: string };
+      const { tmuxName, userId, tokenId } = ws.data as unknown as TerminalData;
+      // A revocation may have committed between upgrade and open.
+      if (!db.get(`SELECT 1 FROM api_tokens t JOIN users u ON u.user_id = t.user_id
+        WHERE t.token_id = ?1 AND t.user_id = ?2 AND t.revoked_at IS NULL AND t.network_id IS NULL
+        AND u.status = 'active' AND u.role = 'admin'`, tokenId, userId)) {
+        ws.close(1008, "session-revoked");
+        return;
+      }
       console.log(`[ws] tmux terminal opened: ${tmuxName}`);
       let lastOutput = "";
 
@@ -13527,12 +13549,12 @@ Security: ${SECURITY_LABEL}
 
           if (output !== lastOutput) {
             lastOutput = output;
-            ws.send(JSON.stringify({ type: "output", data: output }));
+            if (terminals.has(ws)) ws.send(JSON.stringify({ type: "output", data: output }));
           }
         } catch { /* session gone */ }
       }, 200);
 
-      wsTmuxIntervals.set(ws, interval);
+      terminals.set(ws, { userId, interval });
 
       // Send initial capture immediately
       (async () => {
@@ -13544,18 +13566,19 @@ Security: ${SECURITY_LABEL}
           const code = await proc.exited;
           if (code === 0) {
             lastOutput = output;
-            ws.send(JSON.stringify({ type: "output", data: output }));
+            if (terminals.has(ws)) ws.send(JSON.stringify({ type: "output", data: output }));
           } else {
             const err = await new Response(proc.stderr).text();
-            ws.send(JSON.stringify({ type: "error", data: err.trim() || "tmux session not found" }));
+            if (terminals.has(ws)) ws.send(JSON.stringify({ type: "error", data: err.trim() || "tmux session not found" }));
           }
         } catch (e) {
-          ws.send(JSON.stringify({ type: "error", data: (e as Error).message }));
+          if (terminals.has(ws)) ws.send(JSON.stringify({ type: "error", data: (e as Error).message }));
         }
       })();
     },
 
     async message(ws, message) {
+      if (!terminals.has(ws)) return;
       const { tmuxName } = ws.data as unknown as { tmuxName: string };
       try {
         const msg = JSON.parse(typeof message === "string" ? message : new TextDecoder().decode(message));
@@ -13584,8 +13607,8 @@ Security: ${SECURITY_LABEL}
     close(ws) {
       const { tmuxName } = ws.data as unknown as { tmuxName: string };
       console.log(`[ws] tmux terminal closed: ${tmuxName}`);
-      const interval = wsTmuxIntervals.get(ws);
-      if (interval) { clearInterval(interval); wsTmuxIntervals.delete(ws); }
+      const entry = terminals.get(ws);
+      if (entry) { clearInterval(entry.interval); terminals.delete(ws); }
     },
   },
 });

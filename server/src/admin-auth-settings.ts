@@ -127,7 +127,7 @@ function govern(actor: string, id: string, action: string, body: Body) {
   return { status: 200, data: { ok: true, revoked, ...(action === "status" ? { status: body.status } : {}) } };
 }
 
-export async function adminAuth(req: Request, token: string, match: RegExpMatchArray | null, ip: string) {
+export async function adminAuth(req: Request, token: string, match: RegExpMatchArray | null, ip: string, closeTerminals: (userId: string) => void) {
   const id = match?.[1], action = match?.[2] ?? "auth-settings";
   const respond = (result: { status: number; data: { ok: boolean } }) => {
     const detail = { method: req.method, result: result.status, status: "status" in result.data ? result.data.status : undefined };
@@ -155,7 +155,10 @@ export async function adminAuth(req: Request, token: string, match: RegExpMatchA
       return id ? govern(current.user.user_id, id, action, body) : saveSettings(body);
     });
     // Only committed revocations carry a count (including zero pre-issued tokens).
-    if (id && result.data.ok && "revoked" in result.data) closeAllUserStreams(id);
+    if (id && result.data.ok && "revoked" in result.data) {
+      closeTerminals(id);
+      closeAllUserStreams(id);
+    }
     return respond(result);
   } catch (error) {
     return respond(error instanceof VaultError ? failure("vault_unavailable", 503) : failure("admin_auth_failed", 500));
@@ -179,9 +182,4 @@ export function oauthSettings(name: "github" | "feishu") {
     if (!key || !/^[a-f0-9]{64}$/i.test(key) || !getVaultMasterKey().equals(Buffer.from(key, "hex"))) return null;
     return { id: config.id, callback, domain: config.domain, sealed: config.sealed };
   } catch { return null; }
-}
-
-export function configuredFeishuDomain() {
-  try { return readSettings().feishu.domain === "lark" ? "lark" : "feishu"; }
-  catch { return "feishu"; }
 }
