@@ -14,7 +14,7 @@ import { createPinnedProbeLookup, type ProbeResolvedAddress } from "./hub-provid
 import { assertSecureTlsEnv, isForbiddenIp, isLoopbackHost } from "./probe-validate.js";
 import { computeUsageCostMicroUsd, holdCredits, settleHold } from "./plan-ledger.js";
 import { readBoundedJsonBody } from "./plan-rest.js";
-import { isPlanEnabled } from "./plan-schema.js";
+import { isEnterpriseModelEnabled, isPlanEnabled } from "./plan-schema.js";
 import { verifyPlanToken } from "./plan-tokens.js";
 import { redactTokens } from "./redact-tokens.js";
 
@@ -218,15 +218,18 @@ export function accumulateSseUsage(protocol: PlanGatewayProtocol, dataLine: stri
   }
 }
 
-function loadUpstreamConfig(upstreamId: string, env: NodeJS.ProcessEnv, networkId: string): PlanUpstreamConfig | null {
-  const raw = env.ANET_PLAN_UPSTREAMS_JSON;
-  if (!raw) return null;
+type Upstreams = Record<string, Partial<PlanUpstreamConfig> & {vaultKey?:string;networkId?:string}>;
+function upstreams(env: NodeJS.ProcessEnv): Upstreams {
+  try { return JSON.parse(env.ANET_PLAN_UPSTREAMS_JSON || "{}") ?? {}; }
+  catch { return {}; }
+}
+
+function loadUpstreamConfig(upstreamId: string, env: NodeJS.ProcessEnv, networkId: string, employee: boolean): PlanUpstreamConfig | null {
   try {
-    const map = JSON.parse(raw) as Record<string, Partial<PlanUpstreamConfig>>;
-    const cfg = map?.[upstreamId] as (Partial<PlanUpstreamConfig> & {vaultKey?:string;networkId?:string}) | undefined;
+    const cfg = upstreams(env)[upstreamId];
     // Only the operator can pin the credential source and HTTPS destination.
     if (cfg?.vaultKey !== undefined) {
-      if (cfg.networkId !== networkId || typeof cfg.vaultKey !== "string" || !cfg.vaultKey || cfg.apiKey !== undefined) return null;
+      if (!employee || cfg.networkId !== networkId || typeof cfg.vaultKey !== "string" || !cfg.vaultKey || cfg.apiKey !== undefined) return null;
       cfg.apiKey = vaultGet(networkId,cfg.vaultKey) ?? "";
     }
     if (!cfg || typeof cfg.baseUrl !== "string" || !cfg.baseUrl.trim() || typeof cfg.apiKey !== "string" || !cfg.apiKey.trim()) return null;
@@ -279,7 +282,7 @@ export async function handlePlanGatewayRequest(args: {
   const protocol: PlanGatewayProtocol | "generic" = ROUTE_PROTOCOL[url.pathname] ?? "generic";
   const rawToken = extractVirtualToken(req);
   const standard = rawToken ? verifyPlanToken(rawToken, nowMs) : null;
-  const employee = !standard && rawToken ? verifyEmployeeLease(rawToken,nowMs) : null;
+  const employee = !standard && rawToken && isEnterpriseModelEnabled(env) ? verifyEmployeeLease(rawToken, nowMs) : null;
   const verified = standard ?? employee;
   if (!verified) return gatewayError(protocol, 401, "invalid_api_key", "Invalid, expired, or revoked ANet Plan token");
 
@@ -289,9 +292,15 @@ export async function handlePlanGatewayRequest(args: {
   if (!tier) return gatewayError(protocol, 403, "tier_not_found", "ANet Plan tier configuration is missing");
 
   if (url.pathname === "/api/plan/v1/models" && req.method === "GET") {
-    const rows = db.all<{ model_id: string; protocol: string; max_output_tokens: number | string }>(
-      "SELECT model_id, protocol, max_output_tokens FROM plan_pricing WHERE enabled = 1 ORDER BY model_id",
-    ).filter((r) => isModelAllowedByTier(tier.allowed_models_json, r.model_id) && (!employee || employee.models.includes(r.model_id)));
+    // General Plan credentials cannot discover or use employee-only Vault routes.
+    const providers = upstreams(env);
+    const rows = db.all<{ model_id: string; upstream_id: string; protocol: string; max_output_tokens: number | string }>(
+      "SELECT model_id, upstream_id, protocol, max_output_tokens FROM plan_pricing WHERE enabled = 1 ORDER BY model_id",
+    ).filter((r) => {
+      const cfg = providers[r.upstream_id];
+      if (cfg?.vaultKey !== undefined && (!employee || cfg.networkId !== verified.network_id)) return false;
+      return isModelAllowedByTier(tier.allowed_models_json, r.model_id) && (!employee || employee.models.includes(r.model_id));
+    });
     return Response.json(
       { object: "list", data: rows.map((r) => ({ id: r.model_id, object: "model", owned_by: "anet-plan", protocol: r.protocol, max_output_tokens: Number(r.max_output_tokens) })) },
       { status: 200, headers: NO_STORE },
@@ -323,7 +332,7 @@ export async function handlePlanGatewayRequest(args: {
   if (pricing.protocol !== routeProtocol) return gatewayError(routeProtocol, 400, "protocol_mismatch", `Model '${modelId}' requires protocol '${pricing.protocol}'`);
   if (!isModelAllowedByTier(tier?.allowed_models_json, modelId)) return gatewayError(routeProtocol, 403, "model_not_allowed", `Model '${modelId}' is not enabled on your current plan tier`);
 
-  const upstream = loadUpstreamConfig(pricing.upstream_id, env, verified.network_id);
+  const upstream = loadUpstreamConfig(pricing.upstream_id, env, verified.network_id, !!employee);
   if (!upstream) return gatewayError(routeProtocol, 503, "upstream_not_configured", "Upstream provider is not configured");
   const upstreamPath = routeProtocol === "openai-chat-completions" ? "/chat/completions"
     : routeProtocol === "openai-responses" ? "/responses"

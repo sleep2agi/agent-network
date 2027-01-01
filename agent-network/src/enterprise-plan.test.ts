@@ -27,6 +27,15 @@ test("enterprise node creation uses employee policy and persists no shell provid
           expect(await req.json()).toEqual({ monthly_limit_micro_usd: 500, models: ["team-model"] });
         return Response.json({ ok: true, anthropic_models: ["team-model"] });
       }
+      if (
+        url.pathname === "/api/plan/employee/nodes" &&
+        url.searchParams.get("network_id") === "work" &&
+        url.searchParams.get("user_id") === "employee" &&
+        url.searchParams.get("node_id") === "device"
+      ) {
+        operations.push("node-" + req.method);
+        return Response.json({ ok: true });
+      }
       if (url.pathname === "/api/auth/node-token") {
         operations.push("node");
         return Response.json({ ok: true, token: "ntok_" + randomUUID() });
@@ -67,8 +76,16 @@ test("enterprise node creation uses employee policy and persists no shell provid
       "work",
       "team-model",
     ]);
+    expect(await run("enterprise", "allow-node", "employee", "device")).toBe(0);
+    expect(await run("enterprise", "revoke-node", "employee", "device")).toBe(0);
     expect(await run("enterprise", "revoke", "employee")).toBe(0);
-    expect(operations).toEqual(["PUT", "GET", "GET", "node", "DELETE"]);
+    // A normal node still uses the original provider and never queries the employee API.
+    expect(await run("node", "create", "legacy", "--runtime", "claude-agent-sdk", "--model", "local-model")).toBe(0);
+    const old = JSON.parse(readFileSync(join(project, ".anet", "nodes", "legacy", "config.json"), "utf8"));
+    expect(old.enterprisePlan).toBeUndefined();
+    expect(old.model).toBe("local-model");
+    expect(Boolean(old.env.ANTHROPIC_API_KEY)).toBe(true);
+    expect(operations).toEqual(["PUT", "GET", "GET", "node", "node-PUT", "node-DELETE", "DELETE", "node"]);
   } finally {
     hub.stop(true);
     rmSync(home, { recursive: true, force: true });

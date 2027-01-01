@@ -7457,6 +7457,7 @@ async function createCommand(idOverride?: string) {
     hasOpencodeSharedServer: Boolean(profile.opencodeSharedServerUrl),
   });
 
+  if (enterprise) console.log(`[anet] 企业节点 ID ${profile.node_id}，请管理员核对并执行 anet enterprise allow-node <user_id> ${profile.node_id} 后再启动`);
   const netLabel = targetNetworkName || targetNetworkId || "global";
   console.log(`\n[anet] Created node "${id}" (${normalizeRuntime(profile)}) in network "${netLabel}"`);
   // A headless codex-app-server node gets one line telling it how to become a

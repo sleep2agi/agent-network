@@ -31,3 +31,22 @@ Documentation checks passed
 python3 scripts/check-doc-claims.py
 python3 scripts/check-doc-source-pins.py
 python3 .github/scripts/check-home-path-baseline.py
+
+Follow-up on d1538482c — independent switch, node approvals and legacy compatibility
+
+From server/, with DATABASE_URL unset
+QA_AGGREGATE_CONCURRENCY=1 bun run test $(printf -- '--file=server/%s ' src/plan*.test.ts src/node-token-privilege-http.test.ts)
+45 pass, 0 fail, 0 skip, 598 assertions. Employee HTTP suite 143 assertions.
+Re-ran the six CLI and Runtime files above — 44 pass, 0 fail, 132 assertions.
+Targeted production TypeScript diagnostics for changed server and CLI files — zero.
+
+Separate loopback checks using temporary HOME and SQLite
+1. Extracted the original CLI from 99721658b via git archive. Used ordinary node create
+   with a synthetic provider credential against the new Hub with Token Plan enabled.
+   Read the original node inbox and attempted employee lease issuance with its bound credential.
+   enterprise off, old0 created before enabling     inbox 200   lease 404
+   enterprise on,  old0 reused after enabling       inbox 200   lease 403
+   enterprise on,  old1 created after enabling      inbox 200   lease 403
+2. Repeated the SDK smoke above with the independent switch enabled and explicit admin
+   approval of the bound laptop. One SSE request, successful SDK result, spend 7 micro-USD.
+The legacy CLI check covers creation and HTTP access, not all historical Runtime binaries.

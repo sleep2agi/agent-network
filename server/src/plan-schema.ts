@@ -14,6 +14,7 @@ export const PLAN_TABLE_NAMES = [
   "plan_tokens",
   "plan_employee_grants",
   "plan_employee_keys",
+  "plan_employee_nodes",
   "plan_holds",
   "plan_ledger",
   "plan_pricing",
@@ -23,6 +24,10 @@ export const PLAN_TABLE_NAMES = [
 
 export function isPlanEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.ANET_PLAN_ENABLED === "1";
+}
+
+export function isEnterpriseModelEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isPlanEnabled(env) && env.ANET_ENTERPRISE_MODEL_ENABLED === "1";
 }
 
 export function getPlanPublicBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
@@ -60,6 +65,10 @@ CREATE INDEX IF NOT EXISTS idx_plan_tokens_net ON plan_tokens(network_id, status
 CREATE TABLE IF NOT EXISTS plan_employee_grants (
   network_id TEXT NOT NULL, user_id TEXT NOT NULL, monthly_limit INTEGER NOT NULL,
   models_json TEXT NOT NULL, PRIMARY KEY(network_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS plan_employee_nodes (
+  network_id TEXT NOT NULL, user_id TEXT NOT NULL, node_id TEXT NOT NULL, parent_id TEXT NOT NULL,
+  PRIMARY KEY(network_id,user_id,node_id,parent_id)
 );
 CREATE TABLE IF NOT EXISTS plan_employee_keys (
   token_id TEXT PRIMARY KEY, network_id TEXT NOT NULL, user_id TEXT NOT NULL,

@@ -80,20 +80,25 @@ function summary(net: string, uid: string, g: Grant, now: number) {
   };
 }
 
+// Approval snapshots active node credentials. A newly issued credential for the
+// same node id does not inherit approval (including after deletion/recreation).
+const activeBindings = `SELECT t.token_id FROM api_tokens t JOIN nodes n ON n.node_id=t.bound_node_id
+    AND n.network_id=t.network_id AND n.owner_user_id=t.user_id WHERE t.network_id=?1
+    AND t.user_id=?2 AND n.node_id=?3 AND t.scope='network' AND t.name LIKE 'node:%'
+    AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at>datetime('now'))
+    AND COALESCE(t.role,'')!='node_child' AND COALESCE(t.delegated_from_node_id,'')=''
+    AND COALESCE(n.lifecycle_state,'active')='active'`;
+
 function bound(parent: string, net: string, uid: string, node: string) {
   return (
     eligible(net, uid) &&
     db.get(
-      `SELECT 1 FROM api_tokens t JOIN nodes n ON n.node_id=t.bound_node_id
-    AND n.network_id=t.network_id AND n.owner_user_id=t.user_id WHERE t.token_id=?1 AND t.network_id=?2
-    AND t.user_id=?3 AND n.node_id=?4 AND t.scope='network' AND t.name LIKE 'node:%'
-    AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at>datetime('now'))
-    AND COALESCE(t.role,'')!='node_child' AND COALESCE(t.delegated_from_node_id,'')=''
-    AND COALESCE(n.lifecycle_state,'active')='active'`,
-      parent,
+      `${activeBindings} AND t.token_id=?4 AND EXISTS (SELECT 1 FROM plan_employee_nodes
+         WHERE network_id=?1 AND user_id=?2 AND node_id=?3 AND parent_id=?4)`,
       net,
       uid,
       node,
+      parent,
     )
   );
 }
@@ -127,11 +132,54 @@ export function employeeLease(auth: Auth) {
   });
 }
 
+function manages(auth: Auth, net: string) {
+  const role = getUserNetworkRole(auth.user.user_id, net);
+  return auth.user.role === "admin" || role === "admin" || role === "owner";
+}
+
+export function employeeNodePolicy(auth: Auth, net: string, method: string, uid: string | null, node: string | null) {
+  if (!manages(auth, net)) return deny("employee_access_denied");
+  if (!uid || !node || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(node)) return deny("invalid_employee_node", 400);
+  if (method !== "PUT" && method !== "DELETE") return deny("method_not_allowed", 405);
+  assertPlanTxSupported(db);
+  return db.transaction(() => {
+    if (!grant(net, uid, true)) return deny("employee_not_enrolled", 404);
+    if (method === "PUT") {
+      if (!eligible(net, uid)) return deny("employee_ineligible");
+      const bindings = db.all<{ token_id: string }>(activeBindings, net, uid, node);
+      if (!bindings.length) return deny("employee_node_not_found", 404);
+      for (const binding of bindings)
+        db.run(
+          "INSERT INTO plan_employee_nodes(network_id,user_id,node_id,parent_id) VALUES (?1,?2,?3,?4) ON CONFLICT DO NOTHING",
+          [net, uid, node, binding.token_id],
+        );
+    } else {
+      db.run("DELETE FROM plan_employee_nodes WHERE network_id=?1 AND user_id=?2 AND node_id=?3", [net, uid, node]);
+      db.run("UPDATE plan_employee_keys SET token_hash=NULL WHERE network_id=?1 AND user_id=?2 AND node_id=?3", [
+        net,
+        uid,
+        node,
+      ]);
+    }
+    db.run(
+      `INSERT INTO audit_log(user_id,action,target_type,target_id,network_id,detail)
+      VALUES (?1,?2,'plan_employee_node',?3,?4,?5)`,
+      [
+        auth.user.user_id,
+        method === "PUT" ? "plan_node_allow" : "plan_node_revoke",
+        node,
+        net,
+        JSON.stringify({ user_id: uid }),
+      ],
+    );
+    return json({ ok: true });
+  });
+}
+
 export function employeePolicy(auth: Auth, net: string, method: string, uid: string, data: Record<string, unknown>) {
-  const actor = auth.user.user_id,
-    role = getUserNetworkRole(actor, net);
-  const admin = auth.user.role === "admin" || role === "admin" || role === "owner";
-  if (!admin && (uid !== actor || method !== "GET" || !eligible(net, actor))) return deny("employee_access_denied");
+  const actor = auth.user.user_id;
+  if (!manages(auth, net) && (uid !== actor || method !== "GET" || !eligible(net, actor)))
+    return deny("employee_access_denied");
   if (method === "GET") {
     const g = grant(net, uid);
     if (!g) return deny("employee_not_enrolled", 404);
@@ -146,7 +194,14 @@ export function employeePolicy(auth: Auth, net: string, method: string, uid: str
         isModelAllowedByTier(tier?.allowed_models_json, m) &&
         db.get("SELECT 1 FROM plan_pricing WHERE enabled=1 AND protocol='anthropic-messages' AND model_id=?1", m),
     );
-    return json({ ok: true, ...info, anthropic_models });
+    const approved_node_ids = db
+      .all<{ node_id: string }>(
+        "SELECT DISTINCT node_id FROM plan_employee_nodes WHERE network_id=?1 AND user_id=?2 ORDER BY node_id",
+        net,
+        uid,
+      )
+      .map((r) => r.node_id);
+    return json({ ok: true, ...info, anthropic_models, approved_node_ids });
   }
   if (method !== "PUT" && method !== "DELETE") return deny("method_not_allowed", 405);
   const limit = data.monthly_limit_micro_usd,
@@ -170,6 +225,7 @@ export function employeePolicy(auth: Auth, net: string, method: string, uid: str
   return db.transaction(() => {
     if (method === "DELETE") {
       db.run("DELETE FROM plan_employee_grants WHERE network_id=?1 AND user_id=?2", [net, uid]);
+      db.run("DELETE FROM plan_employee_nodes WHERE network_id=?1 AND user_id=?2", [net, uid]);
       db.run("UPDATE plan_employee_keys SET token_hash=NULL WHERE network_id=?1 AND user_id=?2", [net, uid]);
     } else {
       db.run(

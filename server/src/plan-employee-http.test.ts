@@ -4,11 +4,12 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { register, addNetworkMember, createNetworkTokenForNode } from "./auth.js";
 import { db } from "./db.js";
 import { vaultUpsert } from "./vault.js";
-import { ensurePlanAccountRow } from "./plan-tokens.js";
+import { ensurePlanAccountRow, issuePlanToken } from "./plan-tokens.js";
 import { setPlanGatewayTransportForTest } from "./plan-gateway.js";
 
 test("employee devices share reservations, settle usage and lose access on revocation", async () => {
   process.env.ANET_PLAN_ENABLED = "1";
+  delete process.env.ANET_ENTERPRISE_MODEL_ENABLED;
   process.env.ANET_HUB_SECRET_VAULT_KEY = randomBytes(32).toString("hex");
   const owner = register("emp_owner", randomUUID() + "Z7!");
   const employee = register("emp_member", randomUUID() + "Z7!");
@@ -30,10 +31,12 @@ test("employee devices share reservations, settle usage and lose access on revoc
     VALUES (?1,'fixture',?1,'anthropic-messages',1000000,1000000,1000000,1,1,4096,1,?2)`,
       [model, new Date().toISOString()],
     );
+  db.run("UPDATE plan_pricing SET upstream_id='legacy' WHERE model_id='other'");
   const secret = randomUUID();
   vaultUpsert(net, "ENTERPRISE_TEST_KEY", secret);
   const configure = (networkId: string) =>
     (process.env.ANET_PLAN_UPSTREAMS_JSON = JSON.stringify({
+      legacy: { baseUrl: "https://api.anthropic.com/v1", apiKey: secret },
       fixture: { baseUrl: "https://api.anthropic.com/v1", vaultKey: "ENTERPRISE_TEST_KEY", networkId },
     }));
   configure(net);
@@ -50,6 +53,8 @@ test("employee devices share reservations, settle usage and lose access on revoc
   };
   const path = "employee?network_id=" + net,
     policy = path + "&user_id=" + uid;
+  const nodePath = (id: string) => "employee/nodes?network_id=" + net + "&user_id=" + uid + "&node_id=" + id;
+  const allow = (id: string) => api(owner.token!, nodePath(id), "PUT", {});
   const grant = { monthly_limit_micro_usd: 120, models: ["claude-example"] };
   const lease = (token: string) => api(token, "employee/lease", "POST");
   const balance = async () => (await api(employee.token!, path)).data;
@@ -76,6 +81,27 @@ test("employee devices share reservations, settle usage and lose access on revoc
     },
   });
   try {
+    // An upgraded Hub with only the old Plan switch exposes no employee endpoints.
+    const oldInbox = async () => {
+      const r = await fetch(`http://127.0.0.1:${hub.port}/api/inbox?alias=desktop`, {
+        headers: { Authorization: "Bearer " + b.token },
+      });
+      await r.text();
+      return r.status;
+    };
+    expect(await oldInbox()).toBe(200);
+    const legacy = issuePlanToken({
+      networkId: net,
+      ownerUserId: owner.user!.user_id,
+      createdBy: owner.user!.user_id,
+      label: "prior",
+    });
+    if (!legacy.ok) throw new Error("legacy issuance failed");
+    expect((await api(legacy.plaintext, "v1/models")).status).toBe(200);
+    expect((await api(owner.token!, policy, "PUT", grant)).status).toBe(404);
+    expect((await lease(a.token!)).status).toBe(404);
+    expect((await allow("laptop")).status).toBe(404);
+    process.env.ANET_ENTERPRISE_MODEL_ENABLED = "1";
     expect((await api(outsider.token!, policy)).status).toBe(403);
     expect((await api(employee.token!, policy, "PUT", grant)).status).toBe(403);
     expect((await lease(a.token!)).status).toBe(403);
@@ -84,12 +110,27 @@ test("employee devices share reservations, settle usage and lose access on revoc
     expect((await api(owner.token!, policy, "PUT", { ...grant, models: ["*"] })).status).toBe(400);
     expect((await api(a.token!, policy, "PUT", grant)).status).toBe(403);
     expect((await lease(employee.token!)).status).toBe(403);
+    expect((await lease(a.token!)).status).toBe(403);
+    expect((await api(employee.token!, nodePath("laptop"), "PUT", {})).status).toBe(403);
+    expect((await api(a.token!, nodePath("laptop"), "PUT", {})).status).toBe(403);
+    expect((await allow("missing")).status).toBe(404);
+    expect((await allow("laptop")).status).toBe(200);
+    expect(await oldInbox()).toBe(200);
+    expect((await lease(b.token!)).status).toBe(403);
+    expect((await allow("desktop")).status).toBe(200);
+    expect((await balance()).approved_node_ids).toEqual(["desktop", "laptop"]);
     const first = await lease(a.token!),
       second = await lease(b.token!);
     expect([first.status, second.status]).toEqual([200, 200]);
     const one = first.data.token,
       two = second.data.token;
     expect((await api(one, "v1/models")).data.data.map((m: any) => m.id)).toEqual(grant.models);
+    process.env.ANET_ENTERPRISE_MODEL_ENABLED = "0";
+    expect((await ask(one)).status).toBe(401);
+    expect((await api(one, "v1/models")).status).toBe(401);
+    expect((await lease(a.token!)).status).toBe(404);
+    expect((await api(legacy.plaintext, "v1/models")).status).toBe(200);
+    process.env.ANET_ENTERPRISE_MODEL_ENABLED = "1";
     expect((await ask(one, "other")).status).toBe(403);
     configure("foreign");
     expect((await ask(one)).status).toBe(503);
@@ -102,19 +143,40 @@ test("employee devices share reservations, settle usage and lose access on revoc
     release();
     expect((await pending).status).toBe(200);
     expect(await balance()).toMatchObject({ held_micro_usd: 0, spent_micro_usd: 7, remaining_micro_usd: 113 });
+    for (const enabled of ["0", "1"]) {
+      process.env.ANET_ENTERPRISE_MODEL_ENABLED = enabled;
+      expect((await api(legacy.plaintext, "v1/models")).data.data.map((m: any) => m.id)).toEqual(["other"]);
+      expect((await ask(legacy.plaintext)).status).toBe(503);
+      expect((await ask(legacy.plaintext, "other")).status).toBe(200);
+    }
+    expect((await balance()).spent_micro_usd).toBe(7);
     fail = true;
     expect((await ask(two)).status).toBeGreaterThanOrEqual(500);
     expect((await balance()).remaining_micro_usd).toBe(113);
+    expect((await api(owner.token!, nodePath("desktop"), "DELETE")).status).toBe(200);
+    expect((await ask(two)).status).toBe(401);
+    expect(await oldInbox()).toBe(200);
+    expect((await lease(b.token!)).status).toBe(403);
+    expect((await api(one, "v1/models")).status).toBe(200);
+    expect((await allow("desktop")).status).toBe(200);
+    expect((await ask(two)).status).toBe(401);
+    const replacement = device("desktop");
+    expect(replacement.ok).toBe(true);
+    expect((await lease(replacement.token!)).status).toBe(403);
+    const desktop = (await lease(b.token!)).data.token;
+    expect((await api(desktop, "v1/models")).status).toBe(200);
     db.run("UPDATE users SET status='disabled' WHERE user_id=?1", [uid]);
     expect((await ask(one)).status).toBe(401);
     db.run("UPDATE users SET status='active' WHERE user_id=?1", [uid]);
     db.run("UPDATE nodes SET owner_user_id=NULL WHERE node_id='desktop'");
-    expect((await ask(two)).status).toBe(401);
+    expect((await ask(desktop)).status).toBe(401);
     expect((await api(owner.token!, policy, "DELETE")).status).toBe(200);
     expect((await ask(one)).status).toBe(401);
     expect((await api(owner.token!, policy, "PUT", grant)).status).toBe(200);
     expect((await ask(one)).status).toBe(401);
     expect((await balance()).spent_micro_usd).toBe(7);
+    expect((await lease(a.token!)).status).toBe(403);
+    expect((await allow("laptop")).status).toBe(200);
     const renewed = (await lease(a.token!)).data.token;
     expect((await api(renewed, "v1/models")).status).toBe(200);
     db.run("UPDATE network_members SET agent_access='granted' WHERE network_id=?1 AND user_id=?2", [net, uid]);
@@ -127,7 +189,7 @@ test("employee devices share reservations, settle usage and lose access on revoc
     expect((await ask(last)).status).toBe(401);
     db.run("UPDATE plan_holds SET created_at='2000-01-01T00:00:00.000Z'");
     expect((await balance()).remaining_micro_usd).toBe(120);
-    expect(calls).toBe(2);
+    expect(calls).toBe(4);
   } finally {
     release();
     setPlanGatewayTransportForTest(null);

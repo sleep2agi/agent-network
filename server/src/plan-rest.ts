@@ -2,10 +2,10 @@
 // Default-off (`ANET_PLAN_ENABLED !== '1'` -> 404 plan_disabled), `allowQueryToken: false`
 // enforced at caller, `Cache-Control: private, no-store`, strict role & cross-network isolation.
 
-import { employeeLease, employeePolicy } from "./plan-employee.js";
+import { employeeLease, employeeNodePolicy, employeePolicy } from "./plan-employee.js";
 import { db } from "./db.js";
 import { getUserNetworkRole, resolveToken } from "./auth.js";
-import { getPlanPublicBaseUrl, isPlanEnabled } from "./plan-schema.js";
+import { getPlanPublicBaseUrl, isEnterpriseModelEnabled, isPlanEnabled } from "./plan-schema.js";
 import { issuePlanToken, listPlanTokens, revokePlanToken } from "./plan-tokens.js";
 import { createPlanVoucher, listPlanVouchers, redeemPlanVoucher } from "./plan-vouchers.js";
 import { checkPlanStatusForNetwork, disablePlanForNetwork, enablePlanForNetwork } from "./plan-provider-bridge.js";
@@ -66,6 +66,9 @@ export async function handlePlanRestRequest(args: {
   const { req, url, rawToken, env = process.env } = args;
   if (!isPlanEnabled(env)) return json({ ok: false, error: "plan_disabled" }, 404);
 
+  if ((url.pathname === "/api/plan/employee" || url.pathname.startsWith("/api/plan/employee/")) &&
+      !isEnterpriseModelEnabled(env)) return json({ ok: false, error: "enterprise_disabled" }, 404);
+
   const resolved = rawToken ? resolveToken(rawToken) : null;
   if (!resolved) return json({ ok: false, error: rawToken ? "invalid_token" : "auth_required" }, 401);
   if (url.pathname === "/api/plan/employee/lease" && req.method === "POST") {
@@ -110,9 +113,12 @@ export async function handlePlanRestRequest(args: {
   const net = db.get<{ owner_id: string }>("SELECT owner_id FROM networks WHERE network_id = ?1", netId);
   if (!net) return json({ ok: false, error: "network_not_found" }, 404);
 
-  if (path === "/api/plan/employee") {
+  if (path === "/api/plan/employee" || path === "/api/plan/employee/nodes") {
     if (!rawToken?.startsWith("utok_")) return json({ok:false,error:"user_token_required"},403);
     const uid = url.searchParams.get("user_id") ?? resolved.user.user_id;
+    if (path.endsWith("/nodes")) {
+      return employeeNodePolicy(resolved, netId, req.method, url.searchParams.get("user_id"), url.searchParams.get("node_id"));
+    }
     return employeePolicy(resolved,netId,req.method,uid,data);
   }
 

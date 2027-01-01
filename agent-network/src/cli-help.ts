@@ -60,7 +60,7 @@ Commands:
   migrate-token-to-envref <n>   Move a node's token out of config.json into .env
 
 Run 'anet node <command> --help' for details.`,
-  "enterprise": `Usage: anet enterprise status [user_id] | grant <user_id> <monthly_micro_usd> <model...> | revoke <user_id>`,
+  "enterprise": `Usage: anet enterprise status [user_id] | grant <user_id> <monthly_micro_usd> <model...> | revoke <user_id> | allow-node <user_id> <node_id> | revoke-node <user_id> <node_id>`,
   "node create": `Usage: anet node create <name> [options]
 
 Create a new agent node in ./.anet/nodes/<name>/ and register it on the Hub.

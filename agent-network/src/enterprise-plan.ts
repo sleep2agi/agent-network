@@ -1,5 +1,6 @@
 type Session = { hub?: string; token?: string; network_id?: string };
-const usage = "anet enterprise status [user_id] | grant <user_id> <monthly_micro_usd> <model...> | revoke <user_id>";
+const usage =
+  "anet enterprise status [user_id] | grant <user_id> <monthly_micro_usd> <model...> | revoke <user_id> | allow-node <user_id> <node_id> | revoke-node <user_id> <node_id>";
 
 export function enterpriseHub(gc: Session) {
   if (!gc.hub || !gc.token?.startsWith("utok_")) throw new Error("请先执行 anet login");
@@ -12,7 +13,9 @@ export function enterpriseHub(gc: Session) {
 
 export async function enterpriseCommand(gc: Session, args: string[]) {
   const [action, uid, amount, ...models] = args;
+  const nodeAction = action === "allow-node" || action === "revoke-node";
   if (!(
+    (nodeAction && uid && amount && args.length === 3) ||
     (action === "status" && args.length <= 2) ||
     (action === "revoke" && uid && args.length === 2) ||
     (action === "grant" && uid && /^\d+$/.test(amount) && Number.isSafeInteger(Number(amount)) && models.length)
@@ -22,10 +25,16 @@ export async function enterpriseCommand(gc: Session, args: string[]) {
   if (!gc.network_id) throw new Error("请先执行 anet network use <name>");
   const query = new URLSearchParams({ network_id: gc.network_id });
   if (uid) query.set("user_id", uid);
-  const res = await fetch(hub + "/api/plan/employee?" + query, {
-    method: action === "grant" ? "PUT" : action === "revoke" ? "DELETE" : "GET",
+  if (nodeAction) query.set("node_id", amount);
+  const res = await fetch(hub + "/api/plan/employee" + (nodeAction ? "/nodes?" : "?") + query, {
+    method: action === "grant" || action === "allow-node" ? "PUT" : action === "status" ? "GET" : "DELETE",
     headers: { Authorization: "Bearer " + gc.token, "Content-Type": "application/json" },
-    body: action === "grant" ? JSON.stringify({ monthly_limit_micro_usd: Number(amount), models }) : undefined,
+    body:
+      action === "allow-node"
+        ? "{}"
+        : action === "grant"
+          ? JSON.stringify({ monthly_limit_micro_usd: Number(amount), models })
+          : undefined,
     redirect: "error",
     signal: AbortSignal.timeout(10000),
   });
@@ -51,6 +60,7 @@ export async function enterpriseCommand(gc: Session, args: string[]) {
         spent_micro_usd,
         held_micro_usd,
         remaining_micro_usd,
+        approved_node_ids: data.approved_node_ids,
         models: data.models,
         anthropic_models,
       }
