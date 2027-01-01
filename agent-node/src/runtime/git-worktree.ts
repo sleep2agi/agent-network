@@ -135,6 +135,25 @@ function realpathIfExists(p: string): string | null {
   }
 }
 
+// Git can enumerate a sibling worktree before its commondir has been written.
+// Queue metadata transactions only. Each gate resolves even if its owner throws.
+const worktreeTails = new Map<string, Promise<void>>();
+
+export async function withRepoWorktreeLock<T>(repoRoot: string, fn: () => Promise<T>): Promise<T> {
+  const key = realpathIfExists(repoRoot) ?? resolve(repoRoot);
+  const previous = worktreeTails.get(key);
+  let release!: () => void;
+  const gate = new Promise<void>(resolveGate => { release = resolveGate; });
+  worktreeTails.set(key, gate);
+  try {
+    await previous;
+    return await fn();
+  } finally {
+    release();
+    if (worktreeTails.get(key) === gate) worktreeTails.delete(key);
+  }
+}
+
 function existsOrSymlink(p: string): boolean {
   try {
     lstatSync(p);
@@ -368,9 +387,6 @@ export interface PrepareGitWorktreeOptions {
  * an isolated Git worktree via `git worktree add -b <branch> -- <path> <base>`.
  */
 export async function prepareGitWorktree(opts: PrepareGitWorktreeOptions): Promise<PreparedGitWorktree> {
-  const platform = opts.workdirEnv.platform ?? process.platform;
-  const p = pathApi(platform);
-
   // 1. Validate source directory exists and is a real Git repo.
   let sourceStat;
   try {
@@ -411,6 +427,16 @@ export async function prepareGitWorktree(opts: PrepareGitWorktreeOptions): Promi
     throw new GitWorktreeError("git_worktree_base_not_found", `base ref '${baseBranch}' does not resolve to a commit in ${sourceRepo}`);
   }
   const baseCommit = baseRes.stdout.trim();
+
+  return withRepoWorktreeLock(sourceRepo, () =>
+    addWorktreeLocked(opts, sourceRepo, branch, baseBranch, baseCommit));
+}
+
+async function addWorktreeLocked(
+  opts: PrepareGitWorktreeOptions, sourceRepo: string, branch: string, baseBranch: string, baseCommit: string,
+): Promise<PreparedGitWorktree> {
+  const platform = opts.workdirEnv.platform ?? process.platform;
+  const p = pathApi(platform);
 
   // 4. Reject if branch already exists locally or is checked out in any worktree.
   const branchExists = await runGit(["-C", sourceRepo, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`]);
@@ -507,6 +533,10 @@ export async function prepareGitWorktree(opts: PrepareGitWorktreeOptions): Promi
  * ago and has no user work). Never throws.
  */
 export async function rollbackGitWorktree(wt: PreparedGitWorktree): Promise<GitWorktreeRollbackResult> {
+  return withRepoWorktreeLock(wt.sourceRepo, () => rollbackLocked(wt));
+}
+
+async function rollbackLocked(wt: PreparedGitWorktree): Promise<GitWorktreeRollbackResult> {
   const errors: string[] = [];
   let worktreeRemoved = false;
   let branchDeleted = false;
@@ -591,6 +621,12 @@ export async function inspectGitWorktreeCleanliness(
   worktreePath: string,
   platform: NodeJS.Platform = process.platform,
 ): Promise<WorktreeCleanlinessResult> {
+  return withRepoWorktreeLock(sourceRepo, () => inspectLocked(sourceRepo, worktreePath, platform));
+}
+
+async function inspectLocked(
+  sourceRepo: string, worktreePath: string, platform: NodeJS.Platform,
+): Promise<WorktreeCleanlinessResult> {
   const realSource = realpathIfExists(sourceRepo);
   const realWorktree = realpathIfExists(worktreePath);
   if (!realSource || !realWorktree) {
@@ -641,7 +677,11 @@ export async function removeGitWorktreeSafely(
   worktreePath: string,
   platform: NodeJS.Platform = process.platform,
 ): Promise<void> {
-  const check = await inspectGitWorktreeCleanliness(sourceRepo, worktreePath, platform);
+  return withRepoWorktreeLock(sourceRepo, () => removeLocked(sourceRepo, worktreePath, platform));
+}
+
+async function removeLocked(sourceRepo: string, worktreePath: string, platform: NodeJS.Platform): Promise<void> {
+  const check = await inspectLocked(sourceRepo, worktreePath, platform);
   if (!check.registered) {
     throw new GitWorktreeError("git_worktree_not_registered", check.reason || `${worktreePath} is not a registered worktree of ${sourceRepo}`);
   }

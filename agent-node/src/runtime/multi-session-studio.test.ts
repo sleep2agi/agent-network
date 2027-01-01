@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -94,7 +95,7 @@ function makeTempRoot(): string {
   return dir;
 }
 
-function initFixtureRepo(root: string): {
+function initFixtureRepo(root: string, seedRepo?: string): {
   repoDir: string;
   wtParentDir: string;
   handoffDir: string;
@@ -112,6 +113,10 @@ function initFixtureRepo(root: string): {
   mkdirSync(handoffDir, { recursive: true });
   mkdirSync(roSnapDir, { recursive: true });
 
+  if (seedRepo) {
+    cpSync(seedRepo, repoDir, { recursive: true });
+    return { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome };
+  }
   git(repoDir, ["init", "-b", "main"]);
   git(repoDir, ["config", "user.name", "Studio Test"]);
   git(repoDir, ["config", "user.email", "studio@test.local"]);
@@ -5006,8 +5011,41 @@ describe("#6817 User-controlled parallel sessions", () => {
     expect(sessionTarget("终态回件", false, { ...hub, receiptExpected: false }).primaryOnly).toBe(true);
   });
 
+  // Copy only the pristine fixture. Each test owns its .git, index, refs and
+  // worktrees, without repeating init/config/add/commit under CPU contention.
+  let seedRoot: string | undefined;
+  let seedRepo: string | undefined;
+  function parallelFixture() {
+    if (!seedRepo) {
+      seedRoot = mkdtempSync(join(tmpdir(), "studio-seed-"));
+      seedRepo = initFixtureRepo(seedRoot).repoDir;
+    }
+    return initFixtureRepo(makeTempRoot(), seedRepo);
+  }
+  afterAll(() => {
+    if (seedRoot) rmSync(seedRoot, { recursive: true, force: true });
+    seedRoot = seedRepo = undefined;
+  });
+
+  // Trace2: ~20 Git processes per secondary (prepare, handoff, cleanup).
+  // Under extreme CPU contention even 117 of 150 processes took 33s.
+  // Budget per worktree, including both setup and teardown.
+  const gitBudgetMs = (slots: number) => 5_000 + 8_000 * (slots - 1);
+  type Job = ReturnType<MultiSessionStudio["dispatch"]>;
+
+  // These workers cannot finish until the test releases their gates. A dispatch
+  // settling before the start barrier means waiting for its signal is futile.
+  async function waitForStarts(signals: { promise: Promise<void> }[], heldJobs: Job[]) {
+    await Promise.race([
+      Promise.all(signals.map(s => s.promise)),
+      ...heldJobs.map(job => job.then(result => {
+        throw new Error(`Task ${result.taskId} exited before worker barrier: ${result.replyText}`);
+      })),
+    ]);
+  }
+
   test("live 3 → 8 resumes the queued delivery once, then 8 → 2 counts high slots without interrupting them", async () => {
-    const { repoDir, wtParentDir, handoffDir, fakeHome } = initFixtureRepo(makeTempRoot());
+    const { repoDir, wtParentDir, handoffDir, fakeHome } = parallelFixture();
     const config = resolveMultiSessionConfig({ experimentalMultiSession: { enabled: true, maxWriteWorkers: 3 } });
     const holds = Array.from({ length: 10 }, () => createDeferred());
     const starts = holds.map(() => createDeferred());
@@ -5029,17 +5067,18 @@ describe("#6817 User-controlled parallel sessions", () => {
     const submit = (id: number) => studio.dispatch({ taskId: String(id), text: "work", from: "admin",
       authenticatedNodeOwner: true, inboxId: "delivery-" + id, onQueueReceipt: async () => {} });
     const snap = () => parallelSnapshot(config, true, true, studio);
+    const jobs: Job[] = [];
     try {
-      const jobs = [0, 1, 2].map(submit);
-      await Promise.all(starts.slice(0, 3).map(s => s.promise));
+      jobs.push(...[0, 1, 2].map(submit));
+      await waitForStarts(starts.slice(0, 3), jobs);
       jobs.push(submit(3));
       expect(snap()).toMatchObject({ max_slots: 3, waiting: 1 });
       for (const n of [1, 2.5, 9]) expect(() => studio.resizeWriteLimit(n)).toThrow();
       studio.resizeWriteLimit(8);
-      await starts[3].promise;
+      await waitForStarts([starts[3]], [jobs[3]]);
       expect(grants).toEqual(["3"]);
       jobs.push(...[4, 5, 6, 7].map(submit));
-      await Promise.all(starts.slice(4, 8).map(s => s.promise));
+      await waitForStarts(starts.slice(4, 8), jobs.slice(4));
       jobs.push(submit(8));
       expect(snap()).toMatchObject({ max_slots: 8, waiting: 1 });
       expect(snap().slots).toHaveLength(8);
@@ -5053,7 +5092,7 @@ describe("#6817 User-controlled parallel sessions", () => {
       expect(snap().waiting).toBe(2);
       expect(ran).toHaveLength(8);
       holds[6].resolve();
-      await starts[8].promise;
+      await waitForStarts([starts[8]], [jobs[8]]);
       expect(snap().slots.map(s => s.slot)).toEqual([1, 8]);
       expect(snap().waiting).toBe(1);
       holds.slice(7).forEach(h => h.resolve());
@@ -5064,11 +5103,12 @@ describe("#6817 User-controlled parallel sessions", () => {
     } finally {
       holds.forEach(h => h.resolve());
       await studio.close();
+      await Promise.allSettled(jobs);
     }
-  }, 15_000);
+  }, gitBudgetMs(8));
 
   for (const n of [2, 3, 4, 8]) test(`main stays live, ${n} slots run in isolation and a consult queues inside the cap`, async () => {
-    const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = initFixtureRepo(makeTempRoot());
+    const { repoDir, wtParentDir, handoffDir, roSnapDir, fakeHome } = parallelFixture();
     expect(supportsParallelWorkspace(repoDir)).toBe(true);
     expect(supportsParallelWorkspace(fakeHome)).toBe(false);
     expect(supportsParallelWorkspace(join(repoDir, "packages"))).toBe(false);
@@ -5104,45 +5144,57 @@ describe("#6817 User-controlled parallel sessions", () => {
         return { replyText: String(input.slot) };
       },
     });
-    const submit = (taskId: string, text = "independent", primaryOnly = false) => studio.dispatch({
+    const dispatch = (taskId: string, text = "independent", primaryOnly = false) => studio.dispatch({
       workerEvidence: { submitted() {}, activity() {}, consumed: () => { startedBy.push(taskId); } },
       onStage: update => { stages.push(update.detail || ""); },
       taskId, text, primaryOnly, from: "admin", authenticatedNodeOwner: true, inboxId: "i-" + taskId,
       imagePaths: taskId.startsWith("other-") ? ["/images/" + taskId + ".png", "/images/" + taskId + ".jpg"] : undefined,
     });
-    const a = submit("primary", "personal-message-A");
-    await started[0].promise;
-    const parallel = held.slice(1).map((_, i) => submit("other-" + i));
-    await Promise.all(started.map(s => s.promise));
-    for (let i = 0; i < n - 1; i++) {
-      expect(seenImages.get("other-" + i)).toEqual([`/images/other-${i}.png`, `/images/other-${i}.jpg`]);
+    const jobs: Job[] = [];
+    const submit = (...args: Parameters<typeof dispatch>) => {
+      const job = dispatch(...args);
+      jobs.push(job);
+      return job;
+    };
+    try {
+      const a = submit("primary", "personal-message-A");
+      await waitForStarts([started[0]], [a]);
+      const parallel = held.slice(1).map((_, i) => submit("other-" + i));
+      await waitForStarts(started, [a, ...parallel]);
+      for (let i = 0; i < n - 1; i++) {
+        expect(seenImages.get("other-" + i)).toEqual([`/images/other-${i}.png`, `/images/other-${i}.jpg`]);
+      }
+      expect(seenImages.get("primary")).toBeUndefined();
+      expect(injected.join(" ")).not.toContain("/images/");
+      expect(paths.size).toBe(n);
+      const consult = submit("consult", "[readonly] check current state");
+      const fixed = submit("pinned", "more", true);
+      const snap = parallelSnapshot(config, true, true, studio);
+      expect(snap.slots.every(s => /^[a-f0-9]{16}$/.test(s.task_ref))).toBe(true);
+      expect(snap.slots.map(({ slot, phase }) => ({ slot, phase }))).toEqual(held.map((_, i) => ({ slot: i + 1, phase: "running" })));
+      expect(snap.waiting).toBe(2);
+      expect(startedBy.sort()).toEqual(parallel.map((_, i) => "other-" + i));
+      expect(stages.join(" ")).not.toMatch(/lane=|slot=|reason=/);
+      expect(JSON.stringify(snap)).not.toMatch(/private-|independent|other-|admin|\/tmp\/|\/images\//);
+      expect(observed.length).toBe(n);
+      held.slice(1).forEach(d => d.resolve());
+      const read = await consult;
+      expect(read.lane).toBe("readonly_fast");
+      expect(read.workerSlot).toBeGreaterThan(1);
+      expect(read.replyText).toBe(String(read.workerSlot));
+      expect(injected.join(" ")).not.toContain("personal-message-A");
+      expect(injected.every(text => text.includes("redlines:"))).toBe(true);
+      expect(observed).not.toContain("pinned");
+      held[0].resolve();
+      expect((await a).workerSlot).toBe(1);
+      expect((await fixed).workerSlot).toBe(1);
+      expect((await Promise.all(parallel)).every(r => !r.failed && r.workerSlot! > 1)).toBe(true);
+      expect(studio.getActiveSlots()).toEqual([]);
+      expect(studio.getWaitingCount()).toBe(0);
+    } finally {
+      held.forEach(h => h.resolve());
+      await studio.close();
+      await Promise.allSettled(jobs);
     }
-    expect(seenImages.get("primary")).toBeUndefined();
-    expect(injected.join(" ")).not.toContain("/images/");
-    expect(paths.size).toBe(n);
-    const consult = submit("consult", "[readonly] check current state");
-    const fixed = submit("pinned", "more", true);
-    const snap = parallelSnapshot(config, true, true, studio);
-    expect(snap.slots.every(s => /^[a-f0-9]{16}$/.test(s.task_ref))).toBe(true);
-    expect(snap.slots.map(({ slot, phase }) => ({ slot, phase }))).toEqual(held.map((_, i) => ({ slot: i + 1, phase: "running" })));
-    expect(snap.waiting).toBe(2);
-    expect(startedBy.sort()).toEqual(parallel.map((_, i) => "other-" + i));
-    expect(stages.join(" ")).not.toMatch(/lane=|slot=|reason=/);
-    expect(JSON.stringify(snap)).not.toMatch(/private-|independent|other-|admin|\/tmp\/|\/images\//);
-    expect(observed.length).toBe(n);
-    held.slice(1).forEach(d => d.resolve());
-    const read = await consult;
-    expect(read.lane).toBe("readonly_fast");
-    expect(read.workerSlot).toBeGreaterThan(1);
-    expect(read.replyText).toBe(String(read.workerSlot));
-    expect(injected.join(" ")).not.toContain("personal-message-A");
-    expect(injected.every(text => text.includes("redlines:"))).toBe(true);
-    expect(observed).not.toContain("pinned");
-    held[0].resolve();
-    expect((await a).workerSlot).toBe(1);
-    expect((await fixed).workerSlot).toBe(1);
-    expect((await Promise.all(parallel)).every(r => !r.failed && r.workerSlot! > 1)).toBe(true);
-    expect(studio.getActiveSlots()).toEqual([]);
-    expect(studio.getWaitingCount()).toBe(0);
-  });
+  }, gitBudgetMs(n));
 });
