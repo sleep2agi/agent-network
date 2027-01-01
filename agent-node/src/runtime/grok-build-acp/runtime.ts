@@ -1,3 +1,4 @@
+import { grokImagePrompt, type GrokImageInput } from "../readable-attachment-prompt";
 import { acpFileCapabilities, type AcpPermissionPolicy } from "../acp-runner/permission-policy";
 import { setActiveAcpTurn, clearActiveAcpTurn, cancelActiveAcpTurn, type ActiveAcpTurn } from "../acp-runner/active-turn";
 import { attachAcpUserReplyText } from "../acp-runner/user-error";
@@ -94,6 +95,7 @@ export interface GrokSwitchReceipt {
 }
 
 // A warm hit may reuse evidence only from this exact ACP child.
+const imageClients = new WeakSet<GrokAcpClient>();
 const evidence = new WeakMap<GrokAcpClient, Partial<Record<GrokSwitchAxis, GrokSwitchReceipt>>>();
 function receipt(client: GrokAcpClient, opts: GrokAcpTurnOptions, axis: GrokSwitchAxis, value: GrokSwitchReceipt) {
   if ((opts.runtimeLabel ?? "grok") !== "grok") return;
@@ -105,6 +107,7 @@ export interface GrokAcpTurnOptions {
   onSwitch?: (axis: GrokSwitchAxis, value: GrokSwitchReceipt) => void;
   permissions?: AcpPermissionPolicy;
   prompt: string;
+  images?: readonly GrokImageInput[];
   cwd?: string;
   sessionId?: string;
   /**
@@ -356,6 +359,7 @@ export class GrokModelMismatchError extends Error {
 }
 
 interface InitializeResponse {
+  agentCapabilities?: { promptCapabilities?: { image?: boolean } };
   authMethods?: Array<{ id?: string; name?: string }>;
 }
 
@@ -808,6 +812,7 @@ async function runGrokAcpTurnCore(
       opts.onPhase?.("connecting");
       openingSession = true;
       const init = await client.request<InitializeResponse>("initialize", initParams, handshakeTimeoutMs);
+      if (grok && init.agentCapabilities?.promptCapabilities?.image === true) imageClients.add(client);
       initResponseForHook = init;
       noteCatalog(init);
       const authMethod = selectAuthMethod(init, childEnv, opts.authMethodPreference, opts.runtimeLabel ?? "grok");
@@ -862,6 +867,10 @@ async function runGrokAcpTurnCore(
     // Board #656. The idle timer belongs to one prompt request. A capacity
     // rejection settles that request (timer cleared) before the backoff, so
     // the wait is not an idle timeout. Same session, same prompt, no model change.
+    // Pin the exact same blocks for bounded capacity retries on this client.
+    const prompt = grok && opts.images?.length
+      ? grokImagePrompt(opts.prompt, opts.images, imageClients.has(client))
+      : [{ type: "text", text: opts.prompt }];
     let promptResponse: unknown;
     let capacityRetries = 0;
     for (;;) {
@@ -901,7 +910,7 @@ async function runGrokAcpTurnCore(
           submitted = true;
           const promptRequest = client.requestWithIdleTimeout("session/prompt", {
             sessionId,
-            prompt: [{ type: "text", text: opts.prompt }],
+            prompt,
           }, timeoutMs);
           // An observer exception must not orphan a rejecting transport promise.
           try { opts.onSubmitted?.(); } catch (error) {
