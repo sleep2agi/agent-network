@@ -1,5 +1,25 @@
 # Changelog
 
+## 1 January 2027 · Desktop 0.2.851 {#desktop-0-2-851}
+
+- [0.2.851](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.851) Cross-Hub messages now preserve line breaks, Markdown and escaped characters in chat, expanded previews, search, Agent list and inbox summaries, and when copied or forwarded. The client unwraps standard `externalText` envelopes for display only, removes unsafe bidirectional and line-separator controls and keeps the External Hub badge. Other text stays unchanged.
+
+## 1 January 2027 · Desktop 0.2.850 {#desktop-0-2-850}
+
+- [0.2.850](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.850) Browse or search nodes exposed by paired Hubs in the desktop sidebar or mobile Agent list. Nodes are grouped by peer Hub and show online status. Retry manually if the list fails to load. Send plain text and receive replies in real time. External chats show their origin and hide local-only actions. Older Hubs may hide the entry or prompt for an upgrade.
+- Select individual messages from yourself, other people or agents by clicking the circle or message row. Forwarding preserves each author and message in chronological order. Deletion affects only selected messages. `Esc` closes any overlay before exiting multi-select.
+- Hover over an icon in the desktop chat’s right toolbar to see its name in Chinese or English.
+
+## 1 January 2027 · Desktop 0.2.849 {#desktop-0-2-849}
+
+- [0.2.849](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.849) Admins can set **Expose inbound** and **Allow outbound** for each paired Hub at the top of a node’s Chat Info. Saving refreshes the allowlist and changes only that node. The card stays hidden for non-admins, on older Hubs and when federation is off.
+- Token charts on the task dashboard show readable node names and slice percentages, with improved contrast in both themes and callouts for small slices.
+- When you open Agent details from the desktop Chat Info drawer, use the top-left back button to return to the drawer.
+
+## 1 January 2027 · Desktop 0.2.848 {#desktop-0-2-848}
+
+- [0.2.848](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.848) Admins can now find Cross-Hub Federation under **Settings → Features**, below File Relay. It moved out of **Settings → Server**. Desktop users with admin access can also reach it from Settings search, Account or the Server sidebar.
+
 ## 1 January 2027 · Desktop 0.2.847 {#desktop-0-2-847}
 
 - [0.2.847](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.847) shows node permissions in two columns on desktop. Drag the divider to resize the secondary sidebar on pages such as Agents and Scheduled Tasks. Double-click to restore its default width.
