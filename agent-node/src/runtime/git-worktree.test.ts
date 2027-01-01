@@ -8,6 +8,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,6 +22,7 @@ import {
   readWorktreeMetadataFromConfig,
   removeGitWorktreeSafely,
   rollbackGitWorktree,
+  withRepoWorktreeLock,
 } from "./git-worktree.js";
 import {
   _resetAnetBinAbsForTest,
@@ -157,6 +159,44 @@ describe("prepareGitWorktree / rollbackGitWorktree / removeGitWorktreeSafely —
   afterEach(() => {
     if (root) rmSync(root, { recursive: true, force: true });
   });
+
+  test("repo aliases queue in order across failure while other roots progress", async () => {
+    const alias = join(home, "alias");
+    symlinkSync(repo, alias, "junction");
+    const seen: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const first = withRepoWorktreeLock(repo, async () => {
+      seen.push(1);
+      await gate;
+      throw new Error("injected");
+    });
+    const second = withRepoWorktreeLock(alias, async () => { seen.push(2); });
+    const third = withRepoWorktreeLock(repo, async () => { seen.push(3); });
+    try {
+      await withRepoWorktreeLock(home, async () => { seen.push(0); });
+      expect(seen).toEqual([1, 0]);
+    } finally {
+      release();
+      await Promise.allSettled([first, second, third]);
+    }
+    await expect(first).rejects.toThrow("injected");
+    expect(seen).toEqual([1, 0, 2, 3]);
+  });
+
+  test("concurrent adds and mixed removals leave only the main worktree", async () => {
+    const trees = await Promise.all(Array.from({ length: 7 }, (_, i) => prepareGitWorktree({
+      sourceDir: repo, nodeName: "slot-" + i, spec: { enabled: true },
+      workdirEnv: { home, platform: process.platform },
+    })));
+    expect(new Set(trees.map(wt => wt.worktreePath)).size).toBe(7);
+    await Promise.all(trees.map(async (wt, i) => {
+      if (i % 2) await removeGitWorktreeSafely(repo, wt.worktreePath);
+      else expect((await rollbackGitWorktree(wt)).errors).toEqual([]);
+      expect(existsSync(wt.worktreePath)).toBe(false);
+    }));
+    expect(git(repo, ["worktree", "list", "--porcelain"]).match(/^worktree /gm)).toHaveLength(1);
+  }, 30_000);
 
   test("creates isolated sibling worktree outside source repo with clean source status", async () => {
     const wt = await prepareGitWorktree({

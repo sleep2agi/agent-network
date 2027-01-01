@@ -63,6 +63,7 @@ import {
 } from "./codex-app-server/queue-receipt";
 import {
   prepareGitWorktree,
+  withRepoWorktreeLock,
   type PreparedGitWorktree,
 } from "./git-worktree";
 import { isTrustedInboundLocalOwnerMessage } from "./local-attachment-path";
@@ -1804,6 +1805,13 @@ export function relocateWorktreeLocalAttachments(opts: {
  * before deletion — refusing deletion on branch drift! NEVER runs repo-wide `git worktree prune`!
  */
 export async function cleanupOwnedStudioWorktree(
+  wt: OwnedStudioWorktree,
+  opts: { expectedGeneration: string; deleteBranch?: boolean },
+): Promise<OwnedWorktreeCleanupResult> {
+  return withRepoWorktreeLock(wt.sourceRepo, () => cleanupOwnedLocked(wt, opts));
+}
+
+async function cleanupOwnedLocked(
   wt: OwnedStudioWorktree,
   opts: { expectedGeneration: string; deleteBranch?: boolean },
 ): Promise<OwnedWorktreeCleanupResult> {
