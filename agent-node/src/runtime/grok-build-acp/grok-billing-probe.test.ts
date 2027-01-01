@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createGrokBillingProber, probeGrokBillingStandalone } from "./grok-billing-probe";
 import type { GrokQuotaSnapshot } from "./grok-usage-quota";
 
-function writeFakeBillingAcp(dir: string, mode: "ok" | "unauth" | "unsupported" | "bad_json"): string {
+function writeFakeBillingAcp(dir: string, mode: "ok" | "unauth" | "unsupported" | "bad_json" | "timeout" | "exit0" | "unknown"): string {
   const scriptPath = join(dir, `fake-grok-${mode}.cjs`);
   const script = `#!/usr/bin/env node
 const readline = require("node:readline");
@@ -27,6 +27,12 @@ rl.on("line", (line) => {
   }
   if (msg.method === "_x.ai/billing") {
     const mode = ${JSON.stringify(mode)};
+    if (mode === "timeout") return;
+    if (mode === "exit0" || mode === "unknown") {
+      const result = mode === "exit0" ? { message: "You are not authenticated.", used_percent: 0 }
+        : { status: "unknown", remaining_pct: 0 };
+      return process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n", () => process.exit(0));
+    }
     if (mode === "ok") {
       process.stdout.write(JSON.stringify({
         jsonrpc: "2.0",
@@ -203,4 +209,34 @@ describe("#6182 grok-billing-probe: standalone ACP probe & throttled coordinator
     expect(rForced?.remaining_pct).toBe(55);
     expect(calls).toBe(2);
   });
+});
+
+test("#61 timeout, unauthenticated exit 0 and unknown billing never synthesize quota", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "billing-unknown-"));
+  try {
+    for (const mode of ["timeout", "exit0", "unknown"] as const) {
+      expect(await probeGrokBillingStandalone({ cwd, binary: writeFakeBillingAcp(cwd, mode), timeoutMs: 1000 })).toBeNull();
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("#61 a late probe and a queued force cannot publish into the next generation", async () => {
+  let gen = 1, calls = 0;
+  let finish!: (q: GrokQuotaSnapshot) => void;
+  const seen: unknown[] = [];
+  const prober = createGrokBillingProber({
+    generation: () => gen,
+    probe: async () => ++calls === 1 ? new Promise<GrokQuotaSnapshot>(resolve => { finish = resolve; }) : fakeQuota(70),
+    onQuota: q => seen.push(q.remaining_pct),
+  });
+  const old = prober.probeIfDue();
+  const waiting = prober.probeIfDue({ force: true });
+  gen++;
+  expect(prober.canProbePostTurn()).toBe(true);
+  expect((await prober.probeIfDue())?.remaining_pct).toBe(70);
+  finish(fakeQuota(10));
+  expect(await old).toBeNull();
+  expect(await waiting).toBeNull();
+  expect(seen).toEqual([70]);
+  expect(calls).toBe(2);
 });

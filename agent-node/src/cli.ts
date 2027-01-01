@@ -61,6 +61,7 @@ import { accessSync, constants as fsConstants } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { resolveAcpUploadMcpEntry } from "./runtime/acp-upload-mcp-entry";
 import { readFileSync, existsSync, writeFileSync, chmodSync, realpathSync, renameSync } from "fs";
+import { invalidateGrokWarmSession as invalidateGrokChild } from "./runtime/grok-build-acp/warm-session";
 import { grokAcpPolicy } from "./runtime/acp-runner/permission-policy";
 import { runtimeErrorReplyText } from "./runtime/unverified-reply-text";
 import { AcpTurnCancelledError, isTurnAbort, UserStoppedTurn } from "./runtime/user-stopped-turn";
@@ -1823,9 +1824,7 @@ function clearGrokSession(reason: string) {
   grokSessionId = undefined;
   grokUsageAccumulator.reset();
   if (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp") {
-    void import("./runtime/grok-build-acp/warm-session")
-      .then((m) => m.invalidateGrokWarmSession(reason))
-      .catch(() => undefined);
+    void invalidateGrokChild(reason).catch(() => undefined);
   }
   if (!configFilePath) return;
   try {
@@ -8003,7 +8002,6 @@ async function processWithGrok(
 
   const runOnce = async (sessionId?: string, label = "primary") => {
     const t0 = Date.now();
-    const turnLoginGen = grokLoginGeneration;
     const switchTurn = grokSwitches.begin();
     let activeTurnSessionId = sessionId;
     const grokReasoningEffort = resolveGrokReasoningEffort(fileConfig.flags);
@@ -8051,8 +8049,9 @@ async function processWithGrok(
       },
       probeBilling: true,
       shouldProbeBilling: () => {
+        if (grokLoginGeneration !== turnLoginGen) return false;
         if (!grokBillingProber) return true;
-        if (!grokBillingProber.canProbePostTurn()) return false;
+        if (!grokBillingProber.canProbePostTurn() || grokLoginGeneration !== turnLoginGen) return false;
         // Claim throttle window immediately so unsupported/timeout `_x.ai/billing`
         // attempts also respect the cooldown and never hammer back-to-back turns.
         grokBillingProber.markProbed();
@@ -8096,6 +8095,7 @@ async function processWithGrok(
         }
       },
       onBalanceSignal: (quota) => {
+        if (grokLoginStateMonitor?.refresh().state !== "logged_in") return;
         if (grokLoginGeneration !== turnLoginGen) return;
         if (quota.source === "acp_billing") grokBillingProber?.markProbed();
         const nextQuota = mergeGrokQuotaSignal(grokQuotaSnapshot, quota);
@@ -8118,7 +8118,7 @@ async function processWithGrok(
         const stageUpdate = summarizeAcpUpdateForRemoteStage(update);
         if (stageUpdate) evidence?.reportStage?.(stageUpdate);
       },
-      shouldSuppressRetry: () => suppressActiveTurnRetries,
+      shouldSuppressRetry: () => suppressActiveTurnRetries || grokLoginGeneration !== turnLoginGen,
       nodeDir: nodeSecretsDir || NODE_DIR || undefined,
       managedChildEnv: ownedManagedChildEnv(),
       warn,
@@ -8169,11 +8169,11 @@ async function processWithGrok(
       if (summary) log(summary.line);
     }
     const dt = Date.now() - t0;
+    if (grokLoginGeneration === turnLoginGen) grokLoginStateMonitor?.refresh();
     if (grokLoginGeneration === turnLoginGen && switchTurn.current()) {
       let shouldPush = false;
-      if (grokModelAuthState !== "ok") {
+      if (grokModelAuthState !== "ok" && grokLoginStateMonitor?.current().state === "logged_in") {
         grokModelAuthState = "ok";
-        grokLoginStateMonitor?.refresh();
         shouldPush = true;
       }
       const effective = result.modelSource === "default" ? result.effectiveModel : grokEffectiveModel;
@@ -8220,11 +8220,15 @@ async function processWithGrok(
     return replyText;
   };
 
+  grokLoginStateMonitor?.refresh();
+  const turnLoginGen = grokLoginGeneration;
   const firstSessionId = grokSessionId || SESSION_ID || undefined;
   try {
     return await runOnce(firstSessionId, "primary");
   } catch (e: any) {
     const message = String(e?.message || e);
+    grokLoginStateMonitor?.refresh();
+    if (grokLoginGeneration !== turnLoginGen) throw e;
     const authErr = classifyGrokModelAuthError(e);
     if (authErr) {
       grokModelAuthState = authErr;
@@ -13434,10 +13438,11 @@ if (RUNTIME === "grok") {
       grokHome: resolvedGrokHome,
       getModelAuthState: () => grokModelAuthState,
       minIntervalMs: grokLoginInterval,
+      onChange: state => handleGrokIdentity(state === "logged_in"),
     });
     grokLoginStateMonitor.refresh();
     const startupBinary = resolveGrokBinaryForNode();
-    grokCatalogCache = createGrokCatalogCache({
+    const newCatalog = () => createGrokCatalogCache({
       binary: startupBinary,
       runAsync: (bin, args) => new Promise((resolve) => {
         execFile(
@@ -13458,6 +13463,9 @@ if (RUNTIME === "grok") {
         );
       }),
     });
+    if (GROK_EXECUTION_MODE === "cli" || grokLoginStateMonitor.current().state === "logged_in") {
+      grokCatalogCache = newCatalog();
+    }
     const refreshGrokCatalogAndPush = async (force = false) => {
       if (!grokCatalogCache) return;
       const before = grokCatalogSnapshotFields();
@@ -13471,20 +13479,16 @@ if (RUNTIME === "grok") {
     // and throttled after each turn on the live ACP client.
     if (GROK_EXECUTION_MODE === "acp") {
       grokBillingProber = createGrokBillingProber({
-        shouldProbe: () => {
-          const st = grokLoginStateMonitor?.current().state;
-          return st !== "needs_login" && st !== "expired";
-        },
+        generation: () => grokLoginGeneration,
+        shouldProbe: () => grokLoginStateMonitor?.refresh().state === "logged_in",
         probe: async () => {
-          const probeGen = grokLoginGeneration;
-          const quota = await probeGrokBillingStandalone({
+          return probeGrokBillingStandalone({
             binary: resolveGrokBinaryForNode(),
             cwd: process.cwd(),
             env: buildGrokHomeEnvOverride(resolvedGrokHome, process.env, homedir()),
             nodeDir: nodeSecretsDir || NODE_DIR || undefined,
             timeoutMs: 10_000,
           });
-          return grokLoginGeneration === probeGen ? quota : null;
         },
         onQuota: (quota) => {
           const nextQuota = mergeGrokQuotaSignal(grokQuotaSnapshot, quota);
@@ -13503,58 +13507,38 @@ if (RUNTIME === "grok") {
     (startupCatalogTimer as any)?.unref?.();
     const periodicCatalogTimer = setInterval(() => { void refreshGrokCatalogAndPush(false); }, 10 * 60_000);
     (periodicCatalogTimer as any)?.unref?.();
-    let previousLogin = grokLoginStateMonitor.current();
+    // All monitor reads (including heartbeat snapshot and auth errors) converge
+    // here synchronously. Detach old caches before starting any asynchronous IO.
+    function handleGrokIdentity(loggedIn: boolean) {
+      if (loggedIn) grokModelAuthState = "ok";
+      if (GROK_EXECUTION_MODE === "acp") {
+        grokLoginGeneration++;
+        SESSION_ID = "";
+        grokResumeHintFired = true;
+        resetGrokSwitches();
+        grokQuotaSnapshot = null;
+        runtimeContextUsageHeartbeatSnapshot = null;
+        grokCatalogCache = loggedIn ? newCatalog() : null;
+        clearGrokSession("grok_identity_changed");
+      }
+      scheduleGrokStatusPush();
+      if (loggedIn) {
+        void refreshGrokCatalogAndPush(true);
+        void grokBillingProber?.probeIfDue({ force: true });
+      }
+    }
     grokLoginManager = createGrokLoginManager({
       grokHome: resolvedGrokHome,
       getBinary: () => startupBinary,
       onLoginSuccess: async () => {
-        grokLoginGeneration += 1;
-        resetGrokSwitches();
         grokModelAuthState = "ok";
-        grokQuotaSnapshot = null;
-        grokUsageAccumulator.reset();
-        runtimeContextUsageHeartbeatSnapshot = null;
-        clearGrokSession("grok_login_switched");
-        if (GROK_EXECUTION_MODE === "acp") {
-          await import("./runtime/grok-build-acp/warm-session")
-            .then((m) => m.invalidateGrokWarmSession("grok_login_switched"))
-            .catch(() => undefined);
-        }
-        previousLogin = grokLoginStateMonitor?.refresh() ?? previousLogin;
-        await Promise.all([
-          grokCatalogCache?.forceRefresh().catch(() => undefined),
-          grokBillingProber?.probeIfDue({ force: true }).catch(() => undefined),
-        ]);
+        if (GROK_EXECUTION_MODE === "cli") clearGrokSession("grok_login_switched");
+        grokLoginStateMonitor?.refresh(true);
         await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
       },
     });
-    // current() may itself refresh the monitor before tick(). Keep an independent baseline.
     setInterval(() => {
-      try {
-        grokLoginStateMonitor?.tick();
-        const next = grokLoginStateMonitor?.current();
-        if (!next) return;
-        const stateChanged = previousLogin.state !== next.state || previousLogin.account !== next.account;
-        previousLogin = next;
-        if (stateChanged) {
-          grokLoginGeneration++;
-          resetGrokSwitches();
-        }
-        if (stateChanged && next.state === "logged_in") {
-          grokModelAuthState = "ok";
-          grokQuotaSnapshot = null;
-          if (GROK_EXECUTION_MODE === "acp") {
-            void import("./runtime/grok-build-acp/warm-session")
-              .then((m) => m.invalidateGrokWarmSession("grok_login_detected"))
-              .catch(() => undefined);
-          }
-          void refreshGrokCatalogAndPush(true);
-          void grokBillingProber?.probeIfDue({ force: true });
-        }
-        if (stateChanged) {
-          void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
-        }
-      } catch { /* observability only */ }
+      try { grokLoginStateMonitor?.tick(); } catch { /* observability only */ }
     }, grokLoginInterval).unref?.();
   } catch (e: any) {
     // Observability must never be the reason a node will not start.

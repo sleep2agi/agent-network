@@ -24,7 +24,7 @@
 //      or shutdown.
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { withWindowsChildPath } from "../shared/windows-child-env.js";
@@ -266,10 +266,17 @@ function hasScopedApiKeyCredential(root: Record<string, unknown>): boolean {
   return false;
 }
 
+// Process-private equality only. Never expose fingerprints on login snapshots.
+const fingerprintKey = randomUUID();
+type ProbeOptions = { nowMs?: number; modelAuthState?: ModelAuthState; onFingerprint?: (id: string, credential?: string) => void };
+function fingerprint(value: unknown): string {
+  return createHmac("sha256", fingerprintKey).update(JSON.stringify(value)).digest("hex");
+}
+
 /** Pure parser: classify a node's Grok `auth.json` into three login states + source-masked account. */
 export function extractGrokAuthState(
   authJsonText: string,
-  opts: { nowMs?: number; modelAuthState?: ModelAuthState } = {},
+  opts: ProbeOptions = {},
 ): GrokAuthProbeResult {
   const nowMs = opts.nowMs ?? Date.now();
   if (opts.modelAuthState === "revoked") {
@@ -290,6 +297,13 @@ export function extractGrokAuthState(
     const tokens = extractEntryTokens(selected.entry, { allowKeyField: selected.allowKeyField });
     const account = extractMaskedAccountFromContainer(selected.entry, parsed, tokens);
     const accessPayload = decodeJwtPayload(tokens.accessToken);
+    const id = decodeJwtPayload(tokens.idToken) ?? accessPayload;
+    const profile = id?.["https://x.ai/profile"] ?? id?.["https://accounts.x.ai/profile"];
+    const user = selected.entry.user ?? parsed.user;
+    const name = id?.email ?? (isPlainObject(profile) ? profile.email : null) ?? id?.preferred_username ?? selected.entry.email ?? selected.entry.account_email
+      ?? (isPlainObject(user) ? user.email : null) ?? selected.entry.username ?? parsed.email;
+    const credential = fingerprint([tokens.accessToken, tokens.idToken, tokens.refreshToken]);
+    opts.onFingerprint?.(id?.sub || name ? fingerprint([id?.iss, id?.sub, name]) : credential, credential);
     const jwtExpMs = parseExpiryMs(accessPayload?.exp);
     const expiryMs = tokens.explicitExpiryMs ?? jwtExpMs;
     const isExpired = opts.modelAuthState === "expired"
@@ -300,6 +314,7 @@ export function extractGrokAuthState(
   // API-key fallback inside auth.json (`xai::api_key` scope or top-level key) ->
   // logged_in with null account (never exposes/masks API key).
   if (hasScopedApiKeyCredential(parsed)) {
+    opts.onFingerprint?.(fingerprint(parsed));
     return {
       state: opts.modelAuthState === "expired" ? "expired" : "logged_in",
       account: null,
@@ -351,7 +366,7 @@ function readRegularBoundedFileNoFollow(filePath: string): { status: "ok"; text:
  */
 export function probeGrokLoginState(
   grokHome: string | undefined,
-  opts: { nowMs?: number; modelAuthState?: ModelAuthState } = {},
+  opts: ProbeOptions = {},
 ): GrokAuthProbeResult {
   const trimmedHome = grokHome?.trim();
   if (!trimmedHome) {
@@ -398,6 +413,7 @@ export function probeGrokLoginState(
 export interface GrokLoginStateMonitorOptions {
   readonly grokHome: string;
   readonly getModelAuthState?: () => ModelAuthState;
+  readonly onChange?: (state: GrokAuthProbeResult["state"]) => void;
   readonly minIntervalMs?: number;
   readonly now?: () => number;
 }
@@ -408,15 +424,33 @@ export function createGrokLoginStateMonitor(opts: GrokLoginStateMonitorOptions) 
   let cached: GrokAuthProbeResult = { state: "needs_login", account: null };
   let computedAt = -Infinity;
 
-  const compute = (): GrokAuthProbeResult => probeGrokLoginState(opts.grokHome, {
-    nowMs: now(),
-    modelAuthState: opts.getModelAuthState?.(),
-  });
-
+  let identity = "", credential = "";
+  let revision = 0;
   return {
-    refresh(): GrokAuthProbeResult {
-      try { cached = compute(); } catch { cached = { state: "needs_login", account: null }; }
+    refresh(force = false): GrokAuthProbeResult {
+      let nextId = "", nextCredential = "";
+      let next: GrokAuthProbeResult;
+      try {
+        next = probeGrokLoginState(opts.grokHome, {
+          nowMs: now(), onFingerprint: (id, key) => { nextId = id; nextCredential = key ?? id; },
+        });
+        // A stale model rejection belongs to the previous identity.
+        const auth = opts.getModelAuthState?.();
+        if (!force && (!nextId || nextCredential === credential || computedAt === -Infinity)) {
+          if (auth === "revoked") next = { state: "needs_login", account: null };
+          if (auth === "expired" && nextId) next.state = "expired";
+        }
+      } catch { next = { state: "needs_login", account: null }; }
+      const changed = force || (computedAt !== -Infinity &&
+        (cached.state !== next.state || identity !== nextId || cached.account !== next.account));
+      cached = next;
+      identity = nextId;
+      credential = nextCredential;
       computedAt = now();
+      if (changed) {
+        revision++;
+        opts.onChange?.(next.state);
+      }
       return { ...cached };
     },
     current(): GrokAuthProbeResult {
@@ -424,9 +458,9 @@ export function createGrokLoginStateMonitor(opts: GrokLoginStateMonitorOptions) 
       return { ...cached };
     },
     tick(): boolean {
-      const before = `${cached.state}|${cached.account ?? ""}`;
-      const next = this.refresh();
-      return `${next.state}|${next.account ?? ""}` !== before;
+      const before = revision;
+      this.refresh();
+      return revision !== before;
     },
     snapshot(): GrokLoginSnapshot {
       const cur = this.current();

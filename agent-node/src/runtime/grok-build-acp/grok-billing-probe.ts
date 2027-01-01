@@ -11,7 +11,7 @@
 //      honestly degrades to `null` on `-32000` / `-32601` / timeout without ever fabricating `0%`.
 
 import { GrokAcpClient } from "./client.js";
-import { probeGrokAcpBilling, type GrokQuotaSnapshot } from "./grok-usage-quota.js";
+import { parseGrokQuotaPayload, type GrokQuotaSnapshot } from "./grok-usage-quota.js";
 
 export const DEFAULT_GROK_BILLING_PROBE_INTERVAL_MS = 30_000;
 export const DEFAULT_GROK_BILLING_STANDALONE_TIMEOUT_MS = 10_000;
@@ -53,7 +53,11 @@ export async function probeGrokBillingStandalone(
       },
       rpcTimeoutMs,
     );
-    return await probeGrokAcpBilling(client, rpcTimeoutMs);
+    const result = await client.request<Record<string, unknown>>("_x.ai/billing", {}, rpcTimeoutMs);
+    if (!result || result.authenticated === false || result.error || result.ok === false
+      || /unauthenticated|not authenticated|authentication required|needs_login|unknown/i.test(
+        String(result.message ?? "") + " " + String(result.status ?? ""))) return null;
+    return parseGrokQuotaPayload(result, "acp_billing");
   } catch {
     return null;
   } finally {
@@ -65,6 +69,7 @@ export interface GrokBillingProberOptions {
   probe: () => Promise<GrokQuotaSnapshot | null>;
   /** Returns true when probing is eligible (e.g. login state is not `needs_login` / `expired`). */
   shouldProbe?: () => boolean;
+  generation?: () => number;
   /** Minimum interval between routine (non-forced) probes in ms (default 30s). */
   minIntervalMs?: number;
   now?: () => number;
@@ -88,25 +93,34 @@ export function createGrokBillingProber(opts: GrokBillingProberOptions): GrokBil
   const shouldProbe = opts.shouldProbe ?? (() => true);
 
   let closed = false;
+  const generation = opts.generation ?? (() => 0);
+  let owner = generation();
   let lastAttemptAt: number | null = null;
   let inFlight: Promise<GrokQuotaSnapshot | null> | null = null;
 
   const isEligible = (): boolean => {
     if (closed) return false;
     try {
-      return shouldProbe();
+      const eligible = shouldProbe();
+      if (owner !== generation()) {
+        owner = generation();
+        lastAttemptAt = null;
+        inFlight = null;
+      }
+      return eligible;
     } catch {
       return false;
     }
   };
 
   const runOnce = (): Promise<GrokQuotaSnapshot | null> => {
+    const started = owner;
     lastAttemptAt = now();
     let p: Promise<GrokQuotaSnapshot | null> | null = null;
     p = (async () => {
       try {
         const quota = await opts.probe();
-        if (closed || !quota || !isEligible()) return null;
+        if (closed || !quota || !isEligible() || started !== generation()) return null;
         try {
           opts.onQuota?.(quota);
         } catch {
@@ -130,8 +144,9 @@ export function createGrokBillingProber(opts: GrokBillingProberOptions): GrokBil
       if (inFlight) {
         if (!force) return inFlight;
         // A forced post-login probe waits for any stale in-flight probe to finish, then runs fresh.
+        const requested = owner;
         await inFlight.catch(() => null);
-        if (!isEligible()) return null;
+        if (!isEligible() || requested !== generation()) return null;
         if (inFlight) return inFlight;
         return runOnce();
       }
