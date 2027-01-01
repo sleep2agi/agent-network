@@ -107,3 +107,14 @@ test("#1205 unavailable attachments get typed notice without remote detail or du
   expect(notice).toContain("hub_unavailable");
   expect(notice).toContain("do not claim");
 });
+
+test("#57 Grok ACP reserves local images for negotiation and retains ordinary documents", () => {
+  const local = { type: "image", local_rel_path: ".anet/local-attachments/a.png", mime: "image/png" };
+  const bad = { ...local, mime: "image/svg+xml" };
+  const pdf = { local_rel_path: ".anet/local-attachments/doc.pdf", mime: "application/pdf" };
+  const text = { file_id: "file_doc_57", name: "doc.txt" };
+  const all = [local, bad, pdf, text];
+  expect(attachmentDescriptorsForRuntime("grok", all)).toEqual([local, bad]);
+  expect(extraLocalFileAttachmentsForRuntime("grok", all, true)).toEqual([pdf, text]);
+  expect(extraLocalFileAttachmentsForRuntime("grok", all)).toEqual(all);
+});

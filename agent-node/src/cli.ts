@@ -160,7 +160,7 @@ import type { AnyTurnReceiptEntry, OwnedFollowUpReceiptEntry } from "./runtime/c
 import { followUpInputHash, followUpAnswerPrompt, type OwnedFollowUpAdapter } from "./runtime/codex-app-server/owned-followup-controller";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { basename, dirname, join, isAbsolute, resolve } from "path";
+import { basename, dirname, join, isAbsolute, resolve, sep } from "path";
 import { loadNodeSecrets, runNodeSecretProbeIfRequested } from "./node-secrets.js";
 import {
   collectAllSecretKeyNames,
@@ -235,6 +235,7 @@ import {
   appendReadableAttachmentPaths,
   attachmentFailureNotice,
   type AttachmentFailureCode,
+  type GrokImageInput,
   attachmentDescriptorsForRuntime,
   extraLocalFileAttachmentsForRuntime,
   runtimeNeedsReadableAttachmentPrompt,
@@ -2199,7 +2200,9 @@ let grokCatalogCache: GrokCatalogCache | null = null;
 let grokBillingProber: GrokBillingProber | null = null;
 let grokQuotaSnapshot: GrokQuotaSnapshot | null = null;
 let grokModelAuthState: ModelAuthState = "unknown";
-let grokSupportsImagePrompt: boolean | null = null;
+// The same array travels through processTask/think. Bind authorization to that
+// delivery, never to a global path, filename or user-supplied task identifier.
+const grokImageInputs = new WeakMap<string[], GrokImageInput[]>();
 let grokLoginGeneration = 0;
 const grokSwitches = new GrokSwitchTracker();
 function resetGrokSwitches() {
@@ -2772,6 +2775,12 @@ if (NODE_ID && (nodeSecretsDir || NODE_DIR) && fileConfig.role !== "host_supervi
       }
       const turnId = taskId || `local-vision-${globalThis.crypto.randomUUID()}`;
       const localImages = [visionFrame.absPath];
+      if (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp") {
+        grokImageInputs.set(localImages, [{
+          file: { ok: true, source: "local", localPath: visionFrame.absPath, bytes: visionFrame.size, cached: true },
+          root: join(process.cwd(), ".anet", "local-attachments"), mime: visionFrame.mime,
+        }]);
+      }
       const runtimeContent = runtimeNeedsReadableAttachmentPrompt(RUNTIME)
         ? appendReadableAttachmentPaths(text, localImages)
         : text;
@@ -7832,14 +7841,8 @@ async function processWithGrok(
     onPrimaryTurnBound?: (info: { sessionId?: string }) => void;
   },
 ): Promise<string> {
-  if (images?.length) {
-    if (grokSupportsImagePrompt === true) {
-      debug(`[grok] image attachments received on image-capable Grok ACP build; sending text-only prompt until ACP image blocks are wired`);
-    } else {
-      warn(`[grok] image attachments received but Grok ACP fixture reports promptCapabilities.image=false; sending text-only prompt`);
-    }
-  }
-
+  const authorizedImages = images && grokImageInputs.get(images);
+  if (images?.length && !authorizedImages) task += attachmentFailureNotice(["untrusted_local_path"]);
   const grokBinary = resolveGrokBinaryForNode();
   try {
     const { execFileSync } = await import("child_process");
@@ -8022,6 +8025,7 @@ async function processWithGrok(
     result = await runGrokAcpTurn({
       prompt: withOrgGoals(promptPrefix + buildGrokCommhubPrompt(task, from, taskId), sessionId),
       binary: grokBinary,
+      images: authorizedImages,
       cwd: grokCwd,
       env: grokTurnEnv,
       permissions: grokPermissions,
@@ -8077,7 +8081,6 @@ async function processWithGrok(
       },
       onCatalog: (catalog) => {
         if (grokLoginGeneration !== turnLoginGen) return;
-        if (catalog.supportsImagePrompt !== null) grokSupportsImagePrompt = catalog.supportsImagePrompt;
         const before = grokCatalogSnapshotFields();
         grokCatalogCache?.mergeLiveCatalog(catalog);
         if (grokCatalogFieldsChanged(before, grokCatalogSnapshotFields())) {
@@ -9946,7 +9949,8 @@ async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown>
     meta, NODE_ID, undefined, code => failures.push(code),
   );
   const primary = attachmentDescriptorsForRuntime(RUNTIME, attachmentDescriptors);
-  const extra = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors);
+  const grokAcp = RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp";
+  const extra = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors, grokAcp);
   const selected = new Set([...primary, ...extra]);
   if (selected.size < attachmentDescriptors.length) failures.push("unsupported_attachment");
   const images: string[] = [];
@@ -9980,12 +9984,23 @@ async function resolveRuntimeAttachments(msg: any, meta: Record<string, unknown>
       log(`[attachment] resolved (${via} ${result.bytes}B)`);
       resolved.push(result);
       if (primary.includes(descriptor)) images.push(result.localPath);
-      if (extra.includes(descriptor)) extraLocalAttachmentPaths.push(result.localPath);
+      if (grokAcp && primary.includes(descriptor)) {
+        let root = deps.cacheDir;
+        if (result.source === "local") root = join(deps.projectDir, ".anet", "local-attachments");
+        if (result.source === "legacy_path") {
+          const trusted = [deps.cacheDir, "/work/feishu-attachments", process.env.ANET_FEISHU_MEDIA_DIR?.trim()];
+          root = trusted.find(dir => dir && result.localPath.startsWith(dir + sep)) ?? "";
+        }
+        const inputs = grokImageInputs.get(images) ?? [];
+        inputs.push({ file: result, mime: descriptor.mime, root });
+        grokImageInputs.set(images, inputs);
+      } else if (extra.includes(descriptor)) extraLocalAttachmentPaths.push(result.localPath);
     } catch {
       failures.push("fetch_failed");
     }
   }
-  const parallelInputs = parallelAttachmentInputs({
+  // Grok file workers would re-inject images as paths. Keep image turns on the primary.
+  const parallelInputs = grokAcp && images.length ? undefined : parallelAttachmentInputs({
     runtime: RUNTIME, nodeId: NODE_ID, text: msg.content ?? "", meta,
     descriptors: attachmentDescriptors, resolved, trustedLocal: trustedLocalAttachmentSender, failures,
   });
@@ -11469,7 +11484,17 @@ async function telegramBuildPrompt(tg: TelegramApi, msg: any): Promise<{ text: s
     images.push(localPath);
   }
 
-  if (images.length) {
+  if (images.length && RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp") {
+    grokImageInputs.set(images, images.map((localPath, i) => {
+      const { size: bytes, ctimeMs } = statSync(localPath);
+      return {
+        file: { ok: true, localPath, bytes, cached: true, source: "local", version: { ctimeMs } },
+        mime: i === 0 && msg.photo?.length ? "image/jpeg" : mime,
+        root: resolve(tg.channel.inboxDir),
+      };
+    }));
+    if (!prompt.trim()) prompt = "请查看所附图片。";
+  } else if (images.length) {
     prompt += `\n\n[Telegram 附件已下载]\n${images.map(p => `- 图片: ${p}`).join("\n")}`;
   }
   return { text: prompt.trim(), images };

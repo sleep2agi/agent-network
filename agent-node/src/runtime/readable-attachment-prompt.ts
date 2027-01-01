@@ -1,6 +1,8 @@
 import type { ResolveResult } from "./fetch-attachment";
-import { extname, resolve } from "node:path";
-import { isInboundLocalAttachmentRelPath, normalizeLocalRelPath } from "./local-attachment-path";
+import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { extname, isAbsolute, resolve, sep } from "node:path";
+import { detectLocalImageMagicMime, isInboundLocalAttachmentRelPath, normalizeLocalRelPath } from "./local-attachment-path";
 
 const PATH_PROMPT_RUNTIME_SET = new Set([
   "codex-app-server",
@@ -135,9 +137,10 @@ export function extraLocalFileAttachmentsForRuntime<T extends {
 }>(
   runtime: string,
   attachments: readonly T[],
+  grokAcp = false,
 ): T[] {
   if (runtimeNeedsReadableAttachmentPrompt(runtime)) return [];
-  const textOnlyImageRuntimes = runtime === "antigravity" || runtime === "grok";
+  const textOnlyImageRuntimes = runtime === "antigravity" || (runtime === "grok" && !grokAcp);
   return attachments.filter((attachment) => {
     if (hasControlledInboundLocalRelPath(attachment)) return textOnlyImageRuntimes || !isImageAttachment(attachment);
     return !isImageAttachment(attachment)
@@ -173,4 +176,78 @@ export function attachmentFailureNotice(codes: readonly AttachmentFailureCode[])
   if (!codes.length) return "";
   return "\n\n[ANet] Some attachments are unavailable (" + [...new Set(codes)].join(", ")
     + "). Tell the sender which checks failed, do not claim to have read unavailable files.";
+}
+
+// Only the inbound resolver (or authenticated local IPC vision handler) supplies
+// these entries. Never authorize an image from a prompt or a bare images[] path.
+export type GrokImageInput = {
+  file: Extract<ResolveResult, { ok: true }>;
+  mime: unknown;
+  root: string;
+};
+
+const MAX_IMAGE = 4 * 1024 * 1024;
+const MAX_TOTAL = 8 * 1024 * 1024;
+const MAX_COUNT = 4;
+
+function readGrokImage({ file, mime, root }: GrokImageInput, remaining: number) {
+  const path = file.localPath;
+  const declared = typeof mime === "string" ? mime.trim().toLowerCase() : "";
+  if (!/^image\/(png|jpeg|gif|webp)$/.test(declared)) return "unsupported MIME";
+  if (!file.ok || !file.source || !isAbsolute(root) || resolve(path) !== path || !path.startsWith(root + sep)
+    || realpathSync(root) !== root || realpathSync(path) !== path) return "untrusted path";
+  const before = lstatSync(path);
+  if (!before.isFile() || before.nlink !== 1) return "untrusted file";
+  if (before.size > MAX_IMAGE) return "over 4 MiB per image";
+  if (before.size > remaining) return "over 8 MiB total";
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    const version = file.version;
+    if (!st.isFile() || st.nlink !== 1 || st.dev !== before.dev || st.ino !== before.ino
+      || st.size !== before.size || st.size !== file.bytes || realpathSync(path) !== path
+      || (version && "ctimeMs" in version && st.ctimeMs !== version.ctimeMs)) return "file changed";
+    const bytes = Buffer.alloc(st.size);
+    let n = 0;
+    while (n < bytes.length) {
+      const count = readSync(fd, bytes, n, bytes.length - n, n);
+      if (!count) return "short read";
+      n += count;
+    }
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    if (fstatSync(fd).ctimeMs !== st.ctimeMs || (version && "sha256" in version && digest !== version.sha256)) {
+      return "file changed";
+    }
+    const detected = detectLocalImageMagicMime(bytes)
+      ?? (/^GIF8[79]a$/.test(bytes.toString("latin1", 0, 6)) ? "image/gif" : null);
+    if (!detected || detected !== declared) return "MIME/signature mismatch";
+    return { digest, bytes, mimeType: detected };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function grokImagePrompt(text: string, inputs: readonly GrokImageInput[], capable: boolean) {
+  const images: { type: "image"; data: string; mimeType: string }[] = [];
+  const reasons = new Set<string>();
+  const paths = new Set<string>();
+  const hashes = new Set<string>();
+  let remaining = MAX_TOTAL;
+  if (!capable && inputs.length) reasons.add("ACP image capability unavailable");
+  else for (const input of inputs) {
+    if (paths.has(input.file.localPath)) continue;
+    if (paths.size >= MAX_COUNT) { reasons.add("over 4 images"); break; }
+    paths.add(input.file.localPath);
+    try {
+      const image = readGrokImage(input, remaining);
+      if (typeof image === "string") { reasons.add(image); continue; }
+      if (hashes.has(image.digest)) continue;
+      hashes.add(image.digest);
+      remaining -= image.bytes.length;
+      images.push({ type: "image", mimeType: image.mimeType, data: image.bytes.toString("base64") });
+    } catch { reasons.add("unreadable or unauthorized file"); }
+  }
+  if (reasons.size) text += "\n\n[ANet] Images omitted: " + [...reasons].join(", ")
+    + ". Tell the sender why. Do not claim to have seen omitted images.";
+  return [{ type: "text" as const, text }, ...images];
 }
