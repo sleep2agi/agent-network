@@ -1,5 +1,16 @@
 # Changelog
 
+## 2 January 2027 · Desktop 0.2.853 {#desktop-0-2-853}
+
+- [0.2.853](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.853) adds **Photo preview** to the **+** panel in mobile chat. You can also tap **Preview(n)** in the attachment bar. Swipe through selected photos in full screen, edit individual images or choose **Original**, then tap **Send(n)**. The bar still shows the total attachment count.
+- Edited photos are exported as JPEGs at quality 0.92 with a maximum long edge of 2048 px. Canceling sends nothing and clears managed temporary files. Gallery, Camera and desktop multi-file attachments work as before.
+
+## 2 January 2027 · Desktop 0.2.852 {#desktop-0-2-852}
+
+- [0.2.852](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.852) opens the pre-send editor when you pick one photo from **+ → Gallery** or take one with **Camera** in mobile chat. Send the original directly or crop freely, choose a fixed aspect ratio, rotate by 90° or draw on the image.
+- Before decoding, the editor checks file size and image dimensions. It downsamples large images into working copies and blocks oversized images with a warning to reduce the risk of running out of memory. Canceling clears temporary files. A cold start removes leftover files.
+- If photo or camera access is denied or a photo cannot be read, the app displays guidance in Chinese or English and directs you to system settings.
+
 ## 1 January 2027 · Desktop 0.2.851 {#desktop-0-2-851}
 
 - [0.2.851](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.851) Cross-Hub messages now preserve line breaks, Markdown and escaped characters in chat, expanded previews, search, Agent list and inbox summaries, and when copied or forwarded. The client unwraps standard `externalText` envelopes for display only, removes unsafe bidirectional and line-separator controls and keeps the External Hub badge. Other text stays unchanged.
