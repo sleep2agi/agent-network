@@ -1,3 +1,4 @@
+import {overview,setProvider} from "./plan-management.js";
 // #6917 (parent #6148 PR 2) — Controlled REST handler for `/api/plan/*` and `/api/admin/plan/*`.
 // Default-off (`ANET_PLAN_ENABLED !== '1'` -> 404 plan_disabled), `allowQueryToken: false`
 // enforced at caller, `Cache-Control: private, no-store`, strict role & cross-network isolation.
@@ -113,13 +114,24 @@ export async function handlePlanRestRequest(args: {
   const net = db.get<{ owner_id: string }>("SELECT owner_id FROM networks WHERE network_id = ?1", netId);
   if (!net) return json({ ok: false, error: "network_not_found" }, 404);
 
+  if (path === "/api/plan/employee/manage") {
+    if (!rawToken.startsWith("utok_") || (!isHubAdmin && role !== "owner" && role !== "admin"))
+      return json({ok:false,error:"admin_required"},403);
+    if (req.method === "GET") return json(overview(netId,isHubAdmin,env));
+    if (!isHubAdmin) return json({ok:false,error:"hub_admin_required"},403);
+    if (req.method !== "PUT") return json({ok:false,error:"method_not_allowed"},405);
+    try {
+      return setProvider(netId,resolved.user.user_id,data,env) ? json({ok:true}) : json({ok:false,error:"invalid_provider"},400);
+    } catch { return json({ok:false,error:"provider_unavailable"},503); }
+  }
+
   if (path === "/api/plan/employee" || path === "/api/plan/employee/nodes") {
     if (!rawToken?.startsWith("utok_")) return json({ok:false,error:"user_token_required"},403);
     const uid = url.searchParams.get("user_id") ?? resolved.user.user_id;
     if (path.endsWith("/nodes")) {
       return employeeNodePolicy(resolved, netId, req.method, url.searchParams.get("user_id"), url.searchParams.get("node_id"));
     }
-    return employeePolicy(resolved,netId,req.method,uid,data);
+    return employeePolicy(resolved,netId,req.method,uid,data,env);
   }
 
   if (path === "/api/plan/account" && req.method === "GET") {

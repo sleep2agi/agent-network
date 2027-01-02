@@ -50,3 +50,11 @@ Separate loopback checks using temporary HOME and SQLite
 2. Repeated the SDK smoke above with the independent switch enabled and explicit admin
    approval of the bound laptop. One SSE request, successful SDK result, spend 7 micro-USD.
 The legacy CLI check covers creation and HTTP access, not all historical Runtime binaries.
+
+Visual management follow-up
+From server/, run QA_AGGREGATE_CONCURRENCY=1 bun run test $(printf -- '--file=server/%s ' src/plan*.test.ts)
+Five isolated test databases, 30 tests passed, 540 assertions.
+The employee HTTP test exercises the management role boundary, approved device list,
+pause and re-enable, distinct replacement credential at the mock upstream, legacy
+credential isolation, network scoping and settlement totals.
+Browser component smoke used synthetic data. No live vendor or production Hub was contacted.

@@ -15,6 +15,7 @@ export const PLAN_TABLE_NAMES = [
   "plan_employee_grants",
   "plan_employee_keys",
   "plan_employee_nodes",
+  "plan_provider_settings",
   "plan_holds",
   "plan_ledger",
   "plan_pricing",
@@ -65,6 +66,10 @@ CREATE INDEX IF NOT EXISTS idx_plan_tokens_net ON plan_tokens(network_id, status
 CREATE TABLE IF NOT EXISTS plan_employee_grants (
   network_id TEXT NOT NULL, user_id TEXT NOT NULL, monthly_limit INTEGER NOT NULL,
   models_json TEXT NOT NULL, PRIMARY KEY(network_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS plan_provider_settings (
+  network_id TEXT NOT NULL, upstream_id TEXT NOT NULL, binding TEXT NOT NULL, enabled INTEGER NOT NULL,
+  sealed TEXT, PRIMARY KEY(network_id,upstream_id)
 );
 CREATE TABLE IF NOT EXISTS plan_employee_nodes (
   network_id TEXT NOT NULL, user_id TEXT NOT NULL, node_id TEXT NOT NULL, parent_id TEXT NOT NULL,

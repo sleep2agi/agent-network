@@ -4,7 +4,7 @@
 // limiting, atomic hold/settle, and HTTP 402 hard cutoff on insufficient balance.
 
 import { isModelAllowedByTier, reserveEmployee, verifyEmployeeLease } from "./plan-employee.js";
-import { vaultGet } from "./vault.js";
+import { upstreams, providerSecret, available } from "./plan-management.js";
 import { randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { request as httpsRequest } from "node:https";
@@ -218,19 +218,13 @@ export function accumulateSseUsage(protocol: PlanGatewayProtocol, dataLine: stri
   }
 }
 
-type Upstreams = Record<string, Partial<PlanUpstreamConfig> & {vaultKey?:string;networkId?:string}>;
-function upstreams(env: NodeJS.ProcessEnv): Upstreams {
-  try { return JSON.parse(env.ANET_PLAN_UPSTREAMS_JSON || "{}") ?? {}; }
-  catch { return {}; }
-}
-
 function loadUpstreamConfig(upstreamId: string, env: NodeJS.ProcessEnv, networkId: string, employee: boolean): PlanUpstreamConfig | null {
   try {
     const cfg = upstreams(env)[upstreamId];
     // Only the operator can pin the credential source and HTTPS destination.
     if (cfg?.vaultKey !== undefined) {
       if (!employee || cfg.networkId !== networkId || typeof cfg.vaultKey !== "string" || !cfg.vaultKey || cfg.apiKey !== undefined) return null;
-      cfg.apiKey = vaultGet(networkId,cfg.vaultKey) ?? "";
+      cfg.apiKey = providerSecret(networkId,upstreamId,cfg) ?? "";
     }
     if (!cfg || typeof cfg.baseUrl !== "string" || !cfg.baseUrl.trim() || typeof cfg.apiKey !== "string" || !cfg.apiKey.trim()) return null;
     return { baseUrl: cfg.baseUrl.trim().replace(/\/+$/, ""), apiKey: cfg.apiKey.trim(), headers: cfg.headers };
@@ -298,7 +292,7 @@ export async function handlePlanGatewayRequest(args: {
       "SELECT model_id, upstream_id, protocol, max_output_tokens FROM plan_pricing WHERE enabled = 1 ORDER BY model_id",
     ).filter((r) => {
       const cfg = providers[r.upstream_id];
-      if (cfg?.vaultKey !== undefined && (!employee || cfg.networkId !== verified.network_id)) return false;
+      if (cfg?.vaultKey !== undefined && (!employee || !available(verified.network_id,cfg,r.upstream_id))) return false;
       return isModelAllowedByTier(tier.allowed_models_json, r.model_id) && (!employee || employee.models.includes(r.model_id));
     });
     return Response.json(
