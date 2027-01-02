@@ -3136,7 +3136,11 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           : await federatedReply(effectiveNetId, callerTokenIsNetwork ? callerTokenId : null, in_reply_to, text, replyStatus, alias);
         return { content: [{ type: "text" as const, text: JSON.stringify(sent) }] };
       }
-      const effectiveAttachments = backfillReplyAttachmentsFromText(text, attachmentsResult.attachments, effectiveNetId);
+      // #110 — Only node tokens (callerTokenIsNetwork) auto-backfill reply_attachments from
+      // Markdown file links; human/restricted callers never trigger text-based attachment backfill.
+      const effectiveAttachments = callerTokenIsNetwork
+        ? backfillReplyAttachmentsFromText(text, attachmentsResult.attachments, effectiveNetId)
+        : attachmentsResult.attachments;
       const mergedMeta = effectiveAttachments.length
         ? { ...(meta && typeof meta === "object" ? meta : {}), attachments: effectiveAttachments }
         : meta;

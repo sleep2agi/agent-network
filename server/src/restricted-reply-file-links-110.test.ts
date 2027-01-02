@@ -11,6 +11,7 @@ import { join } from "path";
 import { tmpdir } from "os";
 import { register } from "./auth.js";
 import { db, textHasApiFileRefSql } from "./db.js";
+import { addAgentTimelineScope, type RestNetworkScope } from "./network-scope.js";
 import {
   backfillReplyAttachmentsFromText,
   extractApiFileIdsFromText,
@@ -237,18 +238,28 @@ describe("#110 HTTP E2E — restricted member downloading Agent Markdown-linked 
     expect(dl.status).toBe(200);
     expect(await dl.text()).toBe("<h1>Preview</h1>");
 
-    // Verify SQLite partial index exists and is used by EXPLAIN QUERY PLAN
+    // Verify SQLite partial index exists and is used by EXPLAIN QUERY PLAN on the exact scoped SQL (before & after ANALYZE)
     if (db.dialect === "sqlite") {
       const idx = db.get<{ sql: string }>(
         `SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_network_result_has_file'`,
       );
       expect(idx?.sql).toContain(`WHERE ${textHasApiFileRefSql("result")}`);
-      const plan = db.all<{ detail: string }>(
-        `EXPLAIN QUERY PLAN SELECT result FROM tasks WHERE ${textHasApiFileRefSql("result")} AND result LIKE ?1 ESCAPE '\\' AND network_id = ?2 LIMIT 50`,
-        `%/api/files/${fileId}%`,
-        NET,
-      ).map(r => r.detail).join(" | ");
-      expect(plan).toContain("idx_tasks_network_result_has_file");
+      const verifyPlan = () => {
+        const scope: RestNetworkScope = { networkId: NET, networkIds: null, agentRestriction: { userId: flashId, username: flashUsername, networkIds: [NET] } };
+        const params: unknown[] = [`%/api/files/${fileId}%`];
+        const scopedSql = addAgentTimelineScope(
+          `SELECT task_id, to_name, result FROM tasks WHERE ${textHasApiFileRefSql("result")} AND result LIKE ?1 ESCAPE '\\'`,
+          params,
+          scope,
+          { from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id" },
+        ) + " ORDER BY created_at DESC LIMIT 50";
+        const plan = db.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${scopedSql}`, ...params)
+          .map(r => r.detail).join(" | ");
+        expect(plan).toContain("idx_tasks_network_result_has_file");
+      };
+      verifyPlan();
+      db.exec("ANALYZE");
+      verifyPlan();
     }
 
     // Immediate revocation: removing grant immediately blocks historical result-linked file (404)
@@ -323,5 +334,59 @@ describe("#110 HTTP E2E — restricted member downloading Agent Markdown-linked 
         NET,
       ),
     ).toEqual([]);
+
+    // 6. P1-1 security: restricted member CANNOT unlock victim file via send_reply, self-authored tasks.result (to_name === username), or federated row;
+    //    and non-network human send_reply does NOT trigger node-only text backfill.
+    const victimFile = await uploadFile(adminToken, "victim-secret.txt", "top-secret", "text/plain", `?network_id=${NET}`);
+    const targetTaskId = `t_r110_p1_${Date.now()}`;
+    db.run(
+      `INSERT INTO tasks (task_id, from_name, to_name, to_node_id, status, content, network_id)
+       VALUES (?1, ?2, ?3, ?4, 'running', 'open task', ?5)`,
+      [targetTaskId, adminUsername, BOT_OK.alias, BOT_OK.node, NET],
+    );
+    const blockedReply = await callMcp(flashToken, "send_reply", {
+      alias: BOT_OK.alias,
+      in_reply_to: targetTaskId,
+      text: `[steal](/api/files/${victimFile})`,
+      network_id: NET,
+    });
+    expect(blockedReply.ok).toBe(false);
+    expect(blockedReply.error).toBe("agent_access_restricted");
+    expect((await fetch(`${BASE}/api/files/${victimFile}`, { headers: auth(flashToken) })).status).toBe(404);
+
+    // Self-authored result row (BOT_OK -> flash, so flash is assignee `to_name === flashUsername`) MUST NOT unlock victimFile
+    db.run(
+      `INSERT INTO tasks (task_id, from_name, from_node_id, to_name, status, content, result, network_id)
+       VALUES (?1, ?2, ?3, ?4, 'replied', 'ask flash', ?5, ?6)`,
+      [`t_r110_self_res_${Date.now()}`, BOT_OK.alias, BOT_OK.node, flashUsername, `[steal](/api/files/${victimFile})`, NET],
+    );
+    expect(restrictedMemberSeesFile(flashId, flashUsername, NET, victimFile)).toBe(false);
+    expect((await fetch(`${BASE}/api/files/${victimFile}`, { headers: auth(flashToken) })).status).toBe(404);
+
+    // Federated task row (`fed_*`) referencing victimFile in result MUST NOT unlock victimFile
+    db.run(
+      `INSERT INTO tasks (task_id, from_name, to_name, to_node_id, status, content, result, network_id)
+       VALUES (?1, ?2, ?3, ?4, 'replied', 'fed', ?5, ?6)`,
+      [`fed_r110_${Date.now()}`, adminUsername, BOT_OK.alias, BOT_OK.node, `[fed](/api/files/${victimFile})`, NET],
+    );
+    expect(restrictedMemberSeesFile(flashId, flashUsername, NET, victimFile)).toBe(false);
+    expect((await fetch(`${BASE}/api/files/${victimFile}`, { headers: auth(flashToken) })).status).toBe(404);
+
+    // Non-network human token calling send_reply does NOT trigger node-only text backfill
+    const humanReplyTaskId = `t_r110_human_reply_${Date.now()}`;
+    db.run(
+      `INSERT INTO tasks (task_id, from_name, to_name, to_node_id, status, content, network_id)
+       VALUES (?1, ?2, ?3, ?4, 'running', 'human reply test', ?5)`,
+      [humanReplyTaskId, adminUsername, BOT_OK.alias, BOT_OK.node, NET],
+    );
+    const humanReply = await callMcp(adminToken, "send_reply", {
+      alias: adminUsername,
+      in_reply_to: humanReplyTaskId,
+      text: `[link](/api/files/${victimFile})`,
+      network_id: NET,
+    });
+    expect(humanReply.ok).toBe(true);
+    const humanRow = db.get<{ meta_json: string | null }>("SELECT meta_json FROM tasks WHERE task_id = ?1", humanReplyTaskId);
+    expect(humanRow?.meta_json).toBeNull();
   });
 });

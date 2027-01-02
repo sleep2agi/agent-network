@@ -124,17 +124,20 @@ export function restrictedMemberSeesFile(userId: string, username: string, netwo
     if (row.session_name === username && listed(row.meta_json, "attachments")) return true;
   }
   // #110 — 兼容历史已发回复：Agent 用 upload_file 上传后只在 tasks.result 贴了 `/api/files/<id>` 链接。
-  // 严格只查授权 Agent 时间线上的 tasks.result（绝不查 tasks.content），并用部分索引谓词保持毫秒级延迟。
+  // 严格只查授权 Agent 时间线上的 tasks.result（绝不查 tasks.content，且排除 to_name === username 与 fed_ 联邦行，
+  // 防止受限成员作为收件方写 result 自解锁），并按索引顺序 ORDER BY created_at DESC LIMIT 50 保持毫秒级延迟。
   const resultNeedle = `%/api/files/${fileId.replace(/_/g, "\\_")}%`;
   const hasResultFile = textHasApiFileRefSql("result");
   const resultTaskParams: unknown[] = [resultNeedle];
   const resultTaskSql = addAgentTimelineScope(
-    `SELECT result FROM tasks WHERE ${hasResultFile} AND result LIKE ?1 ESCAPE '\\'`,
+    `SELECT task_id, to_name, result FROM tasks WHERE ${hasResultFile} AND result LIKE ?1 ESCAPE '\\'`,
     resultTaskParams,
     scope,
     { from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id" },
   );
-  for (const row of db.all<{ result: string | null }>(resultTaskSql + " LIMIT 50", ...resultTaskParams)) {
+  for (const row of db.all<{ task_id: string; to_name: string; result: string | null }>(resultTaskSql + " ORDER BY created_at DESC LIMIT 50", ...resultTaskParams)) {
+    if (row.to_name === username) continue;
+    if (row.task_id.startsWith("fed_")) continue;
     if (textReferencesApiFileId(row.result, fileId)) return true;
   }
   return false;
