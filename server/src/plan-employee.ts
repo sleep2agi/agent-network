@@ -1,3 +1,4 @@
+import {upstreams,devices,available} from "./plan-management.js";
 // Employee allowances are sublimits of the network wallet. A lease is valid
 // only while its named, non-delegated node is still owned by that employee.
 import { randomBytes, randomUUID } from "node:crypto";
@@ -176,7 +177,7 @@ export function employeeNodePolicy(auth: Auth, net: string, method: string, uid:
   });
 }
 
-export function employeePolicy(auth: Auth, net: string, method: string, uid: string, data: Record<string, unknown>) {
+export function employeePolicy(auth: Auth, net: string, method: string, uid: string, data: Record<string, unknown>, env=process.env) {
   const actor = auth.user.user_id;
   if (!manages(auth, net) && (uid !== actor || method !== "GET" || !eligible(net, actor)))
     return deny("employee_access_denied");
@@ -189,19 +190,16 @@ export function employeePolicy(auth: Auth, net: string, method: string, uid: str
       JOIN plan_tiers t ON t.tier_id=a.tier_id WHERE a.network_id=?1 AND a.status='active'`,
       net,
     );
-    const anthropic_models = info.models.filter(
-      (m) =>
-        isModelAllowedByTier(tier?.allowed_models_json, m) &&
-        db.get("SELECT 1 FROM plan_pricing WHERE enabled=1 AND protocol='anthropic-messages' AND model_id=?1", m),
-    );
-    const approved_node_ids = db
-      .all<{ node_id: string }>(
-        "SELECT DISTINCT node_id FROM plan_employee_nodes WHERE network_id=?1 AND user_id=?2 ORDER BY node_id",
-        net,
-        uid,
-      )
-      .map((r) => r.node_id);
-    return json({ ok: true, ...info, anthropic_models, approved_node_ids });
+    const cfg=upstreams(env);
+    const usable=db.all<{model_id:string;protocol:string;upstream_id:string}>(
+      "SELECT model_id,protocol,upstream_id FROM plan_pricing WHERE enabled=1"
+    ).filter(p=> info.models.includes(p.model_id) && isModelAllowedByTier(tier?.allowed_models_json,p.model_id)
+      && available(net,cfg[p.upstream_id],p.upstream_id));
+    const available_models=info.models.filter(m=>usable.some(p=>p.model_id===m));
+    const anthropic_models=available_models.filter(m=>usable.some(p=>p.model_id===m && p.protocol==="anthropic-messages"));
+    const approved_devices=devices(net,uid).map(({node_id,name})=>({node_id,name}));
+    const approved_node_ids=approved_devices.map(d=>d.node_id).sort();
+    return json({ok:true,...info,anthropic_models,available_models,approved_devices,approved_node_ids});
   }
   if (method !== "PUT" && method !== "DELETE") return deny("method_not_allowed", 405);
   const limit = data.monthly_limit_micro_usd,

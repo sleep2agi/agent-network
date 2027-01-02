@@ -32,7 +32,7 @@ test("employee devices share reservations, settle usage and lose access on revoc
       [model, new Date().toISOString()],
     );
   db.run("UPDATE plan_pricing SET upstream_id='legacy' WHERE model_id='other'");
-  const secret = randomUUID();
+  const secret = randomUUID(), rotated = randomUUID();
   vaultUpsert(net, "ENTERPRISE_TEST_KEY", secret);
   const configure = (networkId: string) =>
     (process.env.ANET_PLAN_UPSTREAMS_JSON = JSON.stringify({
@@ -48,7 +48,7 @@ test("employee devices share reservations, settle usage and lose access on revoc
       body: JSON.stringify(data),
     });
     const raw = await res.text();
-    expect(raw.includes(secret)).toBe(false);
+    expect(raw.includes(secret) || raw.includes(rotated)).toBe(false);
     return { status: res.status, data: JSON.parse(raw) };
   };
   const path = "employee?network_id=" + net,
@@ -70,7 +70,7 @@ test("employee devices share reservations, settle usage and lose access on revoc
     lookup: async () => [{ address: "1.1.1.1", family: 4 }],
     send: async (req) => {
       calls++;
-      expect(req.headers["x-api-key"] === secret).toBe(true);
+      expect(req.headers["x-api-key"] === (JSON.parse(req.body).model === "other" ? secret : rotated)).toBe(true);
       arrived();
       await wait;
       return {
@@ -119,6 +119,17 @@ test("employee devices share reservations, settle usage and lose access on revoc
     expect((await lease(b.token!)).status).toBe(403);
     expect((await allow("desktop")).status).toBe(200);
     expect((await balance()).approved_node_ids).toEqual(["desktop", "laptop"]);
+    const manage="employee/manage?network_id="+net;
+    const change={provider_id:"fixture",enabled:false};
+    expect((await api(a.token!,manage)).status).toBe(403);
+    expect((await api(employee.token!,manage)).status).toBe(403);
+    expect((await api(employee.token!,manage,"PUT",change)).status).toBe(403);
+    expect((await api(owner.token!,manage,"PUT",{...change,provider_id:"legacy"})).status).toBe(400);
+    expect((await api(owner.token!,manage,"PUT",change)).status).toBe(200);
+    expect((await balance()).available_models).toEqual([]);
+    expect((await api(owner.token!,manage,"PUT",{...change,enabled:true,secret:rotated})).status).toBe(200);
+    expect((await balance()).available_models).toEqual(grant.models);
+    expect((await balance()).approved_devices.length).toBe(2);
     const first = await lease(a.token!),
       second = await lease(b.token!);
     expect([first.status, second.status]).toEqual([200, 200]);
@@ -149,6 +160,11 @@ test("employee devices share reservations, settle usage and lose access on revoc
       expect((await ask(legacy.plaintext)).status).toBe(503);
       expect((await ask(legacy.plaintext, "other")).status).toBe(200);
     }
+    const report=(await api(owner.token!,manage)).data;
+    expect(report.network_id).toBe(net);
+    expect(report.people.find((p:any)=>p.user_id===uid).spent).toBe(7);
+    expect(report.people.some((p:any)=>p.user_id===outsider.user!.user_id)).toBe(false);
+    expect(report.providers.map((p:any)=>p.id)).toEqual(["fixture"]);
     expect((await balance()).spent_micro_usd).toBe(7);
     fail = true;
     expect((await ask(two)).status).toBeGreaterThanOrEqual(500);
