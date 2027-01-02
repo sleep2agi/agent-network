@@ -10,7 +10,7 @@
 | Node · `@sleep2agi/agent-node` | `2.5.0-preview.187` | `2.5.15` |
 | Hub · `@sleep2agi/commhub-server` | `0.9.0-preview.280` | `0.9.25` |
 
-[Desktop 0.2.853](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.853) has its own version number. Run `anet -v` on the host to see the installed components. The Hub ships independently. If you connect to a team Hub, check its version with your administrator.
+[Desktop 0.2.855](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.855) has its own version number. You can add local account notes and Hub group labels and browse federated nodes in a read-only section below the Organization tree. Run `anet -v` on the host to see the installed components. The Hub ships independently. If you connect to a team Hub, check its version with your administrator.
 
 **Check the pair before installing OpenCode.** Run `anet pair` with the preview CLI. For this release the first two lines identify:
 

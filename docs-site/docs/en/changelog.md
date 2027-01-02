@@ -1,5 +1,17 @@
 # Changelog
 
+## 2 January 2027 · Desktop 0.2.855 {#desktop-0-2-855}
+
+- [0.2.855](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.855) lets you view and edit the account notes shared with the account switcher under **Settings → Account**. You can also label each Hub group. Notes and labels stay on this device and remain visible when addresses are masked. Hubs are grouped by canonical URL even when their masked addresses look identical.
+- The read-only **External networks / Federated nodes** section below the Organization tree lists exposed nodes by peer Hub. Select a node to open its existing federated chat without writing to the remote Hub. Online dots here and in the Agent list now use the theme’s idle color for federated nodes instead of appearing gray.
+
+## 2 January 2027 · Desktop 0.2.854 {#desktop-0-2-854}
+
+- [0.2.854](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.854) makes **All** the default in Gantt and Calendar on desktop and mobile. You can switch back to **With due**. Tasks without due dates appear at their creation, start or completion time. Dashed bars and badges identify the time source. These tasks are never marked overdue.
+- On desktop, drag the right edge of a Gantt bar or drop a calendar item onto a day to set its due date. If the current month or week is empty, jump to the nearest task in one click.
+- The standalone desktop Settings window immediately follows the account of whichever window opens it. Switching accounts in Settings opened from a workspace affects only that workspace window and leaves the main window unchanged. Keep all windows on the same version.
+- In **Organization → Department → People** or **All members**, select **Permissions** on an editable member row. This action is hidden for yourself, network owners and members with unknown roles. Saving refreshes the member list, departments and organization tree.
+
 ## 2 January 2027 · Desktop 0.2.853 {#desktop-0-2-853}
 
 - [0.2.853](https://github.com/sleep2agi/agent-network-app/releases/tag/desktop-v0.2.853) adds **Photo preview** to the **+** panel in mobile chat. You can also tap **Preview(n)** in the attachment bar. Swipe through selected photos in full screen, edit individual images or choose **Original**, then tap **Send(n)**. The bar still shows the total attachment count.
