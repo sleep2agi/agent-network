@@ -87,7 +87,7 @@ import { listedToolFilter, scopeToolsList, type ToolCaller } from "./tool-audien
 import { agentBatchScheduleInterval, agentCancelSchedule, agentCreateSchedule, agentGetSchedule, agentListSchedules, agentRunScheduleNow, agentScheduleRuns, agentUpdateSchedule } from "./schedule-agent.js";
 import { broadcastVerdict, dispatchVerdict, filterBroadcastByInbox, humanOnlyVerdict, inboxDenied, inboxSenderFromAuth, NODE_TOOL_CLASS, nodeDecide, nodeIdentity, nodePermissionDeniedBody, recordNodeToolCall, writeVerdict, type InboxSender, type NodeIdentity, type Verdict, toolAllowlistVerdict } from "./node-permissions.js";
 import { countInFlightTasks } from "./node-in-flight-tasks.js";
-import { restrictedMemberAttachmentsDenied } from "./restricted-files.js";
+import { backfillReplyAttachmentsFromText, restrictedMemberAttachmentsDenied } from "./restricted-files.js";
 import { summarizeTaskAttachments } from "./task-attachment-summary.js";
 import { errorBody } from "./requirements-errors.js";
 import { handleRequirementsRequest, clearNodeFromRequirements } from "./requirements.js";
@@ -3136,8 +3136,13 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           : await federatedReply(effectiveNetId, callerTokenIsNetwork ? callerTokenId : null, in_reply_to, text, replyStatus, alias);
         return { content: [{ type: "text" as const, text: JSON.stringify(sent) }] };
       }
-      const mergedMeta = attachmentsResult.attachments.length
-        ? { ...(meta && typeof meta === "object" ? meta : {}), attachments: attachmentsResult.attachments }
+      // #110 — Only node tokens (callerTokenIsNetwork) auto-backfill reply_attachments from
+      // Markdown file links; human/restricted callers never trigger text-based attachment backfill.
+      const effectiveAttachments = callerTokenIsNetwork
+        ? backfillReplyAttachmentsFromText(text, attachmentsResult.attachments, effectiveNetId)
+        : attachmentsResult.attachments;
+      const mergedMeta = effectiveAttachments.length
+        ? { ...(meta && typeof meta === "object" ? meta : {}), attachments: effectiveAttachments }
         : meta;
       const metaJson = normalizeMetaJson(mergedMeta);
 
@@ -3169,7 +3174,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         ? scheduledReplyRecipient(in_reply_to, effectiveNetId)
         : null;
       const replyDeliveryAlias = scheduledRecipient ?? replyTargetAlias;
-      console.log(`[${ts()}] ${from_session} → send_reply (${replyStatus}) → ${replyDeliveryAlias}: ${text.slice(0, 60)}${attachmentsResult.attachments.length ? ` [+${attachmentsResult.attachments.length} attachments]` : ""}${canonicalReplyTarget.renamed ? ` [renamed from ${effectiveAlias}]` : ""}${scheduledRecipient ? " [scheduled task → creator]" : ""}`);
+      console.log(`[${ts()}] ${from_session} → send_reply (${replyStatus}) → ${replyDeliveryAlias}: ${text.slice(0, 60)}${effectiveAttachments.length ? ` [+${effectiveAttachments.length} attachments]` : ""}${canonicalReplyTarget.renamed ? ` [renamed from ${effectiveAlias}]` : ""}${scheduledRecipient ? " [scheduled task → creator]" : ""}`);
       const id = uuidv4();
       const replyTargetNodeId = resolveNodeIdForAlias(replyDeliveryAlias, effectiveNetId);
       // RFC-027 §2.3 inbox-enqueue lifecycle guard (PR1.1 site 3/6).
@@ -3308,7 +3313,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           }
           if (!lateOutcome.duplicate) {
             pushInboxEvent(replyDeliveryAlias, { type: "new_reply", from: from_session, message_id: lateOutcome.inboxId, in_reply_to, status: replyStatus, late: true }, effectiveNetId);
-            const replyAttachmentCount = attachmentsResult.attachments.length;
+            const replyAttachmentCount = effectiveAttachments.length;
             pushNetworkObserverEvent(effectiveNetId, {
               type: "new_reply",
               task_id: in_reply_to,
@@ -3436,7 +3441,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
         // and auto_redeliver_count < 1: hold the task for automatic idle redelivery instead
         // of marking it failed and spamming a premature failure reply card.
         if (in_reply_to && taskBefore && replyStatus === "failed"
-            && !workSignal.outcome && attachmentsResult.attachments.length === 0
+            && !workSignal.outcome && effectiveAttachments.length === 0
             && isQueueNotStartedReplyText(in_reply_to, text)) {
           const heldForIdle = holdUnstartedQueueForIdleRedeliverInTx({
             taskId: in_reply_to,
@@ -3496,7 +3501,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
           const replySecretRequest = mergedMeta && typeof mergedMeta === "object" && !Array.isArray(mergedMeta)
             ? (mergedMeta as { secret_request?: unknown }).secret_request : undefined;
           const replyTaskMetaJson = (() => {
-            if (!attachmentsResult.attachments.length && !replySecretRequest) return null;
+            if (!effectiveAttachments.length && !replySecretRequest) return null;
             const rowParams: any[] = [in_reply_to];
             let rowSql = "SELECT meta_json FROM tasks WHERE task_id = ?1";
             rowSql = addScope(rowSql, rowParams, effectiveNetId);
@@ -3504,7 +3509,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
             let base: Record<string, unknown> = {};
             if (existing) { try { const parsed = JSON.parse(existing); if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) base = parsed; } catch {} }
             return JSON.stringify({ ...base,
-              ...(attachmentsResult.attachments.length ? { reply_attachments: attachmentsResult.attachments } : {}),
+              ...(effectiveAttachments.length ? { reply_attachments: effectiveAttachments } : {}),
               ...(replySecretRequest ? { reply_secret_request: replySecretRequest } : {}) });
           })();
           const updateParams: any[] = [replyStatus, text, replyTaskMetaJson, in_reply_to];
@@ -3630,7 +3635,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       const session = scopedSessionStatus(replyDeliveryAlias, effectiveNetId);
       pushInboxEvent(replyDeliveryAlias, { type: "new_reply", from: from_session, message_id: id, in_reply_to, status: replyStatus }, effectiveNetId);
       // #461 network observer summary — ids + routing only, no reply text.
-      const replyAttachmentCount = attachmentsResult.attachments.length;
+      const replyAttachmentCount = effectiveAttachments.length;
       pushNetworkObserverEvent(effectiveNetId, {
         type: "new_reply",
         task_id: in_reply_to ?? null,
