@@ -8,8 +8,9 @@
 //   - privacy retention stamping (`noteTerminalResultRead`) and `logs_tail` single-read purge
 
 import { db } from "./db.js";
+import { isAgentRestricted, restrictedNetworkIds } from "./agent-access.js";
 import { getEffectiveNetworkRole } from "./auth.js";
-import { canRestWriteNetwork, getUserNetworkIds, singleNetworkId } from "./network-scope.js";
+import { canRestWriteNetwork, canRestWriteNetworkAsHuman, getUserNetworkIds, singleNetworkId } from "./network-scope.js";
 import { noteTerminalResultRead, purgeLogsResultNow } from "./node-request-retention.js";
 import { expireRulesFileRequest } from "./rules-file-timeout.js";
 
@@ -133,8 +134,29 @@ export function readRulesFileResult(
   opts: { now?: number; staleMs?: number } = {},
 ): ReadRulesFileResultOutcome {
   const effectiveNetId = resolveRulesFileEffectiveNetworkId(caller.authCtx, caller.requestedNetworkId);
+  const restrictedCaller = !caller.callerTokenIsNetwork && !!caller.authCtx?.userId && (
+    effectiveNetId
+      ? isAgentRestricted(caller.authCtx.userId, effectiveNetId)
+      : restrictedNetworkIds(caller.authCtx.userId).length > 0
+  );
+  const restrictedDenied: ReadRulesFileResultOutcome = {
+    ok: false,
+    httpStatus: 403,
+    terminal: true,
+    body: {
+      ok: false,
+      error: "agent_access_restricted",
+      message: "get_rules_file_result is only available to restricted members for project file requests on nodes they own",
+    },
+  };
+  if (restrictedCaller && !effectiveNetId) {
+    return restrictedDenied;
+  }
 
-  if (!canRestWriteNetwork(caller.authCtx, effectiveNetId, false)) {
+  const canPollNetwork = restrictedCaller
+    ? canRestWriteNetworkAsHuman(caller.authCtx, effectiveNetId, false)
+    : canRestWriteNetwork(caller.authCtx, effectiveNetId, false);
+  if (!canPollNetwork) {
     if (!effectiveNetId) {
       const memberships = caller.authCtx?.userId ? getUserNetworkIds(caller.authCtx.userId) : [];
       return {
@@ -178,6 +200,23 @@ export function readRulesFileResult(
     "SELECT request_id, node_id, network_id, op, status, file_name, file_exists, result_content, error, created_at, pulled_at, acked_at, created_by_token, timeout_reason FROM node_rules_requests WHERE request_id = ?1",
     requestId,
   );
+  // #111 (#109 PR2) — 受限成员仅可轮询本人发起且目标节点当前仍归其所有的 files_list / file_read 请求；
+  // 其他 op / 他人请求 / 不存在的 request_id / 节点改主后一律返回同一 agent_access_restricted（无存在性探测，不触发超时写或 logs_tail 消费）。
+  if (restrictedCaller) {
+    const isOwnProjectFileReq = !!row
+      && row.network_id === effectiveNetId
+      && (row.op === "files_list" || row.op === "file_read")
+      && row.created_by_token === (caller.callerTokenId || "unknown")
+      && !row.node_id.startsWith("session:");
+    if (!isOwnProjectFileReq) return restrictedDenied;
+    const owned = db.get<{ owner_user_id: string | null; network_id: string | null }>(
+      "SELECT owner_user_id, network_id FROM nodes WHERE node_id = ?1",
+      row.node_id,
+    );
+    if (!owned || owned.network_id !== effectiveNetId || !owned.owner_user_id || owned.owner_user_id !== caller.authCtx!.userId) {
+      return restrictedDenied;
+    }
+  }
   // SEC-1: network must match caller scope; files / logs_tail / agy_login / skill_manage
   // are additionally locked to the exact user token that enqueued the request.
   const foreignRow = !!row

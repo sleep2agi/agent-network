@@ -82,7 +82,7 @@ import { resolveInboxCaller, inboxPrincipalFilter, type InboxPrincipal } from ".
 import { resolveUserTaskFromSession } from "./rest-identity.js";
 import { getUserNetworkRole, getEffectiveNetworkRole, isNodeChildTokenId, createNetworkTokenForNode } from "./auth.js";
 import { addAgentNetworkScope, addAgentTimelineScope, addNetworkScope, canRestWriteNetwork, canRestWriteNetworkAsHuman, getUserNetworkIds, resolveRestNetworkScope, singleNetworkId, type RestNetworkScope } from "./network-scope.js";
-import { canMessageAgent, restrictedNetworkIds, RESTRICTED_MEMBER_TOOLS, type AgentRef } from "./agent-access.js";
+import { canMessageAgent, isAgentRestricted, restrictedNetworkIds, RESTRICTED_MEMBER_TOOLS, type AgentRef } from "./agent-access.js";
 import { listedToolFilter, scopeToolsList, type ToolCaller } from "./tool-audience.js";
 import { agentBatchScheduleInterval, agentCancelSchedule, agentCreateSchedule, agentGetSchedule, agentListSchedules, agentRunScheduleNow, agentScheduleRuns, agentUpdateSchedule } from "./schedule-agent.js";
 import { broadcastVerdict, dispatchVerdict, filterBroadcastByInbox, humanOnlyVerdict, inboxDenied, inboxSenderFromAuth, NODE_TOOL_CLASS, nodeDecide, nodeIdentity, nodePermissionDeniedBody, recordNodeToolCall, writeVerdict, type InboxSender, type NodeIdentity, type Verdict, toolAllowlistVerdict } from "./node-permissions.js";
@@ -354,6 +354,15 @@ function isIndependentNodeSecretSnapshotCall(toolName: string, args: unknown): b
   return false;
 }
 
+// #111 (#109 PR2) — 允许受限成员中的「节点主人」在本人所属网络内只读浏览本人所拥有节点的项目文件
+// （list_node_files / read_node_file / 本人发起的 get_rules_file_result），跳过笼统拦截，
+// 交由 enqueueRulesFileRequest 与 readRulesFileResult 做严格节点主人 + 创建者令牌精细鉴权。
+const NODE_OWNER_PROJECT_FILE_TOOLS = new Set([
+  "list_node_files",
+  "read_node_file",
+  "get_rules_file_result",
+]);
+
 function guardRestrictedMemberTools(server: McpServer, restrictedNetsNow: () => string[], _userId: string): void {
   const denied = (tool: string) => ({
     content: [{
@@ -368,7 +377,11 @@ function guardRestrictedMemberTools(server: McpServer, restrictedNetsNow: () => 
   const wrap = (name: string, handler: (...callArgs: any[]) => any) => async (...callArgs: any[]) => {
     // 2026-11-23 —— 现查而不是注册时快照：实例被复用后，管理员把成员改成受限/解除受限
     // 必须在下一次调用就生效，不能等到 Hub 重启。
-    if (!RESTRICTED_MEMBER_TOOLS.has(name) && !isIndependentNodeSecretSnapshotCall(name, callArgs[0])) {
+    if (
+      !RESTRICTED_MEMBER_TOOLS.has(name)
+      && !isIndependentNodeSecretSnapshotCall(name, callArgs[0])
+      && !NODE_OWNER_PROJECT_FILE_TOOLS.has(name)
+    ) {
       const nets = restrictedNetsNow();
       if (nets.length) {
         const args = callArgs[0];
@@ -5176,6 +5189,24 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     loginQueueKey?: string,
   ) => {
     const effectiveNetId = getNetworkId(a.network_id);
+    const restrictedCaller = !callerTokenIsNetwork && !!enforceUserId && (
+      effectiveNetId
+        ? isAgentRestricted(enforceUserId, effectiveNetId)
+        : restrictedNetworkIds(enforceUserId).length > 0
+    );
+    const restrictedFilesDenied = () => ({
+      content: [{
+        type: "text" as const,
+        text: JSON.stringify({
+          ok: false,
+          error: "agent_access_restricted",
+          message: `${op === "file_read" ? "read_node_file" : "list_node_files"} is only available to restricted members for nodes they own in this network`,
+        }),
+      }],
+    });
+    if (restrictedCaller && (!isFilesOp(op) || !effectiveNetId)) {
+      return restrictedFilesDenied();
+    }
     if (isLogsOp(op) && callerTokenIsNetwork) {
       return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "node_token_cannot_read_logs", message: "a node token cannot read another node's run log; use a user login" }) }] };
     }
@@ -5183,14 +5214,14 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (callerTokenIsNetwork) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "node_token_cannot_browse_files", message: "a node token cannot browse another node's project folder; use a user login" }) }] };
       }
-      if (!canWrite(effectiveNetId)) return writeDeniedReply(effectiveNetId, `${op} node files`);
+      if (restrictedCaller ? !canWriteHuman(effectiveNetId) : !canWrite(effectiveNetId)) return writeDeniedReply(effectiveNetId, `${op} node files`);
       const rel = normalizeNodeRelPath(a.content);
       if (rel === null || (op === "file_read" && rel === "")) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "invalid_path", reason: "path must be relative to the node work dir: no leading / or ~, no .. segment, no backslash or NUL, at most 1024 chars" }) }] };
       }
       a = { ...a, content: rel };
     }
-    if (!canWrite(effectiveNetId)) return writeDeniedReply(effectiveNetId, isLogsOp(op) ? "read node logs" : isSkillsOp(op) ? `${op} node skills` : `${op} rules file`);
+    if (!isFilesOp(op) && !canWrite(effectiveNetId)) return writeDeniedReply(effectiveNetId, isLogsOp(op) ? "read node logs" : isSkillsOp(op) ? `${op} node skills` : `${op} rules file`);
     if (op === "agy_login_submit") {
       // content 是 {login_id, code}：只做长度/形状校验，code 不做任何日志。
       if (typeof a.content !== "string" || a.content.length === 0 || a.content.length > AGY_LOGIN_CODE_MAX) {
@@ -5214,14 +5245,18 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
     let node: { node_id: string; alias: string; network_id: string | null } | null = null;
     if (a.node_id || a.child_node_id || !a.alias) {
       const idArg = resolveNodeIdArg({ node_id: a.node_id, child_node_id: a.child_node_id });
-      if (!idArg.ok) return { content: [{ type: "text" as const, text: JSON.stringify(idArg) }] };
+      if (!idArg.ok) return restrictedCaller ? restrictedFilesDenied() : { content: [{ type: "text" as const, text: JSON.stringify(idArg) }] };
       const nodeId = idArg.node_id;
       const resolved = resolveTargetNode(nodeId, effectiveNetId);
       if (!resolved.row) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "node_not_found", node_id: nodeId }) }] };
+        return restrictedCaller
+          ? restrictedFilesDenied()
+          : { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "node_not_found", node_id: nodeId }) }] };
       }
       if (!resolved.sec1Ok) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "cross_network_node", message: "node belongs to another network" }) }] };
+        return restrictedCaller
+          ? restrictedFilesDenied()
+          : { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: "cross_network_node", message: "node belongs to another network" }) }] };
       }
       node = resolved.row as any;
     } else {
@@ -5230,6 +5265,7 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       if (byAlias) {
         node = byAlias;
       } else {
+        if (restrictedCaller) return restrictedFilesDenied();
         const session = db.get<{ alias: string; network_id: string | null }>(
           isLogsOp(op)
             ? "SELECT alias, network_id FROM sessions WHERE alias = ?1 AND network_id = ?2 AND logs_capable = 1 ORDER BY updated_at DESC LIMIT 1"
@@ -5256,6 +5292,19 @@ export function registerTools(server: McpServer, clientIP?: string, enforceNetwo
       }
     }
     const nodeId = node.node_id;
+    // #111 (#109 PR2) — 受限成员仅可浏览本人所拥有节点的项目文件（nodes.owner_user_id === enforceUserId）；
+    // 非本人节点 / 无主人节点 / 会话型无 nodes 行一律 fail-closed 返回 agent_access_restricted。
+    if (restrictedCaller) {
+      const owned = !nodeId.startsWith("session:")
+        ? db.get<{ owner_user_id: string | null; network_id: string | null }>(
+          "SELECT owner_user_id, network_id FROM nodes WHERE node_id = ?1",
+          nodeId,
+        )
+        : null;
+      if (!owned || owned.network_id !== effectiveNetId || !owned.owner_user_id || owned.owner_user_id !== enforceUserId) {
+        return restrictedFilesDenied();
+      }
+    }
     // A session alias can become a registered node while the browser is open.
     // Never transfer an outstanding login to the new queue.
     if (op === "agy_login_submit" && nodeId !== loginQueueKey) {
