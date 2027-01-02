@@ -204,6 +204,7 @@ import {
   getUploadsRoot,
   indexEntryPath,
   isPathInsideUploadsRoot,
+  resolveDownloadFilename,
   sanitizeExt,
   sharedPresignRateLimiter,
   sharedUploadRateLimiter,
@@ -281,6 +282,7 @@ import {
 } from "./voice-asr.js";
 import {
   StorageSsrfError,
+  buildAttachmentContentDisposition,
   completeStorageUpload,
   createUploadRelayTicketStore,
   deleteExternalStorageObject,
@@ -9582,13 +9584,14 @@ const served = Bun.serve({
       if (!authorizeFileDownload(resolvePrincipal(req, { allowQueryToken: false }), normalizeEntry(entry), fileId)) {
         return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
       }
+      const dlNames = resolveDownloadFilename({ file_id: fileId, name: entry.name, ext: entry.ext, mime: entry.mime });
       if (!entry.storage) {
         const res = Response.json({
           ok: true,
           mode: "hub",
           file_id: fileId,
           url: `/api/files/${fileId}`,
-          name: entry.name || `${fileId}${entry.ext || ""}`,
+          name: dlNames.displayName,
           mime: entry.mime || "application/octet-stream",
           size: entry.size,
           ...(entry.sha256 ? { sha256: entry.sha256 } : {}),
@@ -9601,7 +9604,7 @@ const served = Bun.serve({
         entry.network_id,
         entry.storage,
         resolveCallerStorageRoute(req, url, directAuthCtx),
-        { filename: entry.name || `${fileId}${entry.ext || ""}` },
+        { filename: dlNames.originalName, fallbackFilename: dlNames.fallbackName },
       );
       if (!resolved.ok) {
         return withCors(req, Response.json({ ok: false, error: resolved.error, message: resolved.message }, { status: resolved.status }));
@@ -9613,7 +9616,7 @@ const served = Bun.serve({
           mode: "hub",
           file_id: fileId,
           url: `/api/files/${fileId}`,
-          name: entry.name || `${fileId}${entry.ext || ""}`,
+          name: dlNames.displayName,
           mime: entry.mime || "application/octet-stream",
           size: entry.size,
           ...(entry.storage.sha256 ? { sha256: entry.storage.sha256 } : {}),
@@ -9632,7 +9635,7 @@ const served = Bun.serve({
         proxy_url: `/api/files/${fileId}?proxy=1`,
         headers: resolved.headers,
         expires_in: resolved.expires_in,
-        name: entry.name || `${fileId}${entry.ext || ""}`,
+        name: dlNames.displayName,
         mime: entry.mime || "application/octet-stream",
         size: entry.size,
         sha256: entry.storage.sha256 || "",
@@ -9683,6 +9686,9 @@ const served = Bun.serve({
         return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
       }
 
+      const dlNames = resolveDownloadFilename({ file_id: fileId, name: entry.name, ext: entry.ext, mime: entry.mime });
+      const contentDisposition = buildAttachmentContentDisposition(dlNames.originalName, dlNames.fallbackName);
+
       // Remote-stored file fallback:
       // - Normal OSS/S3: 302 redirect to short-lived presigned URL (0 Hub bytes).
       // - Explicit `?proxy=1` (client/node direct download failed!) OR private ModelScope:
@@ -9693,14 +9699,11 @@ const served = Bun.serve({
           entry.network_id,
           entry.storage,
           resolveCallerStorageRoute(req, url, fileAuthCtx),
-          { filename: entry.name || `${fileId}${entry.ext || ""}` },
+          { filename: dlNames.originalName, fallbackFilename: dlNames.fallbackName },
         );
         if (!resolved.ok) {
           return withCors(req, Response.json({ ok: false, error: resolved.error, message: resolved.message }, { status: resolved.status }));
         }
-        const safeFilename = (entry.name && /^[\x20-\x7e]+$/.test(entry.name))
-          ? entry.name
-          : `${fileId}${entry.ext || ""}`;
         const hasAuthHeaders = Object.keys(resolved.headers).length > 0;
         const forceProxy = url.searchParams.get("proxy") === "1" || url.searchParams.get("proxy") === "true";
         if (!hasAuthHeaders && !forceProxy) {
@@ -9711,7 +9714,7 @@ const served = Bun.serve({
                 ...corsHeaders(req),
                 "Content-Type": "application/octet-stream",
                 "Content-Length": String(entry.size),
-                "Content-Disposition": `attachment; filename="${safeFilename.replace(/"/g, "")}"`,
+                "Content-Disposition": contentDisposition,
                 "X-Content-Type-Options": "nosniff",
                 "Cache-Control": "private, no-store",
                 "Accept-Ranges": "bytes",
@@ -9776,7 +9779,7 @@ const served = Bun.serve({
         const headers: Record<string, string> = {
           ...corsHeaders(req),
           "Content-Type": "application/octet-stream",
-          "Content-Disposition": `attachment; filename="${safeFilename.replace(/"/g, "")}"`,
+          "Content-Disposition": contentDisposition,
           "X-Content-Type-Options": "nosniff",
           "Cache-Control": "private, no-store",
           "Accept-Ranges": "bytes",
@@ -9834,14 +9837,11 @@ const served = Bun.serve({
         return withCors(req, Response.json({ ok: false, error: "size_mismatch" }, { status: 500 }));
       }
 
-      const safeFilename = (entry.name && /^[\x20-\x7e]+$/.test(entry.name))
-        ? entry.name
-        : `${fileId}${entry.ext}`;
       const responseHeaders: Record<string, string> = {
         ...corsHeaders(req),
         "Content-Type": "application/octet-stream", // always opaque; nosniff prevents the client from re-deciding
         "Content-Length": String(entry.size),
-        "Content-Disposition": `attachment; filename="${safeFilename.replace(/"/g, "")}"`,
+        "Content-Disposition": contentDisposition,
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, no-store",
         "Accept-Ranges": "bytes",
