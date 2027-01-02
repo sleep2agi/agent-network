@@ -2145,8 +2145,17 @@ export function metaJsonHasFileIdSql(col = "meta_json"): string {
     ? `strpos(${col}, '"file_id"') > 0`
     : `instr(${col}, '"file_id"') > 0`;
 }
+// #110 — 兼容 Agent 仅在回复正文（tasks.result）贴出文件下载路径而未写 reply_attachments 的存量历史行：
+// 仅索引含 `/api/files/` 的极少量行，SQLite/PG 双栈共用同一谓词函数确保 DDL 与查询条件逐字一致。
+export function textHasApiFileRefSql(col = "result"): string {
+  return db.dialect === "postgres"
+    ? `strpos(${col}, '/api/files/') > 0`
+    : `instr(${col}, '/api/files/') > 0`;
+}
 const hasFileIdPredicate = metaJsonHasFileIdSql();
+const hasApiFileRefResultPredicate = textHasApiFileRefSql("result");
 try { db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_network_has_file ON tasks(network_id, created_at DESC) WHERE ${hasFileIdPredicate}`); } catch {}
+try { db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_network_result_has_file ON tasks(network_id, created_at DESC) WHERE ${hasApiFileRefResultPredicate}`); } catch {}
 try { db.exec(`CREATE INDEX IF NOT EXISTS idx_inbox_network_has_file ON inbox(network_id, created_at DESC) WHERE ${hasFileIdPredicate}`); } catch {}
 try { db.exec(`CREATE INDEX IF NOT EXISTS idx_user_inbox_network_has_file ON user_inbox(network_id, user_id) WHERE ${hasFileIdPredicate}`); } catch {}
 // #520 — two monotonic evidence levels for this exact task:
